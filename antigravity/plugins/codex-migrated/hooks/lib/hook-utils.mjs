@@ -66,13 +66,7 @@ export function getCreatorFrameworkRoot({
 }
 
 function fileUrlToPlatformPath(importMetaUrl, platform) {
-  if (platform === 'win32' && /^file:\/\/\/[A-Za-z]:\//i.test(importMetaUrl)) {
-    return path.win32.normalize(decodeURIComponent(importMetaUrl.slice('file:///'.length)));
-  }
-  if (platform !== 'win32' && process.platform === 'win32' && importMetaUrl.startsWith('file:///')) {
-    return path.posix.normalize(decodeURIComponent(importMetaUrl.slice('file://'.length)));
-  }
-  return fileURLToPath(importMetaUrl);
+  return fileURLToPath(importMetaUrl, { windows: platform === 'win32' });
 }
 
 export function isDirectExecution(

@@ -128,7 +128,10 @@ test('isDirectExecution 兼容 win32 盘符大小写与符号链接路径', () =
     }),
     false,
   );
-  assert.equal(isDirectExecution('file:///opt/work/hook.mjs', undefined), false);
+  assert.equal(isDirectExecution('file:///opt/work/hook.mjs', ''), false);
+  assert.equal(isDirectExecution('file:///opt/work/hook.mjs', null), false);
+  assert.equal(isDirectExecution('file:///opt/work/hook.mjs', undefined, { platform: 'darwin' }), false);
+  assert.equal(isDirectExecution('file:///C:/Work/Alice/hooks/other.mjs', undefined, { platform: 'win32' }), false);
 
   if (process.platform !== 'win32') {
     const tmp = mkdtempSync(path.join(tmpdir(), 'hook-utils-direct-'));
