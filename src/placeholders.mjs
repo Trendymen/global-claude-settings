@@ -5,6 +5,7 @@ export const HOME_TEXT_EXTENSIONS = new Set(['.md', '.toml', '.yaml', '.yml', '.
 const WORKER_SCRIPT_SUFFIX = '/.claude/plugins/marketplaces/thedotmack/plugin/scripts/worker-service.cjs';
 const DISTILL_SCRIPT_SUFFIX = '/.claude-mem/scripts/collect-personal-distill.mjs';
 const PATH_RIGHT_BOUNDARY = `[\\\\/"'\\s),;>\`\\]}），。、；：】》”’！？]|$`;
+const TOKEN_RIGHT_BOUNDARY = `["'\\s),;>\`\\]}），。、；：】》”’！？]|$`;
 const NON_QUOTED_STOP_RE = /["'\s),;>`\]}），。、；：】》”’！？\r\n]/;
 
 function escapeRegex(value) {
@@ -45,6 +46,12 @@ function isBareNodeCommand(value) {
   return /^node(?:\.exe)?$/i.test(value);
 }
 
+function isNodeExecutableName(value) {
+  const normalized = stripTrailingSeparators(toPosixPath(value));
+  const base = path.posix.basename(normalized);
+  return /^node(?:js|\d+)?(?:\.(?:exe|cmd|bat))?$/i.test(base);
+}
+
 function findQuotedPathTailEnd(text, start, quoteLimit) {
   let cursor = start;
   while (cursor < quoteLimit) {
@@ -56,14 +63,22 @@ function findQuotedPathTailEnd(text, start, quoteLimit) {
     }
 
     let afterSpaces = cursor;
-    while (afterSpaces < quoteLimit && /[ \t]/.test(text[afterSpaces])) {
+    while (afterSpaces < quoteLimit && /[^\S\r\n]/.test(text[afterSpaces])) {
       afterSpaces += 1;
     }
-    if (afterSpaces >= quoteLimit) break;
+    if (afterSpaces <= cursor || afterSpaces >= quoteLimit) break;
 
     const rest = text.slice(afterSpaces, quoteLimit);
     if (rest.startsWith('-') || /^\\[a-zA-Z]/.test(rest)) break;
+    if (/^(?:[A-Za-z]:[\\/]|\\\\|\/\/|&&|\|\|)/.test(rest)) break;
     if (!/[\\/]/.test(rest)) break;
+
+    const nextSpaceIdx = rest.search(/\s/);
+    const firstWord = nextSpaceIdx === -1 ? rest : rest.slice(0, nextSpaceIdx);
+    const afterFirstWord = nextSpaceIdx === -1 ? '' : rest.slice(nextSpaceIdx);
+    if (!/[\\/]/.test(firstWord) && /\s(?:[A-Za-z]:[\\/]|\\\\|\/\/|&&|\|\|)/.test(afterFirstWord)) {
+      break;
+    }
 
     cursor = afterSpaces;
   }
@@ -313,7 +328,7 @@ function extractTrailingExecutableCandidate(prefix) {
     const openIdx = trimmed.lastIndexOf('"', trimmed.length - 2);
     if (openIdx >= 0) {
       const inner = trimmed.slice(openIdx + 1, -1).trim();
-      if (inner && !/[`\r\n]/.test(inner) && (hasPathSeparator(inner) || isBareNodeCommand(inner))) {
+      if (inner && !/[`\r\n]/.test(inner) && isNodeExecutableName(inner)) {
         return inner;
       }
     }
@@ -323,14 +338,31 @@ function extractTrailingExecutableCandidate(prefix) {
   const bareMatch = trimmed.match(/(?:^|[\s`\-:;（(：])(node(?:\.exe)?)$/i);
   if (bareMatch) return bareMatch[1];
 
-  const winAbsMatch = trimmed.match(/(?:^|[\s`\-:;（(：])([A-Za-z]:[\\/][^\r\n`"'()]+)$/);
-  if (winAbsMatch) return winAbsMatch[1].trim();
+  const winStarts = [...trimmed.matchAll(/(?:^|[\s`\-:;（(：])([A-Za-z]:[\\/])/g)];
+  if (winStarts.length > 0) {
+    const last = winStarts[winStarts.length - 1];
+    const startIdx = last.index + last[0].length - last[1].length;
+    const candidate = trimmed.slice(startIdx).trim();
+    if (!/[\r\n`"'()）），。；：]/.test(candidate) && isNodeExecutableName(candidate)) {
+      return candidate;
+    }
+  }
 
-  const uncMatch = trimmed.match(/(?:^|[\s`\-:;（(：])((?:\\\\|\/\/)[^\r\n`"'()]+)$/);
-  if (uncMatch) return uncMatch[1].trim();
+  const uncStarts = [...trimmed.matchAll(/(?:^|[\s`\-:;（(：])((?:\\\\|\/\/))/g)];
+  if (uncStarts.length > 0) {
+    const last = uncStarts[uncStarts.length - 1];
+    const startIdx = last.index + last[0].length - last[1].length;
+    const candidate = trimmed.slice(startIdx).trim();
+    if (!/[\r\n`"'()）），。；：]/.test(candidate) && isNodeExecutableName(candidate)) {
+      return candidate;
+    }
+  }
 
   const posixAbsMatch = trimmed.match(/(?:^|[\s`\-:;（(：])(\/[^\r\n`"'()\s]+)$/);
-  if (posixAbsMatch) return posixAbsMatch[1].trim();
+  if (posixAbsMatch) {
+    const candidate = posixAbsMatch[1].trim();
+    if (isNodeExecutableName(candidate)) return candidate;
+  }
 
   return null;
 }
@@ -408,7 +440,7 @@ function desanitizeSidecarText(value, { pathCandidates, bareCandidates, homeDir,
       const quotedRegex = new RegExp(`"${candidatePattern}"`, flags);
       result = result.replace(quotedRegex, () => '{{NODE_BIN}}');
     }
-    const bareRegex = new RegExp(`(?<![A-Za-z0-9_./\\\\-])(${candidatePattern})(?=${PATH_RIGHT_BOUNDARY})`, flags);
+    const bareRegex = new RegExp(`(?<![A-Za-z0-9_./\\\\-])(${candidatePattern})(?=${TOKEN_RIGHT_BOUNDARY})`, flags);
     result = result.replace(bareRegex, () => '{{NODE_BIN}}');
   }
 

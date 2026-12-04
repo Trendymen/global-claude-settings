@@ -501,3 +501,74 @@ test('desanitizeSidecarConfig 不误吞说明行/列表/反引号前缀，不误
     },
   );
 });
+
+test('desanitizeHomeText 遇全角空格与不换行空格不死循环，且不改写同引号内无关盘符路径', () => {
+  const winCtx = { homeDir: 'C:\\Users\\Alice Smith', platform: 'win32' };
+  assert.equal(
+    desanitizeHomeText('`C:\\Users\\Alice Smith\\dir\u3000sub\\a.md`', winCtx),
+    '`{{HOME}}/dir\u3000sub/a.md`',
+  );
+  assert.equal(
+    desanitizeHomeText('"C:\\Users\\Alice Smith\\dir\u00a0sub\\a.md"', winCtx),
+    '"{{HOME}}/dir\u00a0sub/a.md"',
+  );
+  assert.equal(
+    desanitizeHomeText('"C:\\Users\\Alice Smith\\a.mjs and D:\\Work\\foo\\bar.txt"', winCtx),
+    '"{{HOME}}/a.mjs and D:\\Work\\foo\\bar.txt"',
+  );
+});
+
+test('desanitizeSidecarConfig 在 macOS 与 Windows 下同行多路径说明、前序路径与可执行前缀均零误伤', () => {
+  const winTemplate = {
+    args: [
+      [
+        '检查 {{HOME}}/.claude-mem/state/batch.json 与 {{HOME}}/.claude-mem/scripts/collect-personal-distill.mjs 是否一致',
+        '参考 C:/Docs/guide.md 后运行 {{NODE_BIN}} {{HOME}}/.claude-mem/scripts/collect-personal-distill.mjs --stage',
+        '使用 {{NODE_BIN}} 执行 {{HOME}}/.claude-mem/scripts/collect-personal-distill.mjs --stage',
+        '子路径前缀保护：{{NODE_BIN}}/extra',
+      ].join('\n'),
+    ],
+    agent_permissions: {
+      access_grants: [
+        'command({{NODE_BIN}} {{HOME}}/.claude-mem/scripts/collect-personal-distill.mjs)',
+        'read_file({{HOME}}/.claude-mem/state/batch.json)',
+      ],
+    },
+  };
+
+  const winCtx = {
+    homeDir: 'C:\\Users\\Alice Smith',
+    nodeBin: 'C:\\Program Files\\nodejs\\node.exe',
+    platform: 'win32',
+  };
+  const renderedWin = renderSidecarConfig(winTemplate, winCtx);
+  const desanitizedWin = desanitizeSidecarConfig(renderedWin, { homeDir: winCtx.homeDir, platform: 'win32' });
+  assert.deepEqual(desanitizedWin, {
+    ...winTemplate,
+    args: [
+      [
+        '检查 {{HOME}}/.claude-mem/state/batch.json 与 {{HOME}}/.claude-mem/scripts/collect-personal-distill.mjs 是否一致',
+        '参考 C:/Docs/guide.md 后运行 {{NODE_BIN}} {{HOME}}/.claude-mem/scripts/collect-personal-distill.mjs --stage',
+        '使用 {{NODE_BIN}} 执行 {{HOME}}/.claude-mem/scripts/collect-personal-distill.mjs --stage',
+        '子路径前缀保护：C:/Program Files/nodejs/node.exe/extra',
+      ].join('\n'),
+    ],
+  });
+
+  const macDocOnly = {
+    args: [
+      '涉及文件：{{HOME}}/.claude-mem/state/personal-distill-batch.json {{HOME}}/.claude-mem/scripts/collect-personal-distill.mjs',
+    ],
+    agent_permissions: {
+      access_grants: [
+        'read_file({{HOME}}/.claude-mem/state/personal-distill-batch.json)',
+      ],
+    },
+  };
+  const macCtx = { homeDir: '/Users/liuzhuo', nodeBin: '/Users/liuzhuo/.volta/bin/node', platform: 'darwin' };
+  const renderedMacDoc = renderSidecarConfig(macDocOnly, macCtx);
+  assert.deepEqual(
+    desanitizeSidecarConfig(renderedMacDoc, { homeDir: macCtx.homeDir, platform: 'darwin' }),
+    macDocOnly,
+  );
+});
