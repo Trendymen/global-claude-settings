@@ -6,8 +6,14 @@ import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
+import { runCli } from '../src/install.mjs';
+
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const VERIFY_SCRIPT = path.join(REPO_ROOT, 'scripts', 'verify-restore.mjs');
+const HOST = process.platform === 'win32' ? 'win32' : 'darwin';
+const FIXED_NOW = () => new Date('2026-12-04T12:00:00.000Z');
+const SAMPLE_NODE_BIN = HOST === 'win32' ? 'C:\\Volta\\bin\\node.exe' : '/opt/volta/bin/node';
+const SAMPLE_BUN_BIN = HOST === 'win32' ? 'C:\\Users\\Alice\\.bun\\bin\\bun.exe' : '/opt/bun/bin/bun';
 
 const AGENT_FILES = ['architect.toml', 'explorer.toml', 'general.toml', 'reviewer.toml'];
 
@@ -21,6 +27,22 @@ const HOOK_FILES = [
   'superpowers-document-review-reminder.mjs',
   'superpowers-reminder.mjs',
 ];
+
+const CLEAN_ENV_KEYS = [
+  'CODEX_HOME',
+  'VERIFY_TARGET',
+  'VERIFY_HOME',
+  'ANTIGRAVITY_HOME',
+  'CLAUDE_MEM_HOME',
+  'VERIFY_CREATORFRAMEWORK_ROOT',
+  'VERIFY_EXPECT_BACKUP',
+  'VERIFY_EXPECT_PRESERVED_CONFIG',
+  'VERIFY_EXPECT_SKILL_BACKUP',
+];
+
+function makeIo() {
+  return { log: () => {}, error: () => {} };
+}
 
 function makeCodexHome({ withBackup = false } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'verify-restore-fixture-'));
@@ -36,78 +58,236 @@ function makeCodexHome({ withBackup = false } = {}) {
   return { root, codexHome };
 }
 
-function runVerify(env) {
+function runVerify(env = {}) {
+  const baseEnv = { ...process.env };
+  for (const key of Object.keys(baseEnv)) {
+    if (CLEAN_ENV_KEYS.some((target) => target.toLowerCase() === key.toLowerCase())) {
+      delete baseEnv[key];
+    }
+  }
   return spawnSync(process.execPath, [VERIFY_SCRIPT], {
     encoding: 'utf8',
-    env: { ...process.env, ...env },
+    env: { ...baseEnv, ...env },
   });
 }
 
-test('合法恢复产物通过验证且容忍系统杂物文件', () => {
+test('旧兼容用法（仅传 CODEX_HOME）：校验顶层 4 项、8 hook、容忍杂物且拒绝 CODEX_HOME/creatorframework.json 与 skills', () => {
   const fixture = makeCodexHome();
   try {
     fs.writeFileSync(path.join(fixture.codexHome, '.DS_Store'), '');
     fs.writeFileSync(path.join(fixture.codexHome, 'hooks', 'Thumbs.db'), '');
-    const result = runVerify({ CODEX_HOME: fixture.codexHome });
-    assert.equal(result.status, 0, result.stderr);
+    const ok = runVerify({ CODEX_HOME: fixture.codexHome });
+    assert.equal(ok.status, 0, ok.stderr);
+
+    // 正向拒绝 CODEX_HOME/creatorframework.json
+    fs.writeFileSync(path.join(fixture.codexHome, 'creatorframework.json'), '{"root":"/tmp/cf"}\n');
+    const withOldCf = runVerify({ CODEX_HOME: fixture.codexHome });
+    assert.equal(withOldCf.status, 1);
+    fs.rmSync(path.join(fixture.codexHome, 'creatorframework.json'));
+
+    // 正向拒绝 CODEX_HOME/skills
+    fs.mkdirSync(path.join(fixture.codexHome, 'skills'));
+    const withSkills = runVerify({ CODEX_HOME: fixture.codexHome });
+    assert.equal(withSkills.status, 1);
   } finally {
     fs.rmSync(fixture.root, { recursive: true, force: true });
   }
 });
 
-test('hooks 基线漂移会被拦截', () => {
+test('hooks 基线漂移与 config.toml / AGENTS.md 残留占位符均被拦截', () => {
   const fixture = makeCodexHome();
   try {
     fs.rmSync(path.join(fixture.codexHome, 'hooks', 'prefer-node-script.mjs'));
-    const result = runVerify({ CODEX_HOME: fixture.codexHome });
-    assert.equal(result.status, 1);
-    assert.match(result.stderr + result.stdout, /基线清单不符/);
-  } finally {
-    fs.rmSync(fixture.root, { recursive: true, force: true });
-  }
-});
+    const drift = runVerify({ CODEX_HOME: fixture.codexHome });
+    assert.equal(drift.status, 1);
+    assert.match(drift.stderr + drift.stdout, /基线清单不符/);
+    fs.writeFileSync(path.join(fixture.codexHome, 'hooks', 'prefer-node-script.mjs'), '');
 
-test('config.toml 残留占位符会被拦截', () => {
-  const fixture = makeCodexHome();
-  try {
     fs.writeFileSync(
       path.join(fixture.codexHome, 'config.toml'),
       `command = 'node "{{CODEX_HOME}}/hooks/a.mjs"'\n`,
     );
-    const result = runVerify({ CODEX_HOME: fixture.codexHome });
-    assert.equal(result.status, 1);
-    assert.match(result.stderr + result.stdout, /占位符/);
+    const placeholder = runVerify({ CODEX_HOME: fixture.codexHome });
+    assert.equal(placeholder.status, 1);
+    assert.match(placeholder.stderr + placeholder.stdout, /占位符/);
   } finally {
     fs.rmSync(fixture.root, { recursive: true, force: true });
   }
 });
 
-test('creatorframework.json 按 VERIFY_CREATORFRAMEWORK_ROOT 校验有无与内容', () => {
-  const fixture = makeCodexHome();
+test('VERIFY_TARGET=codex 传 VERIFY_CREATORFRAMEWORK_ROOT 缺 VERIFY_HOME 返回退出码 2，补传后校验 ~/.agents/creatorframework.json', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'verify-codex-cf-'));
   try {
-    const matchedRoot = path.join(fixture.root, 'CreatorFramework');
-    fs.writeFileSync(
-      path.join(fixture.codexHome, 'creatorframework.json'),
-      JSON.stringify({ root: matchedRoot }, null, 2) + '\n',
+    const homeDir = path.join(root, 'home');
+    const cfRoot = path.join(root, 'CreatorFramework');
+    assert.equal(
+      runCli({
+        argv: ['--target', 'codex', '--creatorframework-path', cfRoot],
+        platform: HOST,
+        homeDir,
+        repoRoot: REPO_ROOT,
+        io: makeIo(),
+        fs,
+        now: FIXED_NOW,
+      }),
+      0,
     );
 
-    const withoutSentinel = runVerify({ CODEX_HOME: fixture.codexHome });
-    assert.equal(withoutSentinel.status, 1);
+    // 缺少 VERIFY_HOME -> 退出码 2（不猜测 path.dirname(CODEX_HOME)）
+    const missingVerifyHome = runVerify({
+      VERIFY_TARGET: 'codex',
+      CODEX_HOME: path.join(homeDir, '.codex'),
+      VERIFY_CREATORFRAMEWORK_ROOT: cfRoot,
+    });
+    assert.equal(missingVerifyHome.status, 2);
 
+    // 补传 VERIFY_HOME -> 校验 ~/.agents/creatorframework.json 通过
     const matched = runVerify({
-      CODEX_HOME: fixture.codexHome,
-      VERIFY_CREATORFRAMEWORK_ROOT: matchedRoot,
+      VERIFY_TARGET: 'codex',
+      VERIFY_HOME: homeDir,
+      VERIFY_CREATORFRAMEWORK_ROOT: cfRoot,
     });
     assert.equal(matched.status, 0, matched.stderr);
 
-    const mismatchedRoot = path.join(fixture.root, 'Other');
+    // 未传 VERIFY_CREATORFRAMEWORK_ROOT 但文件存在 -> 失败
+    const unexpected = runVerify({
+      VERIFY_TARGET: 'codex',
+      VERIFY_HOME: homeDir,
+    });
+    assert.equal(unexpected.status, 1);
+
+    // root 不匹配 -> 失败
     const mismatched = runVerify({
-      CODEX_HOME: fixture.codexHome,
-      VERIFY_CREATORFRAMEWORK_ROOT: mismatchedRoot,
+      VERIFY_TARGET: 'codex',
+      VERIFY_HOME: homeDir,
+      VERIFY_CREATORFRAMEWORK_ROOT: path.join(root, 'OtherCF'),
     });
     assert.equal(mismatched.status, 1);
   } finally {
-    fs.rmSync(fixture.root, { recursive: true, force: true });
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('VERIFY_TARGET=antigravity（无需 CODEX_HOME）与 VERIFY_TARGET=all 覆盖完整空机恢复、老机保留升级与目录外 skill 备份校验', () => {
+  // 1. 纯 Antigravity 空机恢复（无 .codex）
+  {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'verify-ag-only-'));
+    try {
+      const homeDir = path.join(root, 'home');
+      assert.equal(
+        runCli({
+          argv: ['--target', 'antigravity', '--node-bin', SAMPLE_NODE_BIN, '--bun-bin', SAMPLE_BUN_BIN],
+          platform: HOST,
+          homeDir,
+          repoRoot: REPO_ROOT,
+          io: makeIo(),
+          fs,
+          now: FIXED_NOW,
+        }),
+        0,
+      );
+      const ok = runVerify({ VERIFY_TARGET: 'antigravity', VERIFY_HOME: homeDir });
+      assert.equal(ok.status, 0, ok.stderr);
+
+      // 若 ~/.agents/skills/ 内出现 .before-restore-* -> 拦截失败
+      fs.mkdirSync(path.join(homeDir, '.agents', 'skills', 'requesting-code-review.before-restore-1-1'));
+      const polluted = runVerify({ VERIFY_TARGET: 'antigravity', VERIFY_HOME: homeDir });
+      assert.equal(polluted.status, 1);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  }
+
+  // 2. 全量老机保留升级（VERIFY_TARGET=all + VERIFY_EXPECT_BACKUP=1 + VERIFY_EXPECT_PRESERVED_CONFIG=1）
+  {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'verify-all-upgrade-'));
+    try {
+      const homeDir = path.join(root, 'home');
+      const cfRoot = path.join(root, 'CreatorFramework');
+      const codexHome = path.join(homeDir, '.codex');
+      const agHome = path.join(homeDir, '.gemini', 'config');
+      const pluginDir = path.join(agHome, 'plugins', 'codex-migrated');
+      const claudeMemHome = path.join(homeDir, '.claude-mem');
+      const oldSkillDir = path.join(homeDir, '.agents', 'skills', 'requesting-code-review');
+
+      fs.mkdirSync(codexHome, { recursive: true });
+      fs.mkdirSync(path.join(pluginDir, 'agent-tools'), { recursive: true });
+      fs.mkdirSync(claudeMemHome, { recursive: true });
+      fs.mkdirSync(oldSkillDir, { recursive: true });
+
+      fs.writeFileSync(path.join(codexHome, 'AGENTS.md'), 'old codex agents\n');
+      fs.writeFileSync(path.join(oldSkillDir, 'SKILL.md'), 'old skill\n');
+      fs.writeFileSync(path.join(pluginDir, 'agent-tools', 'keep.txt'), 'keep\n');
+      fs.writeFileSync(
+        path.join(agHome, 'config.json'),
+        JSON.stringify({
+          plugins: {
+            superpowers: { enabled: true, installedFrom: 'marketplace' },
+            gdrive: { enabled: true, installedFrom: 'marketplace' },
+          },
+          sidecars: { 'claude-mem-personal-distill': { projectId: 'p1' } },
+          userSettings: { remoteControlHostname: 'dev-host-1', themeMode: 'OLD' },
+        }),
+      );
+      fs.writeFileSync(
+        path.join(agHome, 'mcp_config.json'),
+        JSON.stringify({ mcpServers: { peekaboo: { command: 'npx', args: ['-y', '@steipete/peekaboo'] } } }),
+      );
+      fs.writeFileSync(path.join(agHome, 'hooks.json'), JSON.stringify({ 'user-group': { Stop: [] } }));
+      fs.writeFileSync(
+        path.join(claudeMemHome, 'settings.json'),
+        JSON.stringify({
+          CLAUDE_MEM_GEMINI_API_KEY: 'FAKE_KEY_001',
+          CLAUDE_MEM_CLOUD_SYNC_DEVICE_ID: 'uuid-001',
+          CLAUDE_MEM_PROJECT_ENVIRONMENTS: { a: '/opt/a' },
+          CLAUDE_MEM_MODE: 'old',
+        }),
+      );
+
+      assert.equal(
+        runCli({
+          argv: ['--creatorframework-path', cfRoot, '--node-bin', SAMPLE_NODE_BIN, '--bun-bin', SAMPLE_BUN_BIN],
+          platform: HOST,
+          homeDir,
+          repoRoot: REPO_ROOT,
+          io: makeIo(),
+          fs,
+          now: FIXED_NOW,
+        }),
+        0,
+      );
+
+      const ok = runVerify({
+        VERIFY_TARGET: 'all',
+        VERIFY_HOME: homeDir,
+        VERIFY_CREATORFRAMEWORK_ROOT: cfRoot,
+        VERIFY_EXPECT_BACKUP: '1',
+        VERIFY_EXPECT_PRESERVED_CONFIG: '1',
+      });
+      assert.equal(ok.status, 0, ok.stderr);
+
+      // 删除目录外 skill 备份后，VERIFY_EXPECT_SKILL_BACKUP=1 或 EXPECT_BACKUP+EXPECT_PRESERVED 应失败
+      fs.rmSync(path.join(homeDir, '.agents', '.restore-backups'), { recursive: true, force: true });
+      const missingSkillBackup = runVerify({
+        VERIFY_TARGET: 'all',
+        VERIFY_HOME: homeDir,
+        VERIFY_CREATORFRAMEWORK_ROOT: cfRoot,
+        VERIFY_EXPECT_SKILL_BACKUP: '1',
+      });
+      assert.equal(missingSkillBackup.status, 1);
+
+      // 注入已排除的 net-guard-commit.mjs -> 拦截失败
+      fs.writeFileSync(path.join(pluginDir, 'hooks', 'net-guard-commit.mjs'), '');
+      const forbiddenHook = runVerify({
+        VERIFY_TARGET: 'antigravity',
+        VERIFY_HOME: homeDir,
+        VERIFY_CREATORFRAMEWORK_ROOT: cfRoot,
+        VERIFY_EXPECT_PRESERVED_CONFIG: '1',
+      });
+      assert.equal(forbiddenHook.status, 1);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
   }
 });
 
@@ -129,20 +309,23 @@ test('VERIFY_EXPECT_BACKUP 哨兵正向断言备份产物', () => {
   }
 });
 
-test('缺少或非法环境变量返回 usage 错误码 2', () => {
-  const missing = runVerify({});
-  assert.equal(missing.status, 2);
-
-  const relativeHome = runVerify({ CODEX_HOME: 'relative/.codex' });
-  assert.equal(relativeHome.status, 2);
+test('缺少或非法环境变量与相对路径均返回 usage 错误码 2', () => {
+  assert.equal(runVerify({}).status, 2);
+  assert.equal(runVerify({ VERIFY_TARGET: 'invalid', VERIFY_HOME: '/tmp/h' }).status, 2);
+  assert.equal(runVerify({ VERIFY_TARGET: 'all' }).status, 2);
+  assert.equal(runVerify({ VERIFY_TARGET: 'antigravity', VERIFY_HOME: 'relative/home' }).status, 2);
+  assert.equal(runVerify({ CODEX_HOME: 'relative/.codex' }).status, 2);
 
   const fixture = makeCodexHome();
   try {
-    const relativeRoot = runVerify({
-      CODEX_HOME: fixture.codexHome,
-      VERIFY_CREATORFRAMEWORK_ROOT: 'relative/CreatorFramework',
-    });
-    assert.equal(relativeRoot.status, 2);
+    assert.equal(
+      runVerify({
+        CODEX_HOME: fixture.codexHome,
+        VERIFY_HOME: fixture.root,
+        VERIFY_CREATORFRAMEWORK_ROOT: 'relative/CreatorFramework',
+      }).status,
+      2,
+    );
   } finally {
     fs.rmSync(fixture.root, { recursive: true, force: true });
   }

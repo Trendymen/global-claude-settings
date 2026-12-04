@@ -103,13 +103,38 @@ function install(context, argv = []) {
   });
 }
 
-test('包脚本提供稳定的检查与测试入口', () => {
+test('包脚本提供稳定的检查、快捷同步与全部 14 个测试入口', () => {
   const pkg = JSON.parse(fs.readFileSync(PACKAGE_JSON_PATH, 'utf8'));
 
-  assert.equal(pkg.scripts.test, 'node --test test/install.test.mjs test/verify-restore.test.mjs codex/hooks/creatorframework-agents-reminder.test.mjs');
+  const expectedTests = [
+    'test/placeholders.test.mjs',
+    'test/json-merge.test.mjs',
+    'test/external-skills.test.mjs',
+    'test/install.test.mjs',
+    'test/antigravity.test.mjs',
+    'test/verify-restore.test.mjs',
+    'codex/hooks/creatorframework-agents-reminder.test.mjs',
+    'codex/hooks/superpowers-document-review-reminder.test.mjs',
+    'codex/hooks/superpowers-reminder.test.mjs',
+    'antigravity/plugins/codex-migrated/hooks/hook-utils.test.mjs',
+    'antigravity/plugins/codex-migrated/hooks/no-chrome-bring-to-front.test.mjs',
+    'antigravity/plugins/codex-migrated/hooks/post-tool-and-stop.test.mjs',
+    'antigravity/plugins/codex-migrated/hooks/pre-invocation-reminders.test.mjs',
+    'antigravity/plugins/codex-migrated/hooks/prefer-node-script.test.mjs',
+  ];
+  assert.equal(pkg.scripts.test, `node --test ${expectedTests.join(' ')}`);
+  assert.equal(pkg.scripts.restore, 'node install.mjs');
+  assert.equal(pkg.scripts['restore:codex'], 'node install.mjs --target codex');
+  assert.equal(pkg.scripts['restore:antigravity'], 'node install.mjs --target antigravity');
+  assert.equal(pkg.scripts.pull, 'node install.mjs --pull-from-home');
+  assert.equal(pkg.scripts['pull:codex'], 'node install.mjs --pull-from-home --target codex');
+  assert.equal(pkg.scripts['pull:antigravity'], 'node install.mjs --pull-from-home --target antigravity');
+  assert.equal(pkg.scripts.status, 'node install.mjs --status');
+  assert.equal(pkg.scripts['skills:install'], 'node scripts/install-external-skills.mjs');
   assert.match(pkg.scripts.check, /node --check/);
   assert.match(pkg.scripts.check, /npm test/);
   assert.match(pkg.scripts.check, /verify-restore\.mjs/);
+  assert.match(pkg.scripts.check, /install-external-skills\.mjs/);
 });
 
 test('win32 含空格 home 渲染受引号保护的 hook 路径', () => {

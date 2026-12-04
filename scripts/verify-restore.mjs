@@ -1,12 +1,15 @@
 #!/usr/bin/env node
-// 恢复产物验证器：restore 后在目标 CODEX_HOME 内核对可移植载荷。
-// 零依赖（仅 node:xxx），供 CI 与本机验收共用。
+// 恢复产物验证器：restore 后按目标（all | codex | antigravity）核对三层可移植载荷。
+// 零内部源码依赖（仅 node:* + 直接读取仓库模板 JSON），供 CI 与本机验收共用。
 
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
-const EXPECTED_HOOK_FILES = [
+const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+
+const EXPECTED_CODEX_HOOK_FILES = [
   'ask-user-question-validator.mjs',
   'creatorframework-agents-reminder.mjs',
   'creatorframework-root.mjs',
@@ -17,35 +20,129 @@ const EXPECTED_HOOK_FILES = [
   'superpowers-reminder.mjs',
 ];
 
-const EXPECTED_AGENTS = ['architect.toml', 'explorer.toml', 'general.toml', 'reviewer.toml'];
+const EXPECTED_CODEX_AGENTS = ['architect.toml', 'explorer.toml', 'general.toml', 'reviewer.toml'];
 
+const EXPECTED_CODEX_MIGRATED_TOP = ['agents', 'hooks', 'hooks.json', 'mcp_config.json', 'plugin.json', 'rules'];
+
+const EXPECTED_CODEX_MIGRATED_HOOKS = [
+  'enforce-chinese-ui.mjs',
+  'no-chrome-bring-to-front.mjs',
+  'post-tool-tracker.mjs',
+  'pre-invocation-reminders.mjs',
+  'prefer-node-script.mjs',
+  'stop-guard.mjs',
+];
+
+const EXPECTED_SHARED_SKILLS = {
+  'requesting-code-review': ['SKILL.md', 'code-reviewer.md', 'references/reviewer-contract.md', 'agents/openai.yaml'],
+  'cocos-editor-devtools': ['SKILL.md'],
+  'cocos-preview-polyfills-recovery': ['SKILL.md'],
+};
+
+const TEXT_EXTENSIONS = new Set(['.md', '.toml', '.yaml', '.yml', '.json', '.txt']);
 const JUNK_FILES = new Set(['.DS_Store', 'Thumbs.db', 'desktop.ini']);
+const VALID_TARGETS = new Set(['all', 'codex', 'antigravity']);
+const PLACEHOLDER_RE = /\{\{(?:HOME|CODEX_HOME|NODE_BIN|BUN_BIN)\}\}/;
 
 function usageError(message) {
   console.error('[verify-restore] ' + message);
   process.exit(2);
 }
 
-function readCodexHome() {
-  const value = process.env.CODEX_HOME;
-  if (!value) usageError('缺少 CODEX_HOME 环境变量');
-  if (!path.isAbsolute(value)) usageError('CODEX_HOME 必须是绝对路径: ' + value);
-  return path.resolve(value);
+function isPlainObject(value) {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
 }
 
-function readCreatorFrameworkRoot() {
-  const raw = process.env.VERIFY_CREATORFRAMEWORK_ROOT;
+function readOptionalAbsPath(envName) {
+  const raw = process.env[envName];
   if (raw === undefined) return undefined;
-  if (raw.trim() === '') usageError('VERIFY_CREATORFRAMEWORK_ROOT 不能为空字符串');
-  if (!path.isAbsolute(raw)) usageError('VERIFY_CREATORFRAMEWORK_ROOT 必须是绝对路径: ' + raw);
+  if (raw.trim() === '') usageError(`${envName} 不能为空字符串`);
+  if (!path.isAbsolute(raw)) usageError(`${envName} 必须是绝对路径: ${raw}`);
   return path.resolve(raw);
 }
 
-function readHomeDir() {
-  const value = process.env.VERIFY_HOME;
-  if (!value) return undefined;
-  if (!path.isAbsolute(value)) usageError('VERIFY_HOME 必须是绝对路径: ' + value);
-  return path.resolve(value);
+function readBoolSentinel(envName) {
+  const raw = process.env[envName];
+  if (raw === undefined || raw === '' || raw === '0') return false;
+  if (raw === '1') return true;
+  usageError(`${envName} 仅支持 0 或 1，收到: ${raw}`);
+}
+
+function readConfigFromEnv() {
+  const rawTarget = process.env.VERIFY_TARGET;
+  const verifyHome = readOptionalAbsPath('VERIFY_HOME');
+  const creatorFrameworkRoot = readOptionalAbsPath('VERIFY_CREATORFRAMEWORK_ROOT');
+  const expectBackup = readBoolSentinel('VERIFY_EXPECT_BACKUP');
+  const expectPreservedConfig = readBoolSentinel('VERIFY_EXPECT_PRESERVED_CONFIG');
+  const expectSkillBackup = readBoolSentinel('VERIFY_EXPECT_SKILL_BACKUP');
+
+  let target;
+  let codexHomeRaw;
+  if (rawTarget === undefined) {
+    codexHomeRaw = readOptionalAbsPath('CODEX_HOME');
+    if (codexHomeRaw !== undefined) {
+      target = 'codex';
+    } else {
+      usageError('缺少 VERIFY_TARGET 或 CODEX_HOME 环境变量');
+    }
+  } else {
+    if (!VALID_TARGETS.has(rawTarget)) {
+      usageError(`VERIFY_TARGET 仅支持 all、codex 或 antigravity，收到: ${rawTarget}`);
+    }
+    target = rawTarget;
+  }
+
+  if ((target === 'all' || target === 'antigravity') && verifyHome === undefined) {
+    usageError(`VERIFY_TARGET=${target} 必须提供绝对路径 VERIFY_HOME`);
+  }
+
+  if (target === 'codex' && creatorFrameworkRoot !== undefined && verifyHome === undefined) {
+    usageError('传入 VERIFY_CREATORFRAMEWORK_ROOT 时必须同时提供 VERIFY_HOME（不从 CODEX_HOME 猜测）');
+  }
+
+  if (expectSkillBackup && verifyHome === undefined) {
+    usageError('传入 VERIFY_EXPECT_SKILL_BACKUP=1 时必须同时提供 VERIFY_HOME');
+  }
+
+  let codexHome;
+  if (target === 'all' || target === 'codex') {
+    if (codexHomeRaw === undefined) codexHomeRaw = readOptionalAbsPath('CODEX_HOME');
+    codexHome = codexHomeRaw ?? (verifyHome ? path.join(verifyHome, '.codex') : undefined);
+    if (!codexHome) usageError('VERIFY_TARGET=codex 必须提供 CODEX_HOME 或 VERIFY_HOME');
+  }
+
+  let antigravityHome;
+  let claudeMemHome;
+  if (target === 'all' || target === 'antigravity') {
+    const agHomeRaw = readOptionalAbsPath('ANTIGRAVITY_HOME');
+    const claudeMemHomeRaw = readOptionalAbsPath('CLAUDE_MEM_HOME');
+    antigravityHome = agHomeRaw ?? path.join(verifyHome, '.gemini', 'config');
+    claudeMemHome = claudeMemHomeRaw ?? path.join(verifyHome, '.claude-mem');
+  }
+
+  return {
+    target,
+    verifyHome,
+    codexHome,
+    antigravityHome,
+    claudeMemHome,
+    creatorFrameworkRoot,
+    expectBackup,
+    expectPreservedConfig,
+    expectSkillBackup,
+  };
+}
+
+function pathEntryExists(targetPath) {
+  try {
+    fs.lstatSync(targetPath);
+    return true;
+  } catch (err) {
+    if (err?.code === 'ENOENT' || err?.code === 'ENOTDIR') return false;
+    throw err;
+  }
 }
 
 function isJunk(name) {
@@ -60,16 +157,130 @@ function listBaseline(dir) {
     .sort();
 }
 
-function verify(codexHome, expectedCreatorFrameworkRoot) {
+function assertNoPlaceholdersInFile(filePath, label) {
+  const content = fs.readFileSync(filePath, 'utf8');
+  assert.doesNotMatch(content, PLACEHOLDER_RE, `${label} 不应残留占位符: ${filePath}`);
+}
+
+function assertNoPlaceholdersInDir(dirPath, label) {
+  for (const entry of fs.readdirSync(dirPath, { withFileTypes: true })) {
+    if (isJunk(entry.name)) continue;
+    const full = path.join(dirPath, entry.name);
+    if (entry.isDirectory()) {
+      assertNoPlaceholdersInDir(full, label);
+    } else if (entry.isFile() && TEXT_EXTENSIONS.has(path.extname(entry.name).toLowerCase())) {
+      assertNoPlaceholdersInFile(full, label);
+    }
+  }
+}
+
+function readJsonFile(filePath, label) {
+  assert.equal(fs.existsSync(filePath), true, `缺少 ${label}: ${filePath}`);
+  const raw = fs.readFileSync(filePath, 'utf8');
+  assert.doesNotMatch(raw, PLACEHOLDER_RE, `${label} 不应残留占位符: ${filePath}`);
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (err) {
+    assert.fail(`${label} 不是合法 JSON (${filePath}): ${err.message}`);
+  }
+  assert.equal(isPlainObject(parsed), true, `${label} 顶层必须是 JSON 对象: ${filePath}`);
+  return parsed;
+}
+
+function collectLeafEntries(obj, prefix = []) {
+  const leaves = [];
+  for (const [key, value] of Object.entries(obj)) {
+    const next = [...prefix, key];
+    if (isPlainObject(value)) {
+      leaves.push(...collectLeafEntries(value, next));
+    } else {
+      leaves.push([next, value]);
+    }
+  }
+  return leaves;
+}
+
+function getNestedValue(obj, segments) {
+  let cursor = obj;
+  for (const seg of segments) {
+    if (!isPlainObject(cursor) || !Object.hasOwn(cursor, seg)) return { found: false };
+    cursor = cursor[seg];
+  }
+  return { found: true, value: cursor };
+}
+
+function toPosixNoTrailingSlash(value) {
+  const posix = value.replaceAll('\\', '/');
+  if (/^[A-Za-z]:\/+$/.test(posix)) return `${posix.slice(0, 2)}/`;
+  if (/^\/+$/.test(posix)) return '/';
+  return posix.replace(/\/+$/, '');
+}
+
+function verifyShared(cfg) {
+  if (cfg.verifyHome === undefined) return;
+
+  const skillsRoot = path.join(cfg.verifyHome, '.agents', 'skills');
+  assert.equal(fs.existsSync(skillsRoot), true, `缺少共用 skills 根目录: ${skillsRoot}`);
+
+  const rootEntries = fs.readdirSync(skillsRoot);
+  assert.equal(
+    rootEntries.some((name) => name.includes('.before-restore-')),
+    false,
+    `~/.agents/skills 内禁止出现 .before-restore-* 备份目录: ${skillsRoot}`,
+  );
+
+  for (const [skillName, requiredFiles] of Object.entries(EXPECTED_SHARED_SKILLS)) {
+    const skillDir = path.join(skillsRoot, skillName);
+    assert.equal(fs.existsSync(skillDir), true, `缺少自维护共用 skill: ${skillDir}`);
+    for (const rel of requiredFiles) {
+      assert.equal(
+        fs.existsSync(path.join(skillDir, ...rel.split('/'))),
+        true,
+        `共用 skill ${skillName} 缺少 ${rel}: ${skillDir}`,
+      );
+    }
+    assertNoPlaceholdersInDir(skillDir, `shared skill ${skillName}`);
+  }
+
+  const cfPath = path.join(cfg.verifyHome, '.agents', 'creatorframework.json');
+  if (cfg.creatorFrameworkRoot === undefined) {
+    assert.equal(fs.existsSync(cfPath), false, `未传 VERIFY_CREATORFRAMEWORK_ROOT 时不应存在 ${cfPath}`);
+  } else {
+    const parsed = readJsonFile(cfPath, '~/.agents/creatorframework.json');
+    assert.equal(
+      path.resolve(String(parsed.root ?? '')),
+      cfg.creatorFrameworkRoot,
+      '~/.agents/creatorframework.json 的 root 与预期不符',
+    );
+  }
+
+  const shouldCheckSkillBackup =
+    cfg.expectSkillBackup || (cfg.expectBackup && cfg.expectPreservedConfig);
+  if (shouldCheckSkillBackup) {
+    const backupDir = path.join(cfg.verifyHome, '.agents', '.restore-backups', 'skills');
+    assert.equal(fs.existsSync(backupDir), true, `预期存在共用 skill 目录外备份目录: ${backupDir}`);
+    const hasSkillBackup = fs.readdirSync(backupDir).some((name) => name.includes('.before-restore-'));
+    assert.equal(hasSkillBackup, true, `预期 ${backupDir} 中存在 .before-restore-* 共用 skill 备份`);
+  }
+}
+
+function verifyCodex(cfg) {
+  const codexHome = cfg.codexHome;
   const expectedTop = ['AGENTS.md', 'agents', 'config.toml', 'hooks'];
-  if (expectedCreatorFrameworkRoot !== undefined) expectedTop.push('creatorframework.json');
-  expectedTop.sort();
   const actualTop = fs
     .readdirSync(codexHome, { withFileTypes: true })
     .filter((entry) => !entry.name.includes('.before-restore-') && !isJunk(entry.name))
     .map((entry) => entry.name)
     .sort();
-  assert.deepEqual(actualTop, expectedTop, 'CODEX_HOME 顶层载荷应为恢复四项（忽略 restore 备份）');
+  assert.deepEqual(actualTop, expectedTop, 'CODEX_HOME 顶层载荷应精确匹配四项（忽略 restore 备份与系统杂物）');
+
+  assert.equal(
+    fs.existsSync(path.join(codexHome, 'creatorframework.json')),
+    false,
+    'CODEX_HOME 内不应生成旧版 creatorframework.json',
+  );
+  assert.equal(fs.existsSync(path.join(codexHome, 'skills')), false, 'CODEX_HOME 内不应出现 skills/ 双写');
 
   const configPath = path.join(codexHome, 'config.toml');
   const config = fs.readFileSync(configPath, 'utf8');
@@ -77,45 +288,186 @@ function verify(codexHome, expectedCreatorFrameworkRoot) {
   const hooksPrefix = 'node "' + codexHome.replaceAll('\\', '/') + '/hooks/';
   assert.ok(config.includes(hooksPrefix), 'config.toml 应包含渲染后的 hook 路径前缀: ' + hooksPrefix);
 
-  assert.equal(fs.existsSync(path.join(codexHome, 'AGENTS.md')), true);
+  assertNoPlaceholdersInFile(path.join(codexHome, 'AGENTS.md'), 'CODEX_HOME/AGENTS.md');
 
   const agentsDir = path.join(codexHome, 'agents');
-  assert.deepEqual(listBaseline(agentsDir), EXPECTED_AGENTS, 'agents/ 文件清单不符');
+  assert.deepEqual(listBaseline(agentsDir), EXPECTED_CODEX_AGENTS, 'agents/ 文件清单不符');
+  assertNoPlaceholdersInDir(agentsDir, 'CODEX_HOME/agents');
 
   const hooksDir = path.join(codexHome, 'hooks');
-  const extra = fs
+  const actualHooks = fs
     .readdirSync(hooksDir, { withFileTypes: true })
     .filter((entry) => entry.isFile() && !entry.name.endsWith('.test.mjs') && !isJunk(entry.name))
     .map((entry) => entry.name)
     .sort();
-  assert.deepEqual(extra, EXPECTED_HOOK_FILES, 'hooks/ 基线清单不符');
+  assert.deepEqual(actualHooks, EXPECTED_CODEX_HOOK_FILES, 'hooks/ 基线清单不符');
 
-  const creatorFrameworkPath = path.join(codexHome, 'creatorframework.json');
-  if (expectedCreatorFrameworkRoot === undefined) {
-    assert.equal(fs.existsSync(creatorFrameworkPath), false, '未传 root 时不应产生 creatorframework.json');
-  } else {
-    const parsed = JSON.parse(fs.readFileSync(creatorFrameworkPath, 'utf8'));
-    assert.equal(parsed.root, expectedCreatorFrameworkRoot, 'creatorframework.json root 不符');
-  }
-
-  if (process.env.VERIFY_EXPECT_BACKUP === '1') {
-    const hasBackup = fs
-      .readdirSync(codexHome)
-      .some((name) => name.includes('.before-restore-'));
-    assert.equal(hasBackup, true, '预期存在 .before-restore-* 备份产物，但未找到');
-  }
-
-  const homeDir = readHomeDir();
-  if (homeDir !== undefined) {
-    const skillDir = path.join(homeDir, '.agents', 'skills', 'requesting-code-review');
-    for (const relative of ['SKILL.md', 'code-reviewer.md', 'references/reviewer-contract.md', 'agents/openai.yaml']) {
-      assert.equal(fs.existsSync(path.join(skillDir, relative)), true, '通用 skill 缺少 ' + relative + ': ' + skillDir);
-    }
-    assert.equal(fs.existsSync(path.join(codexHome, 'skills')), false, 'CODEX_HOME 内不应出现 skills/ 双写');
+  if (cfg.expectBackup) {
+    const hasBackup = fs.readdirSync(codexHome).some((name) => name.includes('.before-restore-'));
+    assert.equal(hasBackup, true, '预期 CODEX_HOME 内存在 .before-restore-* 备份产物，但未找到');
   }
 }
 
-const codexHome = readCodexHome();
-const expectedCreatorFrameworkRoot = readCreatorFrameworkRoot();
-verify(codexHome, expectedCreatorFrameworkRoot);
-console.log('[verify-restore] OK: ' + codexHome);
+function verifyAntigravity(cfg) {
+  const { verifyHome, antigravityHome, claudeMemHome, expectBackup, expectPreservedConfig } = cfg;
+
+  // 1. 文本规则文件
+  const geminiMd = path.join(verifyHome, '.gemini', 'GEMINI.md');
+  const cmRuleMd = path.join(verifyHome, '.agents', 'rules', 'claude-mem-context.md');
+  assert.equal(fs.existsSync(geminiMd), true, `缺少 ${geminiMd}`);
+  assert.equal(fs.existsSync(cmRuleMd), true, `缺少 ${cmRuleMd}`);
+  assertNoPlaceholdersInFile(geminiMd, 'GEMINI.md');
+  assertNoPlaceholdersInFile(cmRuleMd, 'claude-mem-context.md');
+
+  // 2. 读取仓库模板作为唯一权威校验基准
+  const configTemplate = JSON.parse(
+    fs.readFileSync(path.join(REPO_ROOT, 'antigravity', 'config.template.json'), 'utf8'),
+  );
+  const settingsTemplate = JSON.parse(
+    fs.readFileSync(path.join(REPO_ROOT, 'antigravity', 'claude-mem', 'settings.template.json'), 'utf8'),
+  );
+
+  // 3. 校验全部 6 份 JSON 合法且无残留占位符
+  const liveConfig = readJsonFile(path.join(antigravityHome, 'config.json'), 'config.json');
+  const liveSkills = readJsonFile(path.join(antigravityHome, 'skills.json'), 'skills.json');
+  const liveHooks = readJsonFile(path.join(antigravityHome, 'hooks.json'), 'hooks.json');
+  const liveMcp = readJsonFile(path.join(antigravityHome, 'mcp_config.json'), 'mcp_config.json');
+  readJsonFile(
+    path.join(antigravityHome, 'sidecars', 'claude-mem-personal-distill', 'sidecar.json'),
+    'sidecar.json',
+  );
+  const liveSettings = readJsonFile(path.join(claudeMemHome, 'settings.json'), 'claude-mem/settings.json');
+
+  const distillScript = path.join(claudeMemHome, 'scripts', 'collect-personal-distill.mjs');
+  assert.equal(fs.existsSync(distillScript), true, `缺少 ${distillScript}`);
+
+  // 4. 校验 config.json 全部 15 个白名单受管叶路径
+  const configLeaves = collectLeafEntries(configTemplate);
+  assert.equal(configLeaves.length, 15, 'config.template.json 受管叶路径应为 15 项');
+  for (const [segments, expectedVal] of configLeaves) {
+    const actual = getNestedValue(liveConfig, segments);
+    assert.equal(actual.found, true, `config.json 缺少受管键 ${segments.join('.')}`);
+    assert.deepEqual(actual.value, expectedVal, `config.json 受管键 ${segments.join('.')} 与模板不符`);
+  }
+
+  // 5. 校验 ~/.claude-mem/settings.json 全部 30 个受管键
+  const settingsEntries = Object.entries(settingsTemplate);
+  assert.equal(settingsEntries.length, 30, 'settings.template.json 受管键应为 30 项');
+  for (const [key, expectedVal] of settingsEntries) {
+    assert.equal(Object.hasOwn(liveSettings, key), true, `claude-mem/settings.json 缺少受管键 ${key}`);
+    assert.deepEqual(liveSettings[key], expectedVal, `claude-mem/settings.json 受管键 ${key} 与模板不符`);
+  }
+
+  // 6. 校验 skills.json、hooks.json、mcp_config.json 受管结构
+  const posixHome = toPosixNoTrailingSlash(verifyHome);
+  const expectedSkillsPath = posixHome.endsWith('/') ? `${posixHome}.agents/skills` : `${posixHome}/.agents/skills`;
+  assert.equal(Array.isArray(liveSkills.entries), true, 'skills.json.entries 必须是数组');
+  assert.equal(
+    liveSkills.entries.some((item) => isPlainObject(item) && item.path === expectedSkillsPath),
+    true,
+    `skills.json.entries 应包含 ${expectedSkillsPath}`,
+  );
+  assert.equal(isPlainObject(liveHooks['claude-mem']), true, 'hooks.json 缺少 claude-mem 对象');
+  assert.equal(
+    isPlainObject(liveMcp.mcpServers) && isPlainObject(liveMcp.mcpServers['claude-mem']),
+    true,
+    'mcp_config.json 缺少 mcpServers["claude-mem"] 对象',
+  );
+
+  // 7. 老机保留态正向断言（绝不打印敏感值）
+  if (expectPreservedConfig) {
+    assert.ok(liveConfig.plugins?.superpowers?.installedFrom, '预期保留 config.json 的 plugins.superpowers.installedFrom');
+    assert.ok(isPlainObject(liveConfig.plugins?.gdrive), '预期保留 config.json 的 plugins.gdrive');
+    assert.ok(isPlainObject(liveConfig.sidecars), '预期保留 config.json 的 sidecars');
+    assert.ok(liveConfig.userSettings?.remoteControlHostname, '预期保留 config.json 的 userSettings.remoteControlHostname');
+    assert.ok(isPlainObject(liveMcp.mcpServers?.peekaboo), '预期保留 mcp_config.json 的 peekaboo');
+    assert.ok(
+      Object.keys(liveHooks).some((key) => key !== 'claude-mem'),
+      '预期保留 hooks.json 中其他用户自定义 hook 组',
+    );
+    assert.ok(
+      typeof liveSettings.CLAUDE_MEM_GEMINI_API_KEY === 'string' && liveSettings.CLAUDE_MEM_GEMINI_API_KEY.trim().length > 0,
+      '预期保留 ~/.claude-mem/settings.json 中的 CLAUDE_MEM_GEMINI_API_KEY',
+    );
+    assert.ok(
+      typeof liveSettings.CLAUDE_MEM_CLOUD_SYNC_DEVICE_ID === 'string' && liveSettings.CLAUDE_MEM_CLOUD_SYNC_DEVICE_ID.trim().length > 0,
+      '预期保留 ~/.claude-mem/settings.json 中的 CLAUDE_MEM_CLOUD_SYNC_DEVICE_ID',
+    );
+    assert.ok(
+      isPlainObject(liveSettings.CLAUDE_MEM_PROJECT_ENVIRONMENTS),
+      '预期保留 ~/.claude-mem/settings.json 中的 CLAUDE_MEM_PROJECT_ENVIRONMENTS',
+    );
+  }
+
+  // 8. plugins/codex-migrated/ 基线与清理校验
+  const pluginDir = path.join(antigravityHome, 'plugins', 'codex-migrated');
+  assert.equal(fs.existsSync(pluginDir), true, `缺少插件目录: ${pluginDir}`);
+  assert.equal(pathEntryExists(path.join(pluginDir, 'skills')), false, 'codex-migrated/skills/ 遗留软链目录不应存在');
+  assert.equal(
+    pathEntryExists(path.join(pluginDir, 'hooks', 'net-guard-commit.mjs')),
+    false,
+    '已排除的 net-guard-commit.mjs 不应存在',
+  );
+
+  const pluginTop = fs
+    .readdirSync(pluginDir, { withFileTypes: true })
+    .filter((entry) => !entry.name.includes('.before-restore-') && !isJunk(entry.name))
+    .map((entry) => entry.name)
+    .sort();
+  if (!expectPreservedConfig) {
+    assert.deepEqual(pluginTop, EXPECTED_CODEX_MIGRATED_TOP, '空机 codex-migrated/ 顶层应精确匹配 6 项');
+  } else {
+    for (const required of EXPECTED_CODEX_MIGRATED_TOP) {
+      assert.ok(pluginTop.includes(required), `codex-migrated/ 缺少受管子项: ${required}`);
+    }
+  }
+
+  const pluginHooksJson = readJsonFile(path.join(pluginDir, 'hooks.json'), 'codex-migrated/hooks.json');
+  const pluginHooksDir = path.join(pluginDir, 'hooks');
+  const actualPluginHooks = fs
+    .readdirSync(pluginHooksDir, { withFileTypes: true })
+    .filter((entry) => entry.isFile() && !entry.name.endsWith('.test.mjs') && !isJunk(entry.name))
+    .map((entry) => entry.name)
+    .sort();
+  assert.deepEqual(actualPluginHooks, EXPECTED_CODEX_MIGRATED_HOOKS, 'codex-migrated/hooks/ 非测试脚本基线不符');
+  assert.equal(fs.existsSync(path.join(pluginHooksDir, 'lib', 'hook-utils.mjs')), true, '缺少 hook-utils.mjs');
+
+  const hookCommandScripts = new Set();
+  const collectCommands = (node) => {
+    if (Array.isArray(node)) {
+      for (const item of node) collectCommands(item);
+    } else if (isPlainObject(node)) {
+      if (typeof node.command === 'string') {
+        const match = node.command.match(/\.\/hooks\/([A-Za-z0-9._-]+\.mjs)/);
+        if (match) hookCommandScripts.add(match[1]);
+      }
+      for (const value of Object.values(node)) collectCommands(value);
+    }
+  };
+  collectCommands(pluginHooksJson);
+  assert.equal(hookCommandScripts.size, 6, 'codex-migrated/hooks.json 应引用 6 个活动 hook 脚本');
+  for (const scriptName of hookCommandScripts) {
+    assert.equal(fs.existsSync(path.join(pluginHooksDir, scriptName)), true, `hooks.json 引用的脚本缺失: ${scriptName}`);
+  }
+
+  assertNoPlaceholdersInDir(path.join(pluginDir, 'rules'), 'codex-migrated/rules');
+  assertNoPlaceholdersInDir(path.join(pluginDir, 'agents'), 'codex-migrated/agents');
+
+  // 9. Antigravity 备份哨兵校验
+  if (expectBackup) {
+    const hasAgBackup =
+      fs.readdirSync(antigravityHome).some((name) => name.includes('.before-restore-')) ||
+      fs.readdirSync(claudeMemHome).some((name) => name.includes('.before-restore-'));
+    assert.equal(hasAgBackup, true, '预期 Antigravity / claude-mem 目录内存在 .before-restore-* 备份产物');
+  }
+}
+
+const cfg = readConfigFromEnv();
+verifyShared(cfg);
+if (cfg.target === 'all' || cfg.target === 'codex') {
+  verifyCodex(cfg);
+}
+if (cfg.target === 'all' || cfg.target === 'antigravity') {
+  verifyAntigravity(cfg);
+}
+console.log(`[verify-restore] OK (${cfg.target}): ${cfg.verifyHome ?? cfg.codexHome}`);

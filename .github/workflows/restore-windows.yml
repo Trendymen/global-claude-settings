@@ -20,56 +20,154 @@ jobs:
         with:
           node-version: 22
 
-      - name: Check scripts
+      - name: Check scripts and run all tests
         run: |
           npm run check
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Restore (default)
+      - name: Restore (empty HOME default all + status in-sync)
         env:
           FAKE_HOME: ${{ runner.temp }}\fake-home
         run: |
           $env:USERPROFILE = $env:FAKE_HOME
+          $env:HOME = $env:FAKE_HOME
           New-Item -ItemType Directory -Force -Path $env:FAKE_HOME | Out-Null
           node install.mjs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $env:CODEX_HOME = "$env:FAKE_HOME\.codex"
+          $env:VERIFY_TARGET = 'all'
           $env:VERIFY_HOME = $env:FAKE_HOME
+          $env:CODEX_HOME = "$env:FAKE_HOME\.codex"
           node scripts/verify-restore.mjs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $statusOutput = node install.mjs --status
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $statusOutput | Write-Output
+          if ($statusOutput | Select-String -Pattern '\[status\] (diff|repo-only|home-only)' -Quiet) {
+            Write-Error 'empty HOME restore 后存在非 in-sync 条目'
+            exit 1
+          }
 
-      - name: Restore (creatorframework-path, backup path)
+      - name: Restore (existing machine upgrade, preserved config, legacy junctions, out-of-band backup)
         env:
-          FAKE_HOME: ${{ runner.temp }}\fake-home-cf
+          FAKE_HOME: ${{ runner.temp }}\fake-home-upgrade
         run: |
           $env:USERPROFILE = $env:FAKE_HOME
+          $env:HOME = $env:FAKE_HOME
           New-Item -ItemType Directory -Force -Path "$env:FAKE_HOME\.codex\hooks" | Out-Null
           New-Item -ItemType Directory -Force -Path "$env:FAKE_HOME\.codex\agents" | Out-Null
-          Set-Content -Path "$env:FAKE_HOME\.codex\AGENTS.md" -Value 'old agents'
-          Set-Content -Path "$env:FAKE_HOME\.codex\hooks\local-only.mjs" -Value 'local-only'
+          New-Item -ItemType Directory -Force -Path "$env:FAKE_HOME\.gemini\config\plugins\codex-migrated\skills" | Out-Null
+          New-Item -ItemType Directory -Force -Path "$env:FAKE_HOME\.gemini\config\plugins\codex-migrated\agent-tools" | Out-Null
+          New-Item -ItemType Directory -Force -Path "$env:FAKE_HOME\.claude-mem" | Out-Null
+          New-Item -ItemType Directory -Force -Path "$env:FAKE_HOME\.agents\skills\requesting-code-review" | Out-Null
+          New-Item -ItemType Directory -Force -Path "$env:FAKE_HOME\.agents\skills\shuorenhua" | Out-Null
+          New-Item -ItemType Junction -Path "$env:FAKE_HOME\.gemini\config\plugins\codex-migrated\skills\requesting-code-review" -Target "$env:FAKE_HOME\.agents\skills\requesting-code-review" | Out-Null
+          New-Item -ItemType Junction -Path "$env:FAKE_HOME\.gemini\config\plugins\codex-migrated\skills\shuorenhua" -Target "$env:FAKE_HOME\.agents\skills\shuorenhua" | Out-Null
+          node --input-type=module -e '
+            import fs from "node:fs";
+            import path from "node:path";
+            const home = process.env.FAKE_HOME;
+            fs.writeFileSync(path.join(home, ".codex/AGENTS.md"), "old agents\n");
+            fs.writeFileSync(path.join(home, ".codex/hooks/local-only.mjs"), "local-only\n");
+            fs.writeFileSync(path.join(home, ".agents/skills/requesting-code-review/SKILL.md"), "old skill\n");
+            fs.writeFileSync(path.join(home, ".gemini/config/plugins/codex-migrated/agent-tools/keep.txt"), "keep me\n");
+            fs.writeFileSync(path.join(home, ".gemini/config/config.json"), JSON.stringify({
+              plugins: {
+                superpowers: { enabled: true, installedFrom: "marketplace" },
+                gdrive: { enabled: true, installedFrom: "marketplace" },
+                "engram-memory": { enabled: false }
+              },
+              sidecars: { "claude-mem-personal-distill": { projectId: "ci-proj" } },
+              userSettings: { remoteControlHostname: "ci-win-host", themeMode: "OLD" }
+            }, null, 2) + "\n");
+            fs.writeFileSync(path.join(home, ".gemini/config/mcp_config.json"), JSON.stringify({
+              mcpServers: { peekaboo: { command: "npx", args: ["-y", "@steipete/peekaboo"] } }
+            }, null, 2) + "\n");
+            fs.writeFileSync(path.join(home, ".gemini/config/hooks.json"), JSON.stringify({
+              "custom-user-hooks": { Stop: [] }
+            }, null, 2) + "\n");
+            fs.writeFileSync(path.join(home, ".claude-mem/settings.json"), JSON.stringify({
+              CLAUDE_MEM_GEMINI_API_KEY: "CI_FAKE_KEY_VALUE",
+              CLAUDE_MEM_CLOUD_SYNC_DEVICE_ID: "ci-device-uuid",
+              CLAUDE_MEM_PROJECT_ENVIRONMENTS: { demo: "C:\\demo" },
+              CLAUDE_MEM_MODE: "old-mode"
+            }, null, 2) + "\n");
+          '
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           node install.mjs --creatorframework-path "$env:GITHUB_WORKSPACE\CreatorFramework"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:VERIFY_TARGET = 'all'
+          $env:VERIFY_HOME = $env:FAKE_HOME
           $env:CODEX_HOME = "$env:FAKE_HOME\.codex"
           $env:VERIFY_CREATORFRAMEWORK_ROOT = "$env:GITHUB_WORKSPACE\CreatorFramework"
           $env:VERIFY_EXPECT_BACKUP = '1'
-          $env:VERIFY_HOME = $env:FAKE_HOME
+          $env:VERIFY_EXPECT_PRESERVED_CONFIG = '1'
           node scripts/verify-restore.mjs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $keepContent = (Get-Content -Raw "$env:FAKE_HOME\.gemini\config\plugins\codex-migrated\agent-tools\keep.txt").Trim()
+          if ($keepContent -ne 'keep me') {
+            Write-Error 'agent-tools/keep.txt 受损'
+            exit 1
+          }
 
-      - name: Wrapper smoke (install.ps1 --help)
+      - name: Single-target isolation (--target codex and --target antigravity)
+        env:
+          FAKE_HOME_CODEX: ${{ runner.temp }}\fake-home-codex
+          FAKE_HOME_AG: ${{ runner.temp }}\fake-home-ag
+        run: |
+          New-Item -ItemType Directory -Force -Path $env:FAKE_HOME_CODEX | Out-Null
+          New-Item -ItemType Directory -Force -Path $env:FAKE_HOME_AG | Out-Null
+
+          $env:USERPROFILE = $env:FAKE_HOME_CODEX
+          $env:HOME = $env:FAKE_HOME_CODEX
+          node install.mjs --target codex
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:VERIFY_TARGET = 'codex'
+          $env:VERIFY_HOME = $env:FAKE_HOME_CODEX
+          $env:CODEX_HOME = "$env:FAKE_HOME_CODEX\.codex"
+          node scripts/verify-restore.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ((Test-Path "$env:FAKE_HOME_CODEX\.gemini") -or (Test-Path "$env:FAKE_HOME_CODEX\.claude-mem")) {
+            Write-Error '--target codex 不应创建 .gemini 或 .claude-mem'
+            exit 1
+          }
+
+          $env:USERPROFILE = $env:FAKE_HOME_AG
+          $env:HOME = $env:FAKE_HOME_AG
+          node install.mjs --target antigravity
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:VERIFY_TARGET = 'antigravity'
+          $env:VERIFY_HOME = $env:FAKE_HOME_AG
+          node scripts/verify-restore.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (Test-Path "$env:FAKE_HOME_AG\.codex") {
+            Write-Error '--target antigravity 不应创建 .codex'
+            exit 1
+          }
+
+      - name: Wrapper smoke, pull dry-run, status, and external skills dry-run
+        env:
+          FAKE_HOME: ${{ runner.temp }}\fake-home-upgrade
         run: |
           ./install.ps1 --help
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-      - name: Pull dry-run (plan computed, repo clean)
-        env:
-          FAKE_HOME: ${{ runner.temp }}\fake-home-cf
-        run: |
           $env:USERPROFILE = $env:FAKE_HOME
-          node install.mjs --pull-from-home --dry-run > dry-run.log
+          $env:HOME = $env:FAKE_HOME
+          $dryRunOut = node install.mjs --pull-from-home --dry-run
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $planHasWrites = Select-String -Path dry-run.log -Pattern '\[dry-run\] write' -Quiet
-          if (-not $planHasWrites) { Get-Content dry-run.log; Write-Error 'dry-run 计划中缺少 write 动作'; exit 1 }
+          if (-not ($dryRunOut | Select-String -Pattern '\[dry-run\] write' -Quiet)) {
+            $dryRunOut | Write-Output
+            Write-Error 'dry-run 计划中缺少 write 动作'
+            exit 1
+          }
+          node install.mjs --status
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $extOut = node scripts/install-external-skills.mjs --dry-run
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $extOut | Write-Output
+          if (-not ($extOut | Select-String -Pattern 'npx\.cmd -y skills add' -Quiet)) {
+            Write-Error '外部 skills dry-run 未输出 npx.cmd 计划'
+            exit 1
+          }
           $status = git status --porcelain
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          if ($status) { Write-Output $status; Write-Error 'repo polluted by pull dry-run'; exit 1 }
+          if ($status) { Write-Output $status; Write-Error 'repo polluted by dry-run or status'; exit 1 }
