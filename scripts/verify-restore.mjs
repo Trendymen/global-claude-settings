@@ -159,7 +159,10 @@ function listBaseline(dir) {
 
 function assertNoPlaceholdersInFile(filePath, label) {
   const content = fs.readFileSync(filePath, 'utf8');
-  assert.doesNotMatch(content, PLACEHOLDER_RE, `${label} 不应残留占位符: ${filePath}`);
+  const match = content.match(PLACEHOLDER_RE);
+  if (match) {
+    assert.fail(`${label} 不应残留占位符 (${match[0]}): ${filePath}`);
+  }
 }
 
 function assertNoPlaceholdersInDir(dirPath, label) {
@@ -177,12 +180,15 @@ function assertNoPlaceholdersInDir(dirPath, label) {
 function readJsonFile(filePath, label) {
   assert.equal(fs.existsSync(filePath), true, `缺少 ${label}: ${filePath}`);
   const raw = fs.readFileSync(filePath, 'utf8');
-  assert.doesNotMatch(raw, PLACEHOLDER_RE, `${label} 不应残留占位符: ${filePath}`);
+  const placeholderMatch = raw.match(PLACEHOLDER_RE);
+  if (placeholderMatch) {
+    assert.fail(`${label} 不应残留占位符 (${placeholderMatch[0]}): ${filePath}`);
+  }
   let parsed;
   try {
     parsed = JSON.parse(raw);
-  } catch (err) {
-    assert.fail(`${label} 不是合法 JSON (${filePath}): ${err.message}`);
+  } catch {
+    assert.fail(`${label} 不是合法 JSON: ${filePath}`);
   }
   assert.equal(isPlainObject(parsed), true, `${label} 顶层必须是 JSON 对象: ${filePath}`);
   return parsed;
@@ -249,7 +255,12 @@ function verifyShared(cfg) {
   } else {
     const parsed = readJsonFile(cfPath, '~/.agents/creatorframework.json');
     assert.equal(
-      path.resolve(String(parsed.root ?? '')),
+      typeof parsed.root === 'string' && parsed.root.trim() !== '' && path.isAbsolute(parsed.root),
+      true,
+      '~/.agents/creatorframework.json 的 root 必须是非空绝对路径',
+    );
+    assert.equal(
+      path.resolve(parsed.root),
       cfg.creatorFrameworkRoot,
       '~/.agents/creatorframework.json 的 root 与预期不符',
     );
@@ -284,7 +295,9 @@ function verifyCodex(cfg) {
 
   const configPath = path.join(codexHome, 'config.toml');
   const config = fs.readFileSync(configPath, 'utf8');
-  assert.doesNotMatch(config, /\{\{CODEX_HOME\}\}/, 'config.toml 不应残留占位符');
+  if (/\{\{CODEX_HOME\}\}/.test(config)) {
+    assert.fail(`config.toml 不应残留占位符 ({{CODEX_HOME}}): ${configPath}`);
+  }
   const hooksPrefix = 'node "' + codexHome.replaceAll('\\', '/') + '/hooks/';
   assert.ok(config.includes(hooksPrefix), 'config.toml 应包含渲染后的 hook 路径前缀: ' + hooksPrefix);
 

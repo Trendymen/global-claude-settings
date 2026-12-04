@@ -110,6 +110,14 @@ test('hooks 基线漂移与 config.toml / AGENTS.md 残留占位符均被拦截'
     const placeholder = runVerify({ CODEX_HOME: fixture.codexHome });
     assert.equal(placeholder.status, 1);
     assert.match(placeholder.stderr + placeholder.stdout, /占位符/);
+
+    // 恢复 config.toml 后，向 AGENTS.md 注入 {{HOME}} 残留占位符也应被拦截
+    const hooksPrefix = 'node "' + fixture.codexHome.replaceAll('\\', '/') + '/hooks/';
+    fs.writeFileSync(path.join(fixture.codexHome, 'config.toml'), hooksPrefix + 'prefer-node-script.mjs"\n');
+    fs.writeFileSync(path.join(fixture.codexHome, 'AGENTS.md'), 'path: {{HOME}}/.agents/skills\n');
+    const agentsPlaceholder = runVerify({ CODEX_HOME: fixture.codexHome });
+    assert.equal(agentsPlaceholder.status, 1);
+    assert.match(agentsPlaceholder.stderr + agentsPlaceholder.stdout, /占位符/);
   } finally {
     fs.rmSync(fixture.root, { recursive: true, force: true });
   }
@@ -156,13 +164,21 @@ test('VERIFY_TARGET=codex 传 VERIFY_CREATORFRAMEWORK_ROOT 缺 VERIFY_HOME 返�
     });
     assert.equal(unexpected.status, 1);
 
-    // root 不匹配 -> 失败
+    // root 不匹配与相对路径 "." -> 均失败
     const mismatched = runVerify({
       VERIFY_TARGET: 'codex',
       VERIFY_HOME: homeDir,
       VERIFY_CREATORFRAMEWORK_ROOT: path.join(root, 'OtherCF'),
     });
     assert.equal(mismatched.status, 1);
+
+    fs.writeFileSync(path.join(homeDir, '.agents', 'creatorframework.json'), JSON.stringify({ root: '.' }));
+    const relativeCf = runVerify({
+      VERIFY_TARGET: 'codex',
+      VERIFY_HOME: homeDir,
+      VERIFY_CREATORFRAMEWORK_ROOT: process.cwd(),
+    });
+    assert.equal(relativeCf.status, 1);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
@@ -188,6 +204,22 @@ test('VERIFY_TARGET=antigravity（无需 CODEX_HOME）与 VERIFY_TARGET=all 覆�
       );
       const ok = runVerify({ VERIFY_TARGET: 'antigravity', VERIFY_HOME: homeDir });
       assert.equal(ok.status, 0, ok.stderr);
+
+      // 空机出现非受管目录 agent-tools/ -> 拦截失败
+      const agPluginDir = path.join(homeDir, '.gemini', 'config', 'plugins', 'codex-migrated');
+      fs.mkdirSync(path.join(agPluginDir, 'agent-tools'));
+      assert.equal(runVerify({ VERIFY_TARGET: 'antigravity', VERIFY_HOME: homeDir }).status, 1);
+      fs.rmSync(path.join(agPluginDir, 'agent-tools'), { recursive: true, force: true });
+
+      // 遗留 plugins/codex-migrated/skills/（含目录或悬空软链）未清理 -> 拦截失败
+      const legacySkillsPath = path.join(agPluginDir, 'skills');
+      if (HOST !== 'win32') {
+        fs.symlinkSync(path.join(root, 'nonexistent-target'), legacySkillsPath);
+      } else {
+        fs.mkdirSync(legacySkillsPath);
+      }
+      assert.equal(runVerify({ VERIFY_TARGET: 'antigravity', VERIFY_HOME: homeDir }).status, 1);
+      fs.rmSync(legacySkillsPath, { recursive: true, force: true });
 
       // 若 ~/.agents/skills/ 内出现 .before-restore-* -> 拦截失败
       fs.mkdirSync(path.join(homeDir, '.agents', 'skills', 'requesting-code-review.before-restore-1-1'));
@@ -285,6 +317,87 @@ test('VERIFY_TARGET=antigravity（无需 CODEX_HOME）与 VERIFY_TARGET=all 覆�
         VERIFY_EXPECT_PRESERVED_CONFIG: '1',
       });
       assert.equal(forbiddenHook.status, 1);
+      fs.rmSync(path.join(pluginDir, 'hooks', 'net-guard-commit.mjs'));
+
+      // config.json 受管键漂移 -> 拦截失败
+      const origConfig = fs.readFileSync(path.join(agHome, 'config.json'), 'utf8');
+      const driftedConfig = JSON.parse(origConfig);
+      driftedConfig.userSettings.themeMode = 'DRIFTED';
+      fs.writeFileSync(path.join(agHome, 'config.json'), JSON.stringify(driftedConfig, null, 2));
+      assert.equal(
+        runVerify({
+          VERIFY_TARGET: 'antigravity',
+          VERIFY_HOME: homeDir,
+          VERIFY_CREATORFRAMEWORK_ROOT: cfRoot,
+          VERIFY_EXPECT_PRESERVED_CONFIG: '1',
+        }).status,
+        1,
+      );
+      fs.writeFileSync(path.join(agHome, 'config.json'), origConfig);
+
+      // VERIFY_EXPECT_PRESERVED_CONFIG=1 下删除保留的 peekaboo -> 拦截失败
+      const origMcp = fs.readFileSync(path.join(agHome, 'mcp_config.json'), 'utf8');
+      const missingPeekaboo = JSON.parse(origMcp);
+      delete missingPeekaboo.mcpServers.peekaboo;
+      fs.writeFileSync(path.join(agHome, 'mcp_config.json'), JSON.stringify(missingPeekaboo, null, 2));
+      assert.equal(
+        runVerify({
+          VERIFY_TARGET: 'antigravity',
+          VERIFY_HOME: homeDir,
+          VERIFY_CREATORFRAMEWORK_ROOT: cfRoot,
+          VERIFY_EXPECT_PRESERVED_CONFIG: '1',
+        }).status,
+        1,
+      );
+      fs.writeFileSync(path.join(agHome, 'mcp_config.json'), origMcp);
+
+      // settings.json 密钥防泄露：残留占位符、语法损坏与受管键漂移失败时均不得输出 CLAUDE_MEM_GEMINI_API_KEY 原文
+      const secretVal = 'SECRET_VERIFY_SHOULD_NOT_LEAK_98765';
+      const origSettings = fs.readFileSync(path.join(claudeMemHome, 'settings.json'), 'utf8');
+      const baseSettings = JSON.parse(origSettings);
+      baseSettings.CLAUDE_MEM_GEMINI_API_KEY = secretVal;
+
+      // (a) 占位符残留
+      fs.writeFileSync(
+        path.join(claudeMemHome, 'settings.json'),
+        JSON.stringify({ ...baseSettings, CLAUDE_MEM_MEMORY_WATCH_ROOTS: '{{HOME}}/notes' }, null, 2),
+      );
+      const leakedPlaceholder = runVerify({
+        VERIFY_TARGET: 'antigravity',
+        VERIFY_HOME: homeDir,
+        VERIFY_CREATORFRAMEWORK_ROOT: cfRoot,
+        VERIFY_EXPECT_PRESERVED_CONFIG: '1',
+      });
+      assert.equal(leakedPlaceholder.status, 1);
+      assert.equal((leakedPlaceholder.stdout + leakedPlaceholder.stderr).includes(secretVal), false, '占位符报错不得泄露密钥');
+
+      // (b) 密钥附近 JSON 语法损坏
+      fs.writeFileSync(
+        path.join(claudeMemHome, 'settings.json'),
+        `{"CLAUDE_MEM_GEMINI_API_KEY": ${secretVal}}`,
+      );
+      const leakedSyntax = runVerify({
+        VERIFY_TARGET: 'antigravity',
+        VERIFY_HOME: homeDir,
+        VERIFY_CREATORFRAMEWORK_ROOT: cfRoot,
+        VERIFY_EXPECT_PRESERVED_CONFIG: '1',
+      });
+      assert.equal(leakedSyntax.status, 1);
+      assert.equal((leakedSyntax.stdout + leakedSyntax.stderr).includes(secretVal), false, 'JSON 语法报错不得泄露密钥');
+
+      // (c) 受管键漂移
+      fs.writeFileSync(
+        path.join(claudeMemHome, 'settings.json'),
+        JSON.stringify({ ...baseSettings, CLAUDE_MEM_MODE: 'drifted-mode' }, null, 2),
+      );
+      const leakedDrift = runVerify({
+        VERIFY_TARGET: 'antigravity',
+        VERIFY_HOME: homeDir,
+        VERIFY_CREATORFRAMEWORK_ROOT: cfRoot,
+        VERIFY_EXPECT_PRESERVED_CONFIG: '1',
+      });
+      assert.equal(leakedDrift.status, 1);
+      assert.equal((leakedDrift.stdout + leakedDrift.stderr).includes(secretVal), false, '漂移报错不得泄露密钥');
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
     }
@@ -315,6 +428,8 @@ test('缺少或非法环境变量与相对路径均返回 usage 错误码 2', ()
   assert.equal(runVerify({ VERIFY_TARGET: 'all' }).status, 2);
   assert.equal(runVerify({ VERIFY_TARGET: 'antigravity', VERIFY_HOME: 'relative/home' }).status, 2);
   assert.equal(runVerify({ CODEX_HOME: 'relative/.codex' }).status, 2);
+  assert.equal(runVerify({ VERIFY_TARGET: 'codex', CODEX_HOME: '/tmp/c', VERIFY_EXPECT_BACKUP: 'yes' }).status, 2);
+  assert.equal(runVerify({ VERIFY_TARGET: 'codex', CODEX_HOME: '/tmp/c', VERIFY_EXPECT_SKILL_BACKUP: '1' }).status, 2);
 
   const fixture = makeCodexHome();
   try {

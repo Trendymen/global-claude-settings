@@ -42,6 +42,10 @@ jobs:
           $statusOutput = node install.mjs --status
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $statusOutput | Write-Output
+          if (-not ($statusOutput | Select-String -Pattern '\[status\] in-sync' -Quiet)) {
+            Write-Error 'empty HOME restore 后缺少 [status] in-sync 输出'
+            exit 1
+          }
           if ($statusOutput | Select-String -Pattern '\[status\] (diff|repo-only|home-only)' -Quiet) {
             Write-Error 'empty HOME restore 后存在非 in-sync 条目'
             exit 1
@@ -62,13 +66,14 @@ jobs:
           New-Item -ItemType Directory -Force -Path "$env:FAKE_HOME\.agents\skills\shuorenhua" | Out-Null
           New-Item -ItemType Junction -Path "$env:FAKE_HOME\.gemini\config\plugins\codex-migrated\skills\requesting-code-review" -Target "$env:FAKE_HOME\.agents\skills\requesting-code-review" | Out-Null
           New-Item -ItemType Junction -Path "$env:FAKE_HOME\.gemini\config\plugins\codex-migrated\skills\shuorenhua" -Target "$env:FAKE_HOME\.agents\skills\shuorenhua" | Out-Null
-          node --input-type=module -e '
+          @'
             import fs from "node:fs";
             import path from "node:path";
             const home = process.env.FAKE_HOME;
             fs.writeFileSync(path.join(home, ".codex/AGENTS.md"), "old agents\n");
             fs.writeFileSync(path.join(home, ".codex/hooks/local-only.mjs"), "local-only\n");
             fs.writeFileSync(path.join(home, ".agents/skills/requesting-code-review/SKILL.md"), "old skill\n");
+            fs.writeFileSync(path.join(home, ".agents/skills/shuorenhua/SKILL.md"), "keep shuorenhua\n");
             fs.writeFileSync(path.join(home, ".gemini/config/plugins/codex-migrated/agent-tools/keep.txt"), "keep me\n");
             fs.writeFileSync(path.join(home, ".gemini/config/config.json"), JSON.stringify({
               plugins: {
@@ -91,7 +96,7 @@ jobs:
               CLAUDE_MEM_PROJECT_ENVIRONMENTS: { demo: "C:\\demo" },
               CLAUDE_MEM_MODE: "old-mode"
             }, null, 2) + "\n");
-          '
+          '@ | node --input-type=module
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           node install.mjs --creatorframework-path "$env:GITHUB_WORKSPACE\CreatorFramework"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -106,6 +111,11 @@ jobs:
           $keepContent = (Get-Content -Raw "$env:FAKE_HOME\.gemini\config\plugins\codex-migrated\agent-tools\keep.txt").Trim()
           if ($keepContent -ne 'keep me') {
             Write-Error 'agent-tools/keep.txt 受损'
+            exit 1
+          }
+          $keepShuorenhua = (Get-Content -Raw "$env:FAKE_HOME\.agents\skills\shuorenhua\SKILL.md").Trim()
+          if ($keepShuorenhua -ne 'keep shuorenhua') {
+            Write-Error '清理遗留 Junction 后 ~/.agents/skills/shuorenhua 受损'
             exit 1
           }
 
@@ -131,6 +141,7 @@ jobs:
             exit 1
           }
 
+          Remove-Item Env:CODEX_HOME -ErrorAction SilentlyContinue
           $env:USERPROFILE = $env:FAKE_HOME_AG
           $env:HOME = $env:FAKE_HOME_AG
           node install.mjs --target antigravity

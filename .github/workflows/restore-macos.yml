@@ -30,6 +30,10 @@ jobs:
           VERIFY_TARGET=all VERIFY_HOME="$FAKE_HOME" CODEX_HOME="$FAKE_HOME/.codex" node scripts/verify-restore.mjs
           HOME="$FAKE_HOME" node install.mjs --status > "${RUNNER_TEMP:-/tmp}/status-empty.log"
           cat "${RUNNER_TEMP:-/tmp}/status-empty.log"
+          if ! grep -Eq '\[status\] in-sync' "${RUNNER_TEMP:-/tmp}/status-empty.log"; then
+            echo 'empty HOME restore 后缺少 [status] in-sync 输出'
+            exit 1
+          fi
           if grep -Eq '\[status\] (diff|repo-only|home-only)' "${RUNNER_TEMP:-/tmp}/status-empty.log"; then
             echo 'empty HOME restore 后存在非 in-sync 条目'
             exit 1
@@ -47,6 +51,7 @@ jobs:
           printf 'old agents\n' > "$FAKE_HOME/.codex/AGENTS.md"
           printf 'local-only\n' > "$FAKE_HOME/.codex/hooks/local-only.mjs"
           printf 'old skill\n' > "$FAKE_HOME/.agents/skills/requesting-code-review/SKILL.md"
+          printf 'keep shuorenhua\n' > "$FAKE_HOME/.agents/skills/shuorenhua/SKILL.md"
           printf 'keep me\n' > "$FAKE_HOME/.gemini/config/plugins/codex-migrated/agent-tools/keep.txt"
           ln -s "$FAKE_HOME/.agents/skills/requesting-code-review" "$FAKE_HOME/.gemini/config/plugins/codex-migrated/skills/requesting-code-review"
           ln -s "$FAKE_HOME/.agents/skills/shuorenhua" "$FAKE_HOME/.gemini/config/plugins/codex-migrated/skills/shuorenhua"
@@ -80,6 +85,10 @@ jobs:
           VERIFY_TARGET=all VERIFY_HOME="$FAKE_HOME" CODEX_HOME="$FAKE_HOME/.codex" VERIFY_CREATORFRAMEWORK_ROOT="$GITHUB_WORKSPACE/CreatorFramework" VERIFY_EXPECT_BACKUP=1 VERIFY_EXPECT_PRESERVED_CONFIG=1 node scripts/verify-restore.mjs
           if [ "$(cat "$FAKE_HOME/.gemini/config/plugins/codex-migrated/agent-tools/keep.txt")" != "keep me" ]; then
             echo 'agent-tools/keep.txt 受损'
+            exit 1
+          fi
+          if [ "$(cat "$FAKE_HOME/.agents/skills/shuorenhua/SKILL.md")" != "keep shuorenhua" ]; then
+            echo '清理遗留软链后 ~/.agents/skills/shuorenhua 受损'
             exit 1
           fi
 
