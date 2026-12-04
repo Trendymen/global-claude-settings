@@ -27,8 +27,10 @@ test('isHomeTextFile 仅匹配声明的文本扩展名且忽略大小写', () =>
   }
 });
 
-test('toPosixPath 与 normalizePlatformPath 正确处理 darwin 与 win32 路径', () => {
+test('toPosixPath 与 normalizePlatformPath 正确处理 darwin、win32 与三斜杠前缀路径', () => {
   assert.equal(toPosixPath('C:\\Users\\Alice Smith\\.agents\\skills'), 'C:/Users/Alice Smith/.agents/skills');
+  assert.equal(toPosixPath('///Users/a//b'), '/Users/a/b');
+  assert.equal(toPosixPath('\\\\server\\share\\dir'), '//server/share/dir');
   assert.equal(
     normalizePlatformPath('win32', 'C:/Users/Alice Smith/.claude/plugins/mcp-server.cjs'),
     'C:\\Users\\Alice Smith\\.claude\\plugins\\mcp-server.cjs',
@@ -314,5 +316,188 @@ test('renderSidecarConfig 与 desanitizeSidecarConfig 严格先脱敏 NODE_BIN �
   assert.deepEqual(
     desanitizeSidecarConfig(renderedWin, { homeDir: 'C:\\Users\\Alice Smith', platform: 'win32' }),
     templateObj,
+  );
+});
+
+test('desanitizeHomeText 处理同引号多路径、中文标点、反引号含空格路径与混合斜杠不越界不损毁参数', () => {
+  const winCtx = { homeDir: 'C:\\Users\\Alice Smith', platform: 'win32' };
+  assert.equal(
+    desanitizeHomeText('"C:\\Users\\Alice Smith\\a.md and C:\\Users\\Alice Smith\\b.md"', winCtx),
+    '"{{HOME}}/a.md and {{HOME}}/b.md"',
+  );
+  assert.equal(
+    desanitizeHomeText("cmd = 'C:\\Users\\Alice Smith\\a\\b.mjs C:\\Users\\Alice Smith\\c\\d.mjs'", winCtx),
+    "cmd = '{{HOME}}/a/b.mjs {{HOME}}/c/d.mjs'",
+  );
+  assert.equal(
+    desanitizeHomeText("cmd = 'C:\\Users\\Alice Smith\\a.mjs --re \\d+ --nl \\n'", winCtx),
+    "cmd = '{{HOME}}/a.mjs --re \\d+ --nl \\n'",
+  );
+  assert.equal(
+    desanitizeHomeText('`C:\\Users\\Alice Smith\\My Docs\\note.md`', winCtx),
+    '`{{HOME}}/My Docs/note.md`',
+  );
+  assert.equal(
+    desanitizeHomeText('C:/Users/Alice Smith/.agents\\skills\\a.md', winCtx),
+    '{{HOME}}/.agents/skills/a.md',
+  );
+
+  const zhCtx = { homeDir: 'C:\\Users\\Alice', platform: 'win32' };
+  assert.equal(
+    desanitizeHomeText(
+      '遵循（C:\\Users\\Alice\\.agents\\skills\\shuorenhua\\SKILL.md），读取C:\\Users\\Alice\\.agents\\skills\\requesting-code-review\\SKILL.md。',
+      zhCtx,
+    ),
+    '遵循（{{HOME}}/.agents/skills/shuorenhua/SKILL.md），读取{{HOME}}/.agents/skills/requesting-code-review/SKILL.md。',
+  );
+
+  const macCtx = { homeDir: '/Users/liuzhuo', platform: 'darwin' };
+  assert.equal(
+    desanitizeHomeText('目录在 /Users/liuzhuo。（/Users/liuzhuo）[/Users/liuzhuo]', macCtx),
+    '目录在 {{HOME}}。（{{HOME}}）[{{HOME}}]',
+  );
+});
+
+test('render 系列对包含 $& / $$ / $\' 的路径不触发模式注入', () => {
+  assert.equal(
+    renderHomeText('path={{HOME}}/a.md TAIL', { homeDir: "C:\\Users\\a$&b\\$'c\\$$d", platform: 'win32' }),
+    "path=C:/Users/a$&b/$'c/$$d/a.md TAIL",
+  );
+  assert.equal(
+    renderCodexConfig('{{CODEX_HOME}}/a', 'C:\\Users\\a$&b\\.codex'),
+    'C:/Users/a$&b/.codex/a',
+  );
+  const renderedMcp = renderAntigravityMcpEntry(
+    { command: '{{NODE_BIN}}', args: ['{{HOME}}/.claude/mcp.cjs'] },
+    { homeDir: 'C:\\Users\\a$&b', nodeBin: 'C:\\Users\\a$&b\\node.exe', platform: 'win32' },
+  );
+  assert.equal(renderedMcp.command, 'C:\\Users\\a$&b\\node.exe');
+  assert.equal(renderedMcp.args[0], 'C:\\Users\\a$&b\\.claude\\mcp.cjs');
+});
+
+test('desanitizeAntigravityMcpEntry 保留 URL 等非路径参数且规范化含空格子目录', () => {
+  const winCtx = { homeDir: 'C:\\Users\\Alice Smith', platform: 'win32' };
+  const entry = {
+    command: 'C:\\Program Files\\nodejs\\node.exe',
+    args: [
+      'C:\\Users\\Alice Smith\\My Tools\\mcp-server.cjs',
+      '--url',
+      'http://127.0.0.1:37777/api',
+      '--pattern=\\d+',
+    ],
+  };
+  assert.deepEqual(desanitizeAntigravityMcpEntry(entry, winCtx), {
+    command: '{{NODE_BIN}}',
+    args: [
+      '{{HOME}}/My Tools/mcp-server.cjs',
+      '--url',
+      'http://127.0.0.1:37777/api',
+      '--pattern=\\d+',
+    ],
+  });
+});
+
+test('hooks 渲染与脱敏覆盖 PreInvocation/PostInvocation、含空格 bunBin、JSON 序列化及尾部参数脱敏', () => {
+  const templateEntry = {
+    PreInvocation: [
+      {
+        type: 'command',
+        command: '"{{BUN_BIN}}" "{{HOME}}/.claude/plugins/marketplaces/thedotmack/plugin/scripts/worker-service.cjs" hook antigravity-cli session-init --dir "{{HOME}}/.claude-mem"',
+        timeout: 30,
+      },
+    ],
+    PostInvocation: [
+      {
+        type: 'command',
+        command: '"{{BUN_BIN}}" "{{HOME}}/.claude/plugins/marketplaces/thedotmack/plugin/scripts/worker-service.cjs" hook antigravity-cli observation',
+        timeout: 30,
+      },
+    ],
+  };
+  const winCtx = {
+    homeDir: 'C:\\Users\\Alice Smith',
+    bunBin: 'C:\\Program Files\\bun\\bun.exe',
+    platform: 'win32',
+  };
+  const rendered = renderAntigravityHooksEntry(templateEntry, winCtx);
+  assert.deepEqual(JSON.parse(JSON.stringify(rendered)), rendered);
+  assert.doesNotMatch(rendered.PreInvocation[0].command, /\//);
+  assert.deepEqual(desanitizeAntigravityHooksEntry(rendered, winCtx), templateEntry);
+});
+
+test('desanitizeSidecarConfig 不误吞说明行/列表/反引号前缀，不误改裸 node 正文，并覆盖反引号边界与 Windows Volta', () => {
+  const templateObj = {
+    builtin: 'schedule',
+    args: [
+      [
+        '检查 {{HOME}}/.claude-mem/scripts/collect-personal-distill.mjs 是否存在',
+        '- {{NODE_BIN}} {{HOME}}/.claude-mem/scripts/collect-personal-distill.mjs --stage',
+        '1. 运行 {{NODE_BIN}} {{HOME}}/.claude-mem/scripts/collect-personal-distill.mjs --stage',
+        '执行 `{{NODE_BIN}} {{HOME}}/.claude-mem/scripts/collect-personal-distill.mjs --commit`',
+        '使用 `{{NODE_BIN}}` 运行脚本',
+        '说明：本任务使用 node 执行增量扫描。',
+      ].join('\n'),
+    ],
+    agent_permissions: {
+      access_grants: [
+        'command({{NODE_BIN}} {{HOME}}/.claude-mem/scripts/collect-personal-distill.mjs)',
+      ],
+    },
+  };
+
+  // macOS Volta
+  const macCtx = { homeDir: '/Users/liuzhuo', nodeBin: '/Users/liuzhuo/.volta/bin/node', platform: 'darwin' };
+  const renderedMac = renderSidecarConfig(templateObj, macCtx);
+  assert.deepEqual(
+    desanitizeSidecarConfig(renderedMac, { homeDir: '/Users/liuzhuo', platform: 'darwin' }),
+    templateObj,
+  );
+
+  // Windows Volta（nodeBin 位于含空格 homeDir 内部）
+  const winVoltaCtx = {
+    homeDir: 'C:\\Users\\Alice Smith',
+    nodeBin: 'C:\\Users\\Alice Smith\\AppData\\Local\\Volta\\bin\\node.exe',
+    platform: 'win32',
+  };
+  const renderedWinVolta = renderSidecarConfig(templateObj, winVoltaCtx);
+  assert.deepEqual(
+    desanitizeSidecarConfig(renderedWinVolta, { homeDir: 'C:\\Users\\Alice Smith', platform: 'win32' }),
+    templateObj,
+  );
+
+  // 裸 node 命令不误改自然语言正文里的 node
+  const bareNodeObj = {
+    args: [
+      '说明：使用 node 执行脚本\n  node /Users/liuzhuo/.claude-mem/scripts/collect-personal-distill.mjs --stage',
+    ],
+    agent_permissions: {
+      access_grants: ['command(node /Users/liuzhuo/.claude-mem/scripts/collect-personal-distill.mjs)'],
+    },
+  };
+  assert.deepEqual(
+    desanitizeSidecarConfig(bareNodeObj, { homeDir: '/Users/liuzhuo', platform: 'darwin' }),
+    {
+      args: [
+        '说明：使用 node 执行脚本\n  {{NODE_BIN}} {{HOME}}/.claude-mem/scripts/collect-personal-distill.mjs --stage',
+      ],
+      agent_permissions: {
+        access_grants: ['command({{NODE_BIN}} {{HOME}}/.claude-mem/scripts/collect-personal-distill.mjs)'],
+      },
+    },
+  );
+
+  // 仅靠可选兜底 nodeBin 参数脱敏（无 access_grants）
+  const fallbackOnly = {
+    args: ['使用 `/Users/liuzhuo/.volta/bin/node` 检查 /Users/liuzhuo/.claude-mem/state/a.json'],
+  };
+  assert.deepEqual(
+    desanitizeSidecarConfig(fallbackOnly, {
+      homeDir: '/Users/liuzhuo',
+      nodeBin: '/Users/liuzhuo/.volta/bin/node',
+      platform: 'darwin',
+    }),
+    {
+      args: ['使用 `{{NODE_BIN}}` 检查 {{HOME}}/.claude-mem/state/a.json'],
+    },
   );
 });
