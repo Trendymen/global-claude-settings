@@ -1,7 +1,44 @@
 import path from 'node:path';
 
-const RESTORE_ENTRIES = ['AGENTS.md', 'config.toml', 'agents', 'hooks'];
-const PULL_ENTRIES = ['AGENTS.md', 'agents', 'hooks'];
+import {
+  desanitizeAntigravityHooksEntry,
+  desanitizeAntigravityMcpEntry,
+  desanitizeHomeText,
+  desanitizeSidecarConfig,
+  isHomeTextFile,
+  renderAntigravityHooksEntry,
+  renderAntigravityMcpEntry,
+  renderCodexConfig,
+  renderHomeText,
+  renderSidecarConfig,
+  toPosixPath,
+} from './placeholders.mjs';
+import {
+  ConfigMergeError,
+  LegacyMigrationError,
+  diagnoseWhitelistedDrift,
+  mergeFlatWhitelistedKeys,
+  mergeNestedKey,
+  mergeSkillsJson,
+  mergeWhitelistedPaths,
+  parseJsonObject,
+  serializeJson,
+} from './json-merge.mjs';
+import { SHARED_SKILLS, buildSharedEntries } from './targets/shared.mjs';
+import { buildCodexEntries } from './targets/codex.mjs';
+import {
+  buildAntigravityDiagnosticEntries,
+  buildAntigravityEntries,
+  getAntigravityLegacySkillsDir,
+} from './targets/antigravity.mjs';
+import { findMissingExternalSkills } from './external-skills.mjs';
+
+export { ConfigMergeError, LegacyMigrationError, renderCodexConfig };
+
+export const IGNORED_JUNK_NAMES = Object.freeze(new Set(['.DS_Store', 'Thumbs.db', 'desktop.ini']));
+
+const VALID_MODES = new Set(['restore', 'pull', 'status']);
+const VALID_TARGETS = new Set(['all', 'codex', 'antigravity']);
 
 export class CliUsageError extends Error {
   constructor(message) {
@@ -15,33 +52,17 @@ function usageError(message) {
   return new CliUsageError(message);
 }
 
+function isPlainObject(value) {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
 function requireString(value, name) {
   if (typeof value !== 'string' || value.trim().length === 0) {
     throw usageError(`${name} 不能为空`);
   }
   return value;
-}
-
-function validateInstallArgs(args) {
-  if (typeof args !== 'object' || args === null || Array.isArray(args)) {
-    throw usageError('args 必须是对象');
-  }
-  if (args.mode !== 'restore' && args.mode !== 'pull') {
-    throw usageError('args.mode 必须是 restore 或 pull');
-  }
-  if (typeof args.dryRun !== 'boolean') {
-    throw usageError('args.dryRun 必须是 boolean');
-  }
-  if (typeof args.noOverwrite !== 'boolean') {
-    throw usageError('args.noOverwrite 必须是 boolean');
-  }
-  if (args.creatorFrameworkPath !== undefined) {
-    requireString(args.creatorFrameworkPath, 'args.creatorFrameworkPath');
-  }
-  if (args.mode === 'pull' && args.creatorFrameworkPath !== undefined) {
-    throw usageError('--creatorframework-path 不能与 --pull-from-home 同时使用');
-  }
-  return args;
 }
 
 function normalizeWindowsAbsolutePath(value, name) {
@@ -65,10 +86,87 @@ function normalizeAbsolutePath(platform, value, name) {
   throw usageError(`仅支持 darwin 与 win32 平台，收到: ${platform}`);
 }
 
-function targetPath(platform, ...segments) {
+function joinTargetPath(platform, ...segments) {
   const implementation = platform === 'win32' ? path.win32 : path.posix;
-  const joined = implementation.join(...segments);
-  return platform === 'win32' ? joined.replaceAll('\\', '/') : joined;
+  return toPosixPath(implementation.join(...segments));
+}
+
+function validateInstallArgs(args) {
+  if (typeof args !== 'object' || args === null || Array.isArray(args)) {
+    throw usageError('args 必须是对象');
+  }
+  if (!VALID_MODES.has(args.mode)) {
+    throw usageError('args.mode 必须是 restore、pull 或 status');
+  }
+  const target = args.target === undefined ? 'all' : args.target;
+  if (!VALID_TARGETS.has(target)) {
+    throw usageError('args.target 必须是 all、codex 或 antigravity');
+  }
+  if (typeof args.dryRun !== 'boolean') {
+    throw usageError('args.dryRun 必须是 boolean');
+  }
+  if (typeof args.noOverwrite !== 'boolean') {
+    throw usageError('args.noOverwrite 必须是 boolean');
+  }
+  if (args.creatorFrameworkPath !== undefined) {
+    requireString(args.creatorFrameworkPath, 'args.creatorFrameworkPath');
+  }
+  if (args.nodeBin !== undefined) {
+    requireString(args.nodeBin, 'args.nodeBin');
+  }
+  if (args.bunBin !== undefined) {
+    requireString(args.bunBin, 'args.bunBin');
+  }
+
+  if (args.mode === 'pull' && args.creatorFrameworkPath !== undefined) {
+    throw usageError('--creatorframework-path 不能与 --pull-from-home 同时使用');
+  }
+  if (args.mode === 'pull' && (args.nodeBin !== undefined || args.bunBin !== undefined)) {
+    throw usageError('--node-bin / --bun-bin 不能与 --pull-from-home 同时使用');
+  }
+  if (args.mode === 'status') {
+    if (args.dryRun) throw usageError('--status 不能与 --dry-run 同时使用');
+    if (args.noOverwrite) throw usageError('--status 不能与 --no-overwrite 同时使用');
+    if (args.creatorFrameworkPath !== undefined) {
+      throw usageError('--status 不能与 --creatorframework-path 同时使用');
+    }
+  }
+  if (target === 'codex' && (args.nodeBin !== undefined || args.bunBin !== undefined)) {
+    throw usageError('--node-bin / --bun-bin 不能与 --target codex 同时使用');
+  }
+
+  return { ...args, target };
+}
+
+export function validateInstallContext({ platform, homeDir, repoRoot, args }) {
+  const normalizedArgs = validateInstallArgs(args);
+  if (platform !== 'darwin' && platform !== 'win32') {
+    throw usageError(`仅支持 darwin 与 win32 平台，收到: ${platform}`);
+  }
+  requireString(repoRoot, 'repoRoot');
+  const normalizedHome = normalizeAbsolutePath(platform, homeDir, 'homeDir');
+  const normalizedCreatorFrameworkRoot =
+    normalizedArgs.creatorFrameworkPath !== undefined
+      ? normalizeAbsolutePath(platform, normalizedArgs.creatorFrameworkPath, '--creatorframework-path')
+      : undefined;
+  const normalizedNodeBin =
+    normalizedArgs.nodeBin !== undefined
+      ? normalizeAbsolutePath(platform, normalizedArgs.nodeBin, '--node-bin')
+      : undefined;
+  const normalizedBunBin =
+    normalizedArgs.bunBin !== undefined
+      ? normalizeAbsolutePath(platform, normalizedArgs.bunBin, '--bun-bin')
+      : undefined;
+
+  return {
+    platform,
+    args: normalizedArgs,
+    repoRoot,
+    normalizedHome,
+    normalizedCreatorFrameworkRoot,
+    normalizedNodeBin,
+    normalizedBunBin,
+  };
 }
 
 function formatBackupTimestamp(value) {
@@ -80,25 +178,360 @@ function formatBackupTimestamp(value) {
   return date.toISOString().replace(/[-:.TZ]/g, '');
 }
 
-function pathExists(fileState, target) {
-  const paths = fileState?.paths;
-  if (paths instanceof Set) return paths.has(target);
-  if (Array.isArray(paths)) return paths.includes(target);
-  if (paths instanceof Map) return Boolean(paths.get(target));
-  if (paths && typeof paths === 'object') {
-    const state = paths[target];
-    return typeof state === 'object' && state !== null ? Boolean(state.exists) : Boolean(state);
+function getPathRecord(collection, key) {
+  if (!collection) return undefined;
+  if (collection instanceof Set) return collection.has(key) ? { exists: true } : undefined;
+  if (Array.isArray(collection)) return collection.includes(key) ? { exists: true } : undefined;
+  if (collection instanceof Map) {
+    const val = collection.get(key);
+    if (val === undefined) return undefined;
+    return typeof val === 'object' && val !== null ? val : { exists: Boolean(val) };
   }
-  return false;
+  if (typeof collection === 'object') {
+    if (!Object.hasOwn(collection, key)) return undefined;
+    const val = collection[key];
+    return typeof val === 'object' && val !== null ? val : { exists: Boolean(val) };
+  }
+  return undefined;
 }
 
-function makeAction(type, entry) {
-  if (entry.content !== undefined) {
-    return { type, target: entry.target, content: entry.content };
+function pathExists(fileState, target) {
+  return Boolean(getPathRecord(fileState?.paths, target)?.exists);
+}
+
+function stripExtendedWindowsPrefix(value) {
+  if (value.startsWith('\\\\?\\UNC\\') || value.startsWith('//?/UNC/')) {
+    return `\\\\${value.slice(8)}`;
   }
-  const action = { type, source: entry.source, target: entry.target };
-  if (entry.template) action.transform = 'render-codex-config';
-  return action;
+  if (value.startsWith('\\\\?\\') || value.startsWith('//?/')) {
+    return value.slice(4);
+  }
+  return value;
+}
+
+function stripTrailingSeparatorsForPlatform(value, platform) {
+  if (platform === 'win32') {
+    if (/^[A-Za-z]:[\\/]+$/.test(value)) return `${value.slice(0, 2)}\\`;
+    return value.replace(/[\\/]+$/, '');
+  }
+  if (/^\/+$/.test(value)) return '/';
+  return value.replace(/\/+$/, '');
+}
+
+function normalizeComparablePath(rawTarget, baseDir, platform) {
+  const pathApi = platform === 'win32' ? path.win32 : path.posix;
+  const stripped = stripTrailingSeparatorsForPlatform(stripExtendedWindowsPrefix(String(rawTarget ?? '').trim()), platform);
+  if (!stripped) return '';
+  const resolved = pathApi.resolve(baseDir, stripped);
+  const cleaned = stripTrailingSeparatorsForPlatform(resolved, platform);
+  return platform === 'win32' ? cleaned.toLowerCase() : cleaned;
+}
+
+export function evaluateLegacySymlinks(legacyState, { homeDir, platform }) {
+  if (!legacyState || legacyState.kind === 'missing') {
+    return { status: 'none', items: [] };
+  }
+
+  const pathApi = platform === 'win32' ? path.win32 : path.posix;
+  const expectedSkillsRoot = normalizeComparablePath(pathApi.join(homeDir, '.agents', 'skills'), homeDir, platform);
+
+  if (legacyState.kind === 'symlink') {
+    const baseDir = pathApi.dirname(legacyState.path);
+    const resolved = normalizeComparablePath(legacyState.linkTarget, baseDir, platform);
+    if (resolved && resolved === expectedSkillsRoot) {
+      return {
+        status: 'cleanable-symlinks',
+        items: [legacyState.path],
+        removeSelf: 'symlink',
+        symlinkPaths: [legacyState.path],
+        dirPath: legacyState.path,
+      };
+    }
+    return {
+      status: 'conflict',
+      items: [legacyState.path],
+      conflictReason: `遗留路径是未指向 ~/.agents/skills 的符号链接: ${legacyState.path} -> ${legacyState.linkTarget ?? ''}`,
+    };
+  }
+
+  if (legacyState.kind !== 'dir') {
+    return {
+      status: 'conflict',
+      items: [legacyState.path],
+      conflictReason: `遗留路径是普通文件或非目录项，拒绝自动清理: ${legacyState.path}`,
+    };
+  }
+
+  const children = Array.isArray(legacyState.children) ? legacyState.children : [];
+  const nonJunk = children.filter((child) => !IGNORED_JUNK_NAMES.has(child.name));
+
+  if (nonJunk.length === 0) {
+    return {
+      status: 'cleanable-symlinks',
+      items: [legacyState.path],
+      removeSelf: 'empty-dir',
+      symlinkPaths: [],
+      dirPath: legacyState.path,
+    };
+  }
+
+  const validSymlinkPaths = [];
+  const conflicts = [];
+
+  for (const child of nonJunk) {
+    if (child.kind !== 'symlink') {
+      conflicts.push({ path: child.path, reason: `包含真实文件或目录: ${child.path}` });
+      continue;
+    }
+    const resolved = normalizeComparablePath(child.linkTarget, legacyState.path, platform);
+    if (!resolved) {
+      conflicts.push({ path: child.path, reason: `符号链接目标为空: ${child.path}` });
+      continue;
+    }
+    const relative = pathApi.relative(expectedSkillsRoot, resolved);
+    const isStrictlyInside =
+      relative !== '' &&
+      relative !== '..' &&
+      !relative.startsWith(`..${pathApi.sep}`) &&
+      !pathApi.isAbsolute(relative);
+
+    if (!isStrictlyInside) {
+      conflicts.push({
+        path: child.path,
+        reason: `符号链接未指向 ~/.agents/skills 下方: ${child.path} -> ${child.linkTarget ?? ''}`,
+      });
+      continue;
+    }
+    validSymlinkPaths.push(child.path);
+  }
+
+  if (conflicts.length > 0) {
+    return {
+      status: 'conflict',
+      items: conflicts.map((c) => c.path),
+      conflictReason: conflicts.map((c) => c.reason).join('; '),
+    };
+  }
+
+  return {
+    status: 'cleanable-symlinks',
+    items: [...validSymlinkPaths, legacyState.path],
+    removeSelf: 'dir-with-symlinks',
+    symlinkPaths: validSymlinkPaths,
+    dirPath: legacyState.path,
+  };
+}
+
+function bytesEqual(left, right) {
+  if (left === right) return true;
+  if (!left || !right || left.length !== right.length) return false;
+  for (let i = 0; i < left.length; i += 1) {
+    if (left[i] !== right[i]) return false;
+  }
+  return true;
+}
+
+function toBytes(fileRecord) {
+  if (!fileRecord) return null;
+  if (fileRecord.text !== undefined) return Buffer.from(fileRecord.text, 'utf8');
+  if (fileRecord.raw !== undefined) {
+    return typeof fileRecord.raw === 'string' ? Buffer.from(fileRecord.raw, 'utf8') : fileRecord.raw;
+  }
+  return null;
+}
+
+function transformDirTree(sourceFiles, placeholderMode, direction, intent) {
+  const out = {};
+  for (const [relPath, fileData] of Object.entries(sourceFiles ?? {})) {
+    const baseName = path.posix.basename(relPath);
+    if (IGNORED_JUNK_NAMES.has(baseName)) continue;
+
+    if (placeholderMode === 'home-text' && isHomeTextFile(relPath)) {
+      const sourceText =
+        fileData.text !== undefined
+          ? fileData.text
+          : Buffer.isBuffer(fileData.raw)
+            ? fileData.raw.toString('utf8')
+            : String(fileData.raw ?? '');
+      const transformed =
+        direction === 'pull'
+          ? desanitizeHomeText(sourceText, { homeDir: intent.homeDir, platform: intent.platform })
+          : renderHomeText(sourceText, { homeDir: intent.homeDir, platform: intent.platform });
+      out[relPath] = { text: transformed, mode: fileData.mode };
+    } else {
+      out[relPath] = { raw: fileData.raw, mode: fileData.mode };
+    }
+  }
+  return out;
+}
+
+function dirTreesEqual(renderedFiles, targetFiles) {
+  if (!renderedFiles || !targetFiles) return false;
+  const renderedKeys = Object.keys(renderedFiles)
+    .filter((k) => !IGNORED_JUNK_NAMES.has(path.posix.basename(k)))
+    .sort();
+  const targetKeys = Object.keys(targetFiles)
+    .filter((k) => !IGNORED_JUNK_NAMES.has(path.posix.basename(k)))
+    .sort();
+  if (renderedKeys.length !== targetKeys.length) return false;
+  for (let idx = 0; idx < renderedKeys.length; idx += 1) {
+    const key = renderedKeys[idx];
+    if (key !== targetKeys[idx]) return false;
+    const leftBytes = toBytes(renderedFiles[key]);
+    const rightBytes = toBytes(targetFiles[key]);
+    if (!bytesEqual(leftBytes, rightBytes)) return false;
+  }
+  return true;
+}
+
+function renderFileByMode(entry, sourceRaw, intent) {
+  switch (entry.placeholderMode) {
+    case 'codex-config':
+      return renderCodexConfig(sourceRaw, intent.codexHome);
+    case 'home-text':
+      return renderHomeText(sourceRaw, { homeDir: intent.homeDir, platform: intent.platform });
+    case 'sidecar-json': {
+      const parsed = parseJsonObject(sourceRaw, entry.source);
+      const rendered = renderSidecarConfig(parsed, {
+        homeDir: intent.homeDir,
+        nodeBin: intent.runtimeBins.nodeBin,
+        platform: intent.platform,
+      });
+      return serializeJson(rendered);
+    }
+    case 'none':
+    case undefined:
+      return sourceRaw;
+    default:
+      throw new Error(`未知占位符渲染模式: ${entry.placeholderMode}`);
+  }
+}
+
+function desanitizeFileByMode(entry, sourceRaw, intent) {
+  switch (entry.placeholderMode) {
+    case 'home-text':
+      return {
+        missingKey: false,
+        content: desanitizeHomeText(sourceRaw, { homeDir: intent.homeDir, platform: intent.platform }),
+      };
+    case 'sidecar-json': {
+      const parsed = parseJsonObject(sourceRaw, entry.source);
+      const desanitized = desanitizeSidecarConfig(parsed, {
+        homeDir: intent.homeDir,
+        nodeBin: intent.runtimeBins.nodeBin,
+        platform: intent.platform,
+      });
+      return { missingKey: false, content: serializeJson(desanitized) };
+    }
+    case 'antigravity-hooks': {
+      const parsed = parseJsonObject(sourceRaw, entry.source);
+      const entryKey = entry.mergeSpec?.entryKey ?? 'claude-mem';
+      if (!Object.hasOwn(parsed, entryKey) || parsed[entryKey] === undefined) {
+        return { missingKey: true };
+      }
+      const desanitized = desanitizeAntigravityHooksEntry(parsed[entryKey], {
+        homeDir: intent.homeDir,
+        bunBin: intent.runtimeBins.bunBin,
+        platform: intent.platform,
+      });
+      return { missingKey: false, content: serializeJson({ [entryKey]: desanitized }) };
+    }
+    case 'antigravity-mcp': {
+      const parsed = parseJsonObject(sourceRaw, entry.source);
+      const containerKey = entry.mergeSpec?.containerKey ?? 'mcpServers';
+      const entryKey = entry.mergeSpec?.entryKey ?? 'claude-mem';
+      if (Object.hasOwn(parsed, containerKey) && parsed[containerKey] !== undefined && !isPlainObject(parsed[containerKey])) {
+        throw new ConfigMergeError(`配置字段 ${containerKey} 类型冲突，预期对象: ${entry.source}`);
+      }
+      const container = parsed[containerKey];
+      if (!container || !Object.hasOwn(container, entryKey) || container[entryKey] === undefined) {
+        return { missingKey: true };
+      }
+      const desanitized = desanitizeAntigravityMcpEntry(container[entryKey], {
+        homeDir: intent.homeDir,
+        nodeBin: intent.runtimeBins.nodeBin,
+        platform: intent.platform,
+      });
+      return { missingKey: false, content: serializeJson({ [containerKey]: { [entryKey]: desanitized } }) };
+    }
+    case 'none':
+    case undefined:
+      return { missingKey: false, content: sourceRaw };
+    default:
+      throw new Error(`未知占位符脱敏模式: ${entry.placeholderMode}`);
+  }
+}
+
+function runControlledJsonMerge(entry, existingRaw, repoRaw, intent) {
+  const spec = entry.mergeSpec;
+  const filePath = entry.homePath ?? entry.target;
+
+  if (spec.type === 'whitelisted-paths') {
+    const templateObj = parseJsonObject(repoRaw, entry.repoPath ?? entry.source);
+    return mergeWhitelistedPaths(existingRaw, templateObj, spec.managedPaths, { filePath });
+  }
+
+  if (spec.type === 'flat-whitelisted-keys') {
+    const templateObj = parseJsonObject(repoRaw, entry.repoPath ?? entry.source);
+    return mergeFlatWhitelistedKeys(existingRaw, templateObj, spec.managedKeys, { filePath });
+  }
+
+  if (spec.type === 'skills-json') {
+    return mergeSkillsJson(existingRaw, {
+      homeDir: intent.homeDir,
+      platform: intent.platform,
+      filePath,
+    });
+  }
+
+  if (spec.type === 'nested-key') {
+    const repoObj = parseJsonObject(repoRaw, entry.repoPath ?? entry.source);
+    let renderedValue;
+    if (entry.placeholderMode === 'antigravity-hooks') {
+      const rawEntry = repoObj[spec.entryKey];
+      if (rawEntry === undefined) {
+        throw new ConfigMergeError(`模板缺少键 ${spec.entryKey}: ${entry.repoPath ?? entry.source}`);
+      }
+      renderedValue = renderAntigravityHooksEntry(rawEntry, {
+        homeDir: intent.homeDir,
+        bunBin: intent.runtimeBins.bunBin,
+        platform: intent.platform,
+      });
+    } else if (entry.placeholderMode === 'antigravity-mcp') {
+      const container = repoObj[spec.containerKey];
+      if (!isPlainObject(container) || container[spec.entryKey] === undefined) {
+        throw new ConfigMergeError(
+          `模板缺少键 ${spec.containerKey}.${spec.entryKey}: ${entry.repoPath ?? entry.source}`,
+        );
+      }
+      renderedValue = renderAntigravityMcpEntry(container[spec.entryKey], {
+        homeDir: intent.homeDir,
+        nodeBin: intent.runtimeBins.nodeBin,
+        platform: intent.platform,
+      });
+    } else {
+      const container = spec.containerKey !== null ? repoObj[spec.containerKey] : repoObj;
+      renderedValue = container?.[spec.entryKey];
+    }
+    return mergeNestedKey(existingRaw, spec.containerKey, spec.entryKey, renderedValue, { filePath });
+  }
+
+  throw new ConfigMergeError(`未知受控合并类型: ${String(spec?.type)}`);
+}
+
+function allocateBackupPath(entry, timestamp, fileState, reservedBackups) {
+  let sequence = 1;
+  let backup;
+  do {
+    if (entry.backupMode === 'out-of-band') {
+      backup = `${entry.backupRoot}/${entry.backupName}.before-restore-${timestamp}-${sequence}`;
+    } else {
+      backup = `${entry.target}.before-restore-${timestamp}-${sequence}`;
+    }
+    sequence += 1;
+  } while (pathExists(fileState, backup) || reservedBackups.has(backup));
+  reservedBackups.add(backup);
+  return backup;
 }
 
 export function parseCliArgs(argv) {
@@ -106,10 +539,20 @@ export function parseCliArgs(argv) {
 
   const args = {
     mode: 'restore',
+    target: 'all',
     dryRun: false,
     noOverwrite: false,
   };
   const seen = new Set();
+
+  const readOptionValue = (index, flagName) => {
+    const value = argv[index + 1];
+    if (value === undefined) throw usageError(`${flagName} 缺少参数值`);
+    if (typeof value !== 'string') throw usageError(`${flagName} 参数值必须是字符串`);
+    if (value.trim().length === 0) throw usageError(`${flagName} 参数不能为空`);
+    if (value.trim().startsWith('-')) throw usageError(`${flagName} 缺少参数值`);
+    return value;
+  };
 
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index];
@@ -119,8 +562,24 @@ export function parseCliArgs(argv) {
     switch (arg) {
       case '--pull-from-home':
         seen.add(arg);
+        if (seen.has('--status')) throw usageError('--pull-from-home 不能与 --status 同时使用');
         args.mode = 'pull';
         break;
+      case '--status':
+        seen.add(arg);
+        if (seen.has('--pull-from-home')) throw usageError('--status 不能与 --pull-from-home 同时使用');
+        args.mode = 'status';
+        break;
+      case '--target': {
+        seen.add(arg);
+        const value = readOptionValue(index, '--target');
+        if (!VALID_TARGETS.has(value)) {
+          throw usageError(`--target 仅支持 all、codex 或 antigravity，收到: ${value}`);
+        }
+        args.target = value;
+        index += 1;
+        break;
+      }
       case '--dry-run':
         seen.add(arg);
         args.dryRun = true;
@@ -131,16 +590,19 @@ export function parseCliArgs(argv) {
         break;
       case '--creatorframework-path': {
         seen.add(arg);
-        const value = argv[index + 1];
-        if (value === undefined) {
-          throw usageError('--creatorframework-path 缺少参数值');
-        }
-        if (typeof value !== 'string') {
-          throw usageError('--creatorframework-path 参数值必须是字符串');
-        }
-        if (value.trim().length === 0) throw usageError('--creatorframework-path 参数不能为空');
-        if (value.startsWith('--')) throw usageError('--creatorframework-path 缺少参数值');
-        args.creatorFrameworkPath = value;
+        args.creatorFrameworkPath = readOptionValue(index, '--creatorframework-path');
+        index += 1;
+        break;
+      }
+      case '--node-bin': {
+        seen.add(arg);
+        args.nodeBin = readOptionValue(index, '--node-bin');
+        index += 1;
+        break;
+      }
+      case '--bun-bin': {
+        seen.add(arg);
+        args.bunBin = readOptionValue(index, '--bun-bin');
         index += 1;
         break;
       }
@@ -149,98 +611,390 @@ export function parseCliArgs(argv) {
     }
   }
 
-  if (args.mode === 'pull' && args.creatorFrameworkPath !== undefined) {
-    throw usageError('--creatorframework-path 不能与 --pull-from-home 同时使用');
-  }
+  validateInstallArgs(args);
   return args;
 }
 
-export function renderCodexConfig(template, codexHome) {
-  return template.replaceAll('{{CODEX_HOME}}', codexHome.replaceAll('\\', '/'));
-}
+export function buildInstallIntent({ platform, homeDir, repoRoot, args, runtimeBins = {} }) {
+  const ctx = validateInstallContext({ platform, homeDir, repoRoot, args });
+  const normalizedHomePosix = platform === 'win32' ? ctx.normalizedHome.replaceAll('\\', '/') : ctx.normalizedHome;
 
-export function buildInstallIntent({ platform, homeDir, repoRoot, args }) {
-  validateInstallArgs(args);
-  if (platform !== 'darwin' && platform !== 'win32') {
-    throw usageError(`仅支持 darwin 与 win32 平台，收到: ${platform}`);
-  }
-  requireString(repoRoot, 'repoRoot');
-  const normalizedHome = normalizeAbsolutePath(platform, homeDir, 'homeDir');
-  const codexHome = targetPath(platform, normalizedHome, '.codex');
-  const agentSkillsRoot = targetPath(platform, normalizedHome, '.agents', 'skills');
-  const sourceRoot = targetPath(platform, repoRoot, 'codex');
-  const targetRoot = codexHome;
-  const entries = (args.mode === 'pull' ? PULL_ENTRIES : RESTORE_ENTRIES).map((name) => ({
-    name,
-    source: args.mode === 'pull' ? targetPath(platform, targetRoot, name) : targetPath(platform, sourceRoot, name),
-    target: args.mode === 'pull' ? targetPath(platform, sourceRoot, name) : targetPath(platform, targetRoot, name),
-    template: name === 'config.toml',
-  }));
+  const codexHome = joinTargetPath(platform, ctx.normalizedHome, '.codex');
+  const antigravityHome = joinTargetPath(platform, ctx.normalizedHome, '.gemini', 'config');
+  const claudeMemHome = joinTargetPath(platform, ctx.normalizedHome, '.claude-mem');
+  const sharedSkillsDir = joinTargetPath(platform, ctx.normalizedHome, '.agents', 'skills');
+  const sourceRoot = joinTargetPath(platform, repoRoot, 'codex');
 
-  let creatorFrameworkRoot;
-  let creatorFrameworkPath;
-  entries.push({
-    name: 'skills/requesting-code-review',
-    source: args.mode === 'pull'
-      ? targetPath(platform, agentSkillsRoot, 'requesting-code-review')
-      : targetPath(platform, sourceRoot, 'skills', 'requesting-code-review'),
-    target: args.mode === 'pull'
-      ? targetPath(platform, sourceRoot, 'skills', 'requesting-code-review')
-      : targetPath(platform, agentSkillsRoot, 'requesting-code-review'),
-  });
-  if (args.creatorFrameworkPath !== undefined) {
-    creatorFrameworkRoot = normalizeAbsolutePath(
+  const includeCodex = ctx.args.target === 'all' || ctx.args.target === 'codex';
+  const includeAntigravity = ctx.args.target === 'all' || ctx.args.target === 'antigravity';
+
+  const defaultNodeBin =
+    platform === 'win32'
+      ? `${normalizedHomePosix}/AppData/Local/Volta/bin/node.exe`
+      : `${normalizedHomePosix}/.volta/bin/node`;
+  const defaultBunBin =
+    platform === 'win32'
+      ? `${normalizedHomePosix}/.bun/bin/bun.exe`
+      : `${normalizedHomePosix}/.bun/bin/bun`;
+
+  const effectiveNodeBin = ctx.normalizedNodeBin ?? runtimeBins.nodeBin ?? defaultNodeBin;
+  const effectiveBunBin = ctx.normalizedBunBin ?? runtimeBins.bunBin ?? defaultBunBin;
+
+  const entries = [
+    ...buildSharedEntries({
       platform,
-      args.creatorFrameworkPath,
-      '--creatorframework-path',
-    );
-    creatorFrameworkPath = targetPath(platform, codexHome, 'creatorframework.json');
-    entries.push({
-      name: 'creatorframework.json',
-      target: creatorFrameworkPath,
-      content: `${JSON.stringify({ root: creatorFrameworkRoot }, null, 2)}\n`,
-    });
+      homeDir: ctx.normalizedHome,
+      repoRoot,
+      mode: ctx.args.mode,
+      creatorFrameworkPath: ctx.args.mode === 'restore' ? ctx.normalizedCreatorFrameworkRoot : undefined,
+    }),
+  ];
+
+  if (includeCodex) {
+    entries.push(...buildCodexEntries({ platform, homeDir: ctx.normalizedHome, repoRoot, mode: ctx.args.mode }));
   }
+
+  if (includeAntigravity) {
+    entries.push(...buildAntigravityEntries({ platform, homeDir: ctx.normalizedHome, repoRoot, mode: ctx.args.mode }));
+  }
+
+  const diagnosticEntries = includeAntigravity
+    ? buildAntigravityDiagnosticEntries({ platform, homeDir: ctx.normalizedHome, repoRoot })
+    : [];
+
+  const legacySkillsDir = includeAntigravity
+    ? getAntigravityLegacySkillsDir({ platform, homeDir: ctx.normalizedHome })
+    : null;
+
+  const creatorFrameworkPath =
+    ctx.normalizedCreatorFrameworkRoot !== undefined
+      ? joinTargetPath(platform, ctx.normalizedHome, '.agents', 'creatorframework.json')
+      : undefined;
 
   return {
     platform,
-    mode: args.mode,
-    dryRun: args.dryRun,
-    noOverwrite: args.noOverwrite,
+    mode: ctx.args.mode,
+    target: ctx.args.target,
+    dryRun: ctx.args.dryRun,
+    noOverwrite: ctx.args.noOverwrite,
     repoRoot,
-    homeDir: platform === 'win32' ? normalizedHome.replaceAll('\\', '/') : normalizedHome,
+    homeDir: normalizedHomePosix,
     codexHome,
+    antigravityHome,
+    claudeMemHome,
+    sharedSkillsDir,
+    legacySkillsDir,
     sourceRoot,
-    targetRoot,
-    creatorFrameworkRoot,
+    targetRoot: codexHome,
+    creatorFrameworkRoot: ctx.normalizedCreatorFrameworkRoot,
     creatorFrameworkPath,
+    runtimeBins: {
+      nodeBin: effectiveNodeBin,
+      bunBin: effectiveBunBin,
+      bunDetected: Boolean(runtimeBins.bunDetected),
+    },
     entries,
+    diagnosticEntries,
   };
 }
 
-export function resolveFilePlan(intent, fileState) {
+export function resolveFilePlan(intent, fileState = {}) {
   const plan = [];
   const timestamp = formatBackupTimestamp(fileState?.timestamp);
+  const reservedBackups = new Set();
+  const hasSourcesMap = fileState?.sources !== undefined;
 
   for (const entry of intent.entries) {
-    const targetExists = pathExists(fileState, entry.target);
-    if (intent.noOverwrite && targetExists) {
-      plan.push({ ...makeAction('skip', entry), reason: 'target-exists' });
+    const targetRecord = getPathRecord(fileState?.paths, entry.target);
+    const targetExists = Boolean(targetRecord?.exists);
+
+    // 1. 合成内容文件（例如 ~/.agents/creatorframework.json）
+    if (entry.content !== undefined) {
+      if (intent.noOverwrite && targetExists) {
+        plan.push({ type: 'skip', target: entry.target, content: entry.content, reason: 'target-exists' });
+        continue;
+      }
+      if (intent.mode === 'restore' && targetExists && targetRecord?.raw !== undefined && targetRecord.raw === entry.content) {
+        plan.push({ type: 'skip', target: entry.target, reason: 'unchanged' });
+        continue;
+      }
+      if (intent.mode === 'restore' && targetExists) {
+        const backup = allocateBackupPath(entry, timestamp, fileState, reservedBackups);
+        plan.push({ type: 'backup', from: entry.target, to: backup });
+      }
+      plan.push({ type: 'write', target: entry.target, content: entry.content });
       continue;
     }
 
-    if (intent.mode === 'restore' && targetExists) {
-      let sequence = 1;
-      let backup;
-      do {
-        backup = `${entry.target}.before-restore-${timestamp}-${sequence}`;
-        sequence += 1;
-      } while (pathExists(fileState, backup));
-      plan.push({ type: 'backup', from: entry.target, to: backup });
+    const sourceRecord = hasSourcesMap ? getPathRecord(fileState.sources, entry.source) : undefined;
+    if (hasSourcesMap && !sourceRecord?.exists) {
+      plan.push({ type: 'skip', source: entry.source, target: entry.target, reason: 'source-missing' });
+      continue;
     }
 
-    plan.push(makeAction('write', entry));
+    // 2. restore 侧受控 JSON 合并条目（Spec 5.1）
+    if (intent.mode === 'restore' && entry.mergeSpec !== undefined) {
+      if (intent.noOverwrite && targetExists) {
+        plan.push({ type: 'skip', source: entry.source, target: entry.target, reason: 'target-exists' });
+        continue;
+      }
+      if (targetExists && targetRecord?.isDirectory) {
+        throw new ConfigMergeError(`受控 JSON 目标预期为文件但实际是目录: ${entry.target}`);
+      }
+      if (sourceRecord?.raw !== undefined) {
+        const mergeResult = runControlledJsonMerge(
+          entry,
+          targetExists ? targetRecord.raw : undefined,
+          sourceRecord.raw,
+          intent,
+        );
+        if (targetExists && !mergeResult.changed) {
+          plan.push({ type: 'skip', source: entry.source, target: entry.target, reason: 'unchanged' });
+          continue;
+        }
+        if (targetExists) {
+          const backup = allocateBackupPath(entry, timestamp, fileState, reservedBackups);
+          plan.push({ type: 'backup', from: entry.target, to: backup });
+        }
+        plan.push({
+          type: 'write',
+          source: entry.source,
+          target: entry.target,
+          content: mergeResult.content,
+          changedKeys: mergeResult.changedKeys,
+        });
+        continue;
+      }
+    }
+
+    // 3. pull 侧条目（包含 JSON 校验与缺键跳过，Spec 5.2）
+    if (intent.mode === 'pull') {
+      if (entry.kind === 'file') {
+        const isJsonSource =
+          entry.mergeSpec !== undefined ||
+          entry.placeholderMode === 'sidecar-json' ||
+          entry.placeholderMode === 'antigravity-hooks' ||
+          entry.placeholderMode === 'antigravity-mcp';
+        if (isJsonSource && sourceRecord?.isDirectory) {
+          throw new ConfigMergeError(`受控 JSON 源文件预期为文件但实际是目录: ${entry.source}`);
+        }
+        let computedContent;
+        if (sourceRecord?.raw !== undefined) {
+          const desan = desanitizeFileByMode(entry, sourceRecord.raw, intent);
+          if (desan.missingKey) {
+            plan.push({ type: 'skip', source: entry.source, target: entry.target, reason: 'source-missing' });
+            continue;
+          }
+          computedContent = desan.content;
+        }
+        if (intent.noOverwrite && targetExists) {
+          plan.push({ type: 'skip', source: entry.source, target: entry.target, reason: 'target-exists' });
+          continue;
+        }
+        const action = { type: 'write', source: entry.source, target: entry.target };
+        if (computedContent !== undefined) action.content = computedContent;
+        if (sourceRecord?.mode !== undefined) action.mode = sourceRecord.mode;
+        plan.push(action);
+        continue;
+      }
+
+      if (intent.noOverwrite && targetExists) {
+        plan.push({ type: 'skip', source: entry.source, target: entry.target, reason: 'target-exists' });
+        continue;
+      }
+      const action = { type: 'write-dir', source: entry.source, target: entry.target };
+      if (sourceRecord?.files !== undefined) {
+        action.files = transformDirTree(sourceRecord.files, entry.placeholderMode, 'pull', intent);
+      }
+      plan.push(action);
+      continue;
+    }
+
+    // 4. restore 侧普通文件与目录条目
+    if (intent.noOverwrite && targetExists) {
+      plan.push({ type: 'skip', source: entry.source, target: entry.target, reason: 'target-exists' });
+      continue;
+    }
+
+    if (entry.kind === 'dir') {
+      const renderedFiles =
+        sourceRecord?.files !== undefined
+          ? transformDirTree(sourceRecord.files, entry.placeholderMode, 'restore', intent)
+          : undefined;
+      if (targetExists && renderedFiles !== undefined && targetRecord?.files !== undefined && dirTreesEqual(renderedFiles, targetRecord.files)) {
+        plan.push({ type: 'skip', source: entry.source, target: entry.target, reason: 'unchanged' });
+        continue;
+      }
+      if (targetExists) {
+        const backup = allocateBackupPath(entry, timestamp, fileState, reservedBackups);
+        plan.push({ type: 'backup', from: entry.target, to: backup });
+      }
+      const action = { type: 'write-dir', source: entry.source, target: entry.target };
+      if (renderedFiles !== undefined) action.files = renderedFiles;
+      plan.push(action);
+      continue;
+    }
+
+    // 普通文件（含 codex-config / home-text / sidecar-json / none）
+    const renderedContent =
+      sourceRecord?.raw !== undefined ? renderFileByMode(entry, sourceRecord.raw, intent) : undefined;
+    if (targetExists && renderedContent !== undefined && targetRecord?.raw !== undefined && targetRecord.raw === renderedContent) {
+      plan.push({ type: 'skip', source: entry.source, target: entry.target, reason: 'unchanged' });
+      continue;
+    }
+    if (targetExists) {
+      const backup = allocateBackupPath(entry, timestamp, fileState, reservedBackups);
+      plan.push({ type: 'backup', from: entry.target, to: backup });
+    }
+    const action = { type: 'write', source: entry.source, target: entry.target };
+    if (renderedContent !== undefined) {
+      action.content = renderedContent;
+      if (sourceRecord?.mode !== undefined) action.mode = sourceRecord.mode;
+    } else if (entry.placeholderMode === 'codex-config') {
+      action.transform = 'render-codex-config';
+    }
+    plan.push(action);
+  }
+
+  // 5. Antigravity 遗留软链清理（Spec 6）
+  if (intent.mode === 'restore' && intent.legacySkillsDir && fileState?.legacySymlinks && fileState.legacySymlinks.kind !== 'missing') {
+    if (intent.noOverwrite) {
+      plan.push({
+        type: 'skip',
+        target: intent.legacySkillsDir,
+        reason: 'no-overwrite',
+        note: '遗留 codex-migrated/skills/ 未清理，可能与 ~/.gemini/config/skills.json 重复加载',
+      });
+    } else {
+      const evaluated = evaluateLegacySymlinks(fileState.legacySymlinks, {
+        homeDir: intent.homeDir,
+        platform: intent.platform,
+      });
+      if (evaluated.status === 'conflict') {
+        throw new LegacyMigrationError(evaluated.conflictReason);
+      }
+      if (evaluated.status === 'cleanable-symlinks') {
+        plan.push({
+          type: 'prune-legacy-symlinks',
+          target: intent.legacySkillsDir,
+          removeSelf: evaluated.removeSelf,
+          items: evaluated.items,
+          symlinkPaths: evaluated.symlinkPaths ?? [],
+          dirPath: evaluated.dirPath ?? intent.legacySkillsDir,
+        });
+      }
+    }
   }
 
   return plan;
+}
+
+export function resolvePullDiagnostics(intent, fileState = {}) {
+  const results = [];
+  for (const diag of intent.diagnosticEntries ?? []) {
+    const diagRecord = fileState?.diagnostics?.[diag.homePath];
+    const homeRecord = diagRecord ?? getPathRecord(fileState?.paths, diag.homePath);
+    if (!homeRecord?.exists) continue;
+    if (homeRecord.isDirectory) {
+      throw new ConfigMergeError(`受控 JSON 目标预期为文件但实际是目录: ${diag.homePath}`);
+    }
+
+    const repoRaw =
+      diagRecord?.repoRaw !== undefined
+        ? diagRecord.repoRaw
+        : getPathRecord(fileState?.sources, diag.repoPath)?.raw;
+    if (repoRaw === undefined) continue;
+    const templateObj = parseJsonObject(repoRaw, diag.repoPath);
+    const drift = diagnoseWhitelistedDrift(homeRecord.raw, templateObj, diag.mergeSpec, {
+      filePath: diag.homePath,
+    });
+    results.push({
+      id: diag.id,
+      filePath: diag.homePath,
+      differs: drift.differs,
+      changedKeys: drift.changedKeys,
+      unknownKeys: drift.unknownKeys,
+    });
+  }
+  return results;
+}
+
+export function resolveStatusReport(intent, statusState = {}) {
+  const items = [];
+
+  for (const entry of intent.entries) {
+    if (!entry.repoPath) continue;
+    const repoInfo = statusState?.repoEntries?.[entry.repoPath] ?? { exists: false };
+    const homeInfo = statusState?.homeEntries?.[entry.homePath] ?? { exists: false };
+
+    let state = 'in-sync';
+    let changedKeys = [];
+    let unknownKeys = [];
+
+    if (!repoInfo.exists && !homeInfo.exists) {
+      state = 'in-sync';
+    } else if (repoInfo.exists && !homeInfo.exists) {
+      state = 'repo-only';
+    } else if (!repoInfo.exists && homeInfo.exists) {
+      state = 'home-only';
+    } else if (entry.mergeSpec !== undefined) {
+      if (homeInfo.isDirectory) {
+        throw new ConfigMergeError(`受控 JSON 目标预期为文件但实际是目录: ${entry.homePath}`);
+      }
+      if (entry.mergeSpec.type === 'whitelisted-paths' || entry.mergeSpec.type === 'flat-whitelisted-keys') {
+        const templateObj = parseJsonObject(repoInfo.raw, entry.repoPath);
+        const drift = diagnoseWhitelistedDrift(homeInfo.raw, templateObj, entry.mergeSpec, {
+          filePath: entry.homePath,
+        });
+        changedKeys = drift.changedKeys;
+        unknownKeys = drift.unknownKeys;
+        state = changedKeys.length > 0 ? 'diff' : 'in-sync';
+      } else {
+        const mergeResult = runControlledJsonMerge(entry, homeInfo.raw, repoInfo.raw, intent);
+        changedKeys = mergeResult.changedKeys;
+        state = mergeResult.changed ? 'diff' : 'in-sync';
+      }
+    } else if (entry.kind === 'file') {
+      const rendered = renderFileByMode(entry, repoInfo.raw, intent);
+      state = rendered === homeInfo.raw ? 'in-sync' : 'diff';
+    } else if (entry.kind === 'dir') {
+      const renderedFiles = transformDirTree(repoInfo.files, entry.placeholderMode, 'restore', intent);
+      state = dirTreesEqual(renderedFiles, homeInfo.files) ? 'in-sync' : 'diff';
+    }
+
+    items.push({
+      id: entry.id,
+      scope: entry.scope,
+      repoPath: entry.repoPath,
+      homePath: entry.homePath,
+      state,
+      changedKeys,
+      unknownKeys,
+      repoTime: repoInfo.time ?? null,
+      homeTime: homeInfo.mtimeIso ?? null,
+    });
+  }
+
+  const legacySymlinks = intent.legacySkillsDir
+    ? evaluateLegacySymlinks(statusState?.legacySymlinks, {
+        homeDir: intent.homeDir,
+        platform: intent.platform,
+      })
+    : { status: 'none', items: [] };
+
+  const externalSkills = statusState?.externalSkillsManifest
+    ? findMissingExternalSkills(statusState.externalSkillsManifest, statusState.installedExternalSkills ?? [], {
+        platform: intent.platform,
+        selfManagedSkills: SHARED_SKILLS,
+      })
+    : { total: 0, installed: [], missing: [] };
+
+  const prerequisites = statusState?.prerequisites ?? null;
+
+  return {
+    items,
+    legacySymlinks,
+    externalSkills,
+    prerequisites,
+  };
 }

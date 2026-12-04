@@ -28,18 +28,24 @@ const SAMPLE_CF_ROOT_NORMALIZED = HOST === 'win32'
   : path.posix.normalize(SAMPLE_CF_ROOT);
 const SAMPLE_CF_ROOT_JSON = JSON.stringify({ root: SAMPLE_CF_ROOT_NORMALIZED }, null, 2) + '\n';
 
-function writeCreatorFrameworkConfig(homeDir, root) {
-  const configPath = path.join(homeDir, '.codex', 'creatorframework.json');
+function writeCreatorFrameworkConfig(homeDir, root, location = '.agents') {
+  const configPath = path.join(homeDir, location, 'creatorframework.json');
   fs.mkdirSync(path.dirname(configPath), { recursive: true });
   fs.writeFileSync(configPath, JSON.stringify({ root }));
 }
 
 function runHook(scriptName, { homeDir, cwd, input, env = {} }) {
+  const cleanEnv = { ...process.env };
+  for (const key of Object.keys(cleanEnv)) {
+    if (/^CREATOR_FRAMEWORK_ROOT$/i.test(key) || /^GIT_/i.test(key)) {
+      delete cleanEnv[key];
+    }
+  }
   return spawnSync(process.execPath, [path.join(REPO_ROOT, 'codex', 'hooks', scriptName)], {
     cwd,
     encoding: 'utf8',
     input,
-    env: { ...process.env, HOME: homeDir, USERPROFILE: homeDir, ...env },
+    env: { ...cleanEnv, HOME: homeDir, USERPROFILE: homeDir, ...env },
   });
 }
 
@@ -56,15 +62,16 @@ function makeIo() {
 
 function writePortablePayload(repoRoot) {
   const codexRoot = path.join(repoRoot, 'codex');
+  const sharedRoot = path.join(repoRoot, 'shared');
   fs.mkdirSync(path.join(codexRoot, 'agents'), { recursive: true });
   fs.mkdirSync(path.join(codexRoot, 'hooks'), { recursive: true });
-  fs.mkdirSync(path.join(codexRoot, 'skills', 'requesting-code-review', 'references'), { recursive: true });
+  fs.mkdirSync(path.join(sharedRoot, 'skills', 'requesting-code-review', 'references'), { recursive: true });
   fs.writeFileSync(path.join(codexRoot, 'AGENTS.md'), 'repo agents\n');
   fs.writeFileSync(path.join(codexRoot, 'config.toml'), 'command = \'node "{{CODEX_HOME}}/hooks/a.mjs"\'\n');
   fs.writeFileSync(path.join(codexRoot, 'agents', 'reviewer.toml'), 'reviewer\n');
   fs.writeFileSync(path.join(codexRoot, 'hooks', 'a.mjs'), 'export {};\n');
-  fs.writeFileSync(path.join(codexRoot, 'skills', 'requesting-code-review', 'SKILL.md'), 'skill\n');
-  fs.writeFileSync(path.join(codexRoot, 'skills', 'requesting-code-review', 'references', 'reviewer-contract.md'), 'contract\n');
+  fs.writeFileSync(path.join(sharedRoot, 'skills', 'requesting-code-review', 'SKILL.md'), 'skill\n');
+  fs.writeFileSync(path.join(sharedRoot, 'skills', 'requesting-code-review', 'references', 'reviewer-contract.md'), 'contract\n');
 }
 
 function makeFixture() {
@@ -139,7 +146,7 @@ test('接受并按目标平台规范化 CreatorFramework 绝对路径', () => {
     args: parseCliArgs(['--creatorframework-path', 'D:/projects/./CreatorFramework']),
   });
   assert.equal(windowsDrive.creatorFrameworkRoot, 'D:\\projects\\CreatorFramework');
-  assert.equal(windowsDrive.creatorFrameworkPath, 'C:/Users/Name/.codex/creatorframework.json');
+  assert.equal(windowsDrive.creatorFrameworkPath, 'C:/Users/Name/.agents/creatorframework.json');
 
   const windowsUnc = buildInstallIntent({
     platform: 'win32',
@@ -262,7 +269,7 @@ test('restore 为已有目标产生唯一备份后写入', () => {
     platform: 'darwin',
     homeDir: '/Users/name',
     repoRoot: '/repo',
-    args: parseCliArgs(['--creatorframework-path', '/projects/CreatorFramework']),
+    args: parseCliArgs(['--target', 'codex', '--creatorframework-path', '/projects/CreatorFramework']),
   });
   const hooks = '/Users/name/.codex/hooks';
   const firstBackup = `${hooks}.before-restore-20260819000000000-1`;
@@ -280,7 +287,7 @@ test('restore 为已有目标产生唯一备份后写入', () => {
     from: hooks,
     to: `${hooks}.before-restore-20260819000000000-2`,
   });
-  assert.ok(plan.some((action) => action.type === 'write' && action.target === hooks));
+  assert.ok(plan.some((action) => action.type === 'write-dir' && action.target === hooks));
   assert.deepEqual(
     plan.find((action) => action.target === '/Users/name/.codex/config.toml'),
     {
@@ -291,7 +298,7 @@ test('restore 为已有目标产生唯一备份后写入', () => {
     },
   );
   assert.ok(plan.some((action) => action.type === 'write'
-    && action.target === '/Users/name/.codex/creatorframework.json'
+    && action.target === '/Users/name/.agents/creatorframework.json'
     && action.content === '{\n  "root": "/projects/CreatorFramework"\n}\n'));
 });
 
@@ -384,22 +391,27 @@ test('restore 备份已有文件且同名备份按 sequence 递增', () => withF
 }));
 
 test('省略路径参数时不触碰已有 creatorframework.json', () => withFixture(({ repoRoot, homeDir, codexHome }) => {
+  const agentsDir = path.join(homeDir, '.agents');
   fs.mkdirSync(codexHome, { recursive: true });
+  fs.mkdirSync(agentsDir, { recursive: true });
   const existing = '{"root":"/keep/me","extra":true}\n';
+  fs.writeFileSync(path.join(agentsDir, 'creatorframework.json'), existing);
   fs.writeFileSync(path.join(codexHome, 'creatorframework.json'), existing);
 
-  install({ repoRoot, homeDir });
+  install({ repoRoot, homeDir }, ['--target', 'codex']);
 
+  assert.equal(fs.readFileSync(path.join(agentsDir, 'creatorframework.json'), 'utf8'), existing);
   assert.equal(fs.readFileSync(path.join(codexHome, 'creatorframework.json'), 'utf8'), existing);
 }));
 
-test('传入有效路径时创建 CreatorFramework 路径文件', () => withFixture(({ repoRoot, homeDir, codexHome }) => {
-  install({ repoRoot, homeDir }, ['--creatorframework-path', SAMPLE_CF_ROOT]);
+test('传入有效路径时创建 ~/.agents/creatorframework.json 且不创建 ~/.codex/creatorframework.json', () => withFixture(({ repoRoot, homeDir, codexHome }) => {
+  install({ repoRoot, homeDir }, ['--target', 'codex', '--creatorframework-path', SAMPLE_CF_ROOT]);
 
   assert.equal(
-    fs.readFileSync(path.join(codexHome, 'creatorframework.json'), 'utf8'),
+    fs.readFileSync(path.join(homeDir, '.agents', 'creatorframework.json'), 'utf8'),
     SAMPLE_CF_ROOT_JSON,
   );
+  assert.equal(fs.existsSync(path.join(codexHome, 'creatorframework.json')), false);
 }));
 
 test('dry-run 不产生文件变化', () => withFixture(({ repoRoot, homeDir, root }) => {
@@ -420,10 +432,8 @@ test('dry-run 不产生文件变化', () => withFixture(({ repoRoot, homeDir, ro
   assert.equal(fs.readdirSync(root).includes('home'), false);
 }));
 
-test('restore 提示从 GitHub 全局安装 shuorenhua 且不把它列为恢复项', () => withFixture(({ repoRoot, homeDir }) => {
-  const command = 'npx skills add MrGeDiao/shuorenhua --global --agent codex';
-
-  for (const argv of [[], ['--dry-run']]) {
+test('restore 提示外部 11 个开源 skills 安装指引且不把它们列为恢复项', () => withFixture(({ repoRoot, homeDir }) => {
+  for (const argv of [['--target', 'codex'], ['--target', 'codex', '--dry-run']]) {
     const io = makeIo();
     const exitCode = runCli({
       argv,
@@ -436,14 +446,15 @@ test('restore 提示从 GitHub 全局安装 shuorenhua 且不把它列为恢复�
     });
 
     assert.equal(exitCode, 0);
-    assert.match(io.lines.join('\n'), /shuorenhua 不随本仓库恢复/);
-    assert.match(io.lines.join('\n'), /请从 GitHub 全局安装到 Codex/);
-    assert.match(io.lines.join('\n'), new RegExp(command.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+    const out = io.lines.join('\n');
+    assert.match(out, /外部开源 skills/);
+    assert.match(out, /shuorenhua/);
+    assert.match(out, /npm run skills:install/);
   }
 
   const pullIo = makeIo();
   assert.equal(runCli({
-    argv: ['--pull-from-home'],
+    argv: ['--pull-from-home', '--target', 'codex'],
     platform: HOST,
     homeDir,
     repoRoot,
@@ -451,7 +462,7 @@ test('restore 提示从 GitHub 全局安装 shuorenhua 且不把它列为恢复�
     fs,
     now: FIXED_NOW,
   }), 0);
-  assert.doesNotMatch(pullIo.lines.join('\n'), /shuorenhua/);
+  assert.doesNotMatch(pullIo.lines.join('\n'), /npm run skills:install/);
 
   const intent = buildInstallIntent({
     platform: HOST,
@@ -459,7 +470,7 @@ test('restore 提示从 GitHub 全局安装 shuorenhua 且不把它列为恢复�
     repoRoot,
     args: parseCliArgs([]),
   });
-  assert.equal(intent.entries.some((entry) => entry.name === 'skills/shuorenhua'), false);
+  assert.equal(intent.entries.some((entry) => entry.id.includes('shuorenhua')), false);
 }));
 
 test('restore 与 pull 的 no-overwrite 都保留已有目标', () => withFixture(({ repoRoot, homeDir, codexHome }) => {
@@ -508,9 +519,10 @@ test('空 repo restore 会跳过缺失源且不移动已有 home 目标', () => 
     fs.mkdirSync(path.dirname(target), { recursive: true });
     fs.writeFileSync(target, 'local agents\n');
 
-    const plan = install({ repoRoot, homeDir });
+    const plan = install({ repoRoot, homeDir }, ['--target', 'codex']);
 
-    assert.deepEqual(plan.map((action) => action.type), ['skip', 'skip', 'skip', 'skip', 'skip']);
+    assert.equal(plan.length, 7);
+    assert.ok(plan.every((action) => action.type === 'skip' && action.reason === 'source-missing'));
     assert.equal(fs.readFileSync(target, 'utf8'), 'local agents\n');
     assert.equal(fs.existsSync(`${target}.before-restore-20260819000000000-1`), false);
   } finally {
@@ -524,9 +536,10 @@ test('空 home pull 不创建 repo/codex', () => {
     const repoRoot = path.join(root, 'repo');
     const homeDir = path.join(root, 'home');
 
-    const plan = install({ repoRoot, homeDir }, ['--pull-from-home']);
+    const plan = install({ repoRoot, homeDir }, ['--pull-from-home', '--target', 'codex']);
 
-    assert.deepEqual(plan.map((action) => action.type), ['skip', 'skip', 'skip', 'skip']);
+    assert.equal(plan.length, 6);
+    assert.ok(plan.every((action) => action.type === 'skip' && action.reason === 'source-missing'));
     assert.equal(fs.existsSync(path.join(repoRoot, 'codex')), false);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
@@ -537,7 +550,7 @@ test('skill 恢复到 ~/.agents/skills 且不双写 ~/.codex/skills', () => with
   fs.mkdirSync(path.join(homeDir, '.agents', 'skills'), { recursive: true });
   fs.writeFileSync(path.join(homeDir, '.agents', 'skills', 'find-skills.md'), 'other\n');
 
-  install({ repoRoot, homeDir });
+  install({ repoRoot, homeDir }, ['--target', 'codex']);
 
   const skillTarget = path.join(homeDir, '.agents', 'skills', 'requesting-code-review');
   assert.equal(fs.existsSync(path.join(skillTarget, 'SKILL.md')), true);
@@ -546,14 +559,14 @@ test('skill 恢复到 ~/.agents/skills 且不双写 ~/.codex/skills', () => with
   assert.equal(fs.existsSync(path.join(codexHome, 'skills')), false);
 }));
 
-test('pull 从 ~/.agents/skills 取回 skill 且往返一致', () => withFixture(({ repoRoot, homeDir }) => {
+test('pull 从 ~/.agents/skills 取回 skill 到 shared/skills 且往返一致', () => withFixture(({ repoRoot, homeDir }) => {
   const liveSkill = path.join(homeDir, '.agents', 'skills', 'requesting-code-review');
   fs.mkdirSync(liveSkill, { recursive: true });
   fs.writeFileSync(path.join(liveSkill, 'SKILL.md'), 'live skill\n');
 
-  install({ repoRoot, homeDir }, ['--pull-from-home']);
+  install({ repoRoot, homeDir }, ['--pull-from-home', '--target', 'codex']);
 
-  assert.equal(fs.readFileSync(path.join(repoRoot, 'codex', 'skills', 'requesting-code-review', 'SKILL.md'), 'utf8'), 'live skill\n');
+  assert.equal(fs.readFileSync(path.join(repoRoot, 'shared', 'skills', 'requesting-code-review', 'SKILL.md'), 'utf8'), 'live skill\n');
 }));
 
 test('源在执行前消失时不会移动现有 restore 目标', () => withFixture(({ root }) => {
@@ -626,7 +639,7 @@ test('配置的 CreatorFramework root 命中后保留 AGENTS 与 tscheck 提醒'
     const root = path.join(fixtureRoot, 'CreatorFramework');
     const cwd = path.join(root, 'assets');
     fs.mkdirSync(cwd, { recursive: true });
-    writeCreatorFrameworkConfig(homeDir, root);
+    writeCreatorFrameworkConfig(homeDir, root, '.agents');
 
     const agentsResult = runHook('creatorframework-agents-reminder.mjs', {
       homeDir,
@@ -637,6 +650,17 @@ test('配置的 CreatorFramework root 命中后保留 AGENTS 与 tscheck 提醒'
     const agentsOutput = JSON.parse(agentsResult.stdout);
     assert.match(agentsOutput.systemMessage, /CreatorFramework AGENTS 提醒/);
     assert.ok(agentsOutput.systemMessage.includes(root), agentsOutput.systemMessage);
+
+    // 移除 ~/.agents/creatorframework.json 后仍兼容回退读取 ~/.codex/creatorframework.json
+    fs.rmSync(path.join(homeDir, '.agents', 'creatorframework.json'));
+    writeCreatorFrameworkConfig(homeDir, root, '.codex');
+    const fallbackResult = runHook('creatorframework-agents-reminder.mjs', {
+      homeDir,
+      cwd,
+      input: JSON.stringify({ cwd }),
+    });
+    assert.equal(fallbackResult.status, 0, fallbackResult.stderr);
+    assert.match(JSON.parse(fallbackResult.stdout).systemMessage, /CreatorFramework AGENTS 提醒/);
 
     const tscheckResult = runHook('creatorframework-tscheck-reminder.mjs', {
       homeDir,
@@ -767,7 +791,7 @@ test('规则同步 wrapper 命中 root 时完整透传 stdin、stdout 与非零�
   }
 });
 
-test('可移植 config 不含机器绑定集成且全部 hook 通过 CODEX_HOME 启动', () => {
+test('可移植 config 不含机器绑定集成且全仓库静态载荷零本机路径与排除项残留', () => {
   const config = fs.readFileSync(path.join(REPO_ROOT, 'codex', 'config.toml'), 'utf8');
   const agents = fs.readFileSync(path.join(REPO_ROOT, 'codex', 'AGENTS.md'), 'utf8');
   assert.doesNotMatch(config, /\/Applications|computer-use|custom_file_handlers|open-in-target-preferences|icons\//i);
@@ -775,6 +799,43 @@ test('可移植 config 不含机器绑定集成且全部 hook 通过 CODEX_HOME 
   assert.doesNotMatch(agents, /\/Users\/liuzhuo/);
   assert.match(agents, /git rev-parse --git-common-dir/);
   assert.match(agents, /<当前 CreatorFramework 根>/);
+  assert.equal(fs.existsSync(path.join(REPO_ROOT, 'codex', 'skills')), false, '旧 codex/skills 应已移除');
+
+  // 递归扫描 codex/、antigravity/、shared/
+  const forbiddenPatterns = [
+    ['/Users/', /\/Users\//],
+    ['liuzhuo', /liuzhuo/i],
+    ['/opt/homebrew', /\/opt\/homebrew/],
+    ['/Applications/', /\/Applications\//],
+    ['ben-macbook', /ben-macbook/i],
+    ['engram-memory', /engram-memory/i],
+  ];
+  const winDrivePathRe = /(?<![A-Za-z0-9_])[A-Za-z]:\\/;
+
+  const walk = (dir) => {
+    const out = [];
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) out.push(...walk(full));
+      else if (entry.isFile()) out.push(full);
+    }
+    return out;
+  };
+
+  for (const topDir of ['codex', 'antigravity', 'shared']) {
+    const files = walk(path.join(REPO_ROOT, topDir));
+    assert.ok(files.length > 0, `${topDir}/ 不能为空`);
+    for (const filePath of files) {
+      const rel = path.relative(REPO_ROOT, filePath).replaceAll('\\', '/');
+      const content = fs.readFileSync(filePath, 'utf8');
+      for (const [label, regex] of forbiddenPatterns) {
+        assert.equal(regex.test(content), false, `${rel} 不得包含不可移植字面量: ${label}`);
+      }
+      if (!rel.endsWith('.test.mjs')) {
+        assert.equal(winDrivePathRe.test(content), false, `${rel} 不得包含 Windows 盘符绝对路径`);
+      }
+    }
+  }
 });
 
 test('实际恢复保留可移植环境策略与桌面偏好且排除机器环境注入', () => {

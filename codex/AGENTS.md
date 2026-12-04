@@ -2,7 +2,9 @@
 
 ## 语言（硬约束）
 
-- 用户能看到的文本一律使用简体中文，包括进度说明、计划步骤标题、提问选项和最终回复。代码标识符、文件路径、命令和专有名词可以保留英文。用户明确指定其他语言时，按当次要求执行。
+- 所有面向用户的可见文本必须使用中文简体，不仅限于最终回复，还包括工具调用前后的进度说明、过渡短句、计划步骤标题与提问选项。
+- 仅代码标识符、文件路径、命令和专有名词可保留英文。
+- 严禁因工具名、参数或示例为英文而在进度播报或步骤标题中切换为英文，除非用户当前明确要求使用其他语言。
 
 ## 说人话（shuorenhua）约束
 
@@ -102,8 +104,7 @@
 
 ### 子代理上下文路由
 
-- `general` 可以继承主线程回合，保留当前任务约束，并按角色定义使用固定模型和推理强度。
-- 派发 `explorer` 时，运行时支持限制继承回合数则使用 `fork_turns: "3"`。只支持 `"all"` 和 `"none"` 时使用 `"none"`，并在任务说明中补齐上下文和约束。
+- `general` 与 `explorer` 可以继承主线程回合，既保留当前任务约束，也允许其固定模型/effort 生效。
 - `reviewer` 与 `architect` 必须以 `fork_turns: "none"` 派发：不继承主线程历史，只接收有界审查包或方案探索 brief；两者的模型/effort 仍按各自 agent 定义继承主线程。
 - 若 `general` 或 `explorer` 需要早期决策，主线程必须把相关事实压缩写入派发 prompt；不得改用完整历史 fork 规避这一规则。
 
@@ -124,6 +125,7 @@
 - SDD（subagent-driven-development）及其他插件流程的 scoped re-review 同样受本门禁与 reviewer contract 约束：不派 general-purpose subagent，改用 `reviewer` 角色并优先以 followup 复用原 reviewer thread；原 thread 不可达时才新派 `reviewer` 并在审查包注明 RE_REVIEW。忽略 re-review-prompt.md 的 model 选择要求，模型与 effort 继承主线程。
 - SDD 复审派发保留 re-review-prompt.md 的材料（findings 清单、fix diff、fix report），并补齐 contract 三件套 header（`REVIEW_MODE` = 原 review 的 mode、`REVIEW_PHASE: RE_REVIEW`、`REVIEW_SCOPE_ID` 不变）。每条 finding 的 ADDRESSED | NOT ADDRESSED 裁定并入 Findings 正文，fix diff 的新破坏记为新 finding，最终输出保持 contract 的 `PASS | FAIL` 与「审查结果」双位置格式。主线程从 Findings 中提取逐条处理状态维护 SDD ledger。5 轮上限与 break 规则适用于单个实现 Task。
 - 审查包只能包含当前 Task 的 brief、绑定约束、scoped diff/review package、必要实现报告与验证证据；禁止传主会话历史、无关 Task、完整 Plan 或预判 verdict。输出按 `$requesting-code-review` 的 reviewer contract。
+- `Inline Execution` 与 `SDD` 均执行上述逐 Task 审查门禁，覆盖 `executing-plans` 的 `no reviewer per task` 与 `writing-plans` 的 `Native` 选项描述。`Inline Execution` 仅改为由主线程直接实现；每个实现 Task 仍按 L0 / L1 / L2/L3 门禁通过审查（及必要复审）后再推进下一 Task，全部完成后再做整分支终审。
 - 整分支终审（Inline Execution 和 SDD）使用用户级 `$requesting-code-review` 的修复循环，覆盖插件的默认返修上限。复审为 `FAIL` 时继续修复、验证和复审，直到所有必需的终审均为 `PASS`。
 
 ## 多 Agent 与并行规则
@@ -184,6 +186,12 @@
 - 只有确实需要隔离会话时才切到 `playwright`。
 - 如果必须切换浏览器工具，先用一句话说明原因。
 
+### `chrome-devtools` 前台焦点约束
+
+- 调用 `chrome-devtools` 时优先直接向目标工具传 `pageId`，非必要不调用 `select_page`。
+- 确需调用 `select_page` 时必须显式传 `bringToFront: false`；调用 `new_page` 时必须显式传 `background: true`。
+- 后台标签页出现 rAF 节流、动画停滞或截图卡顿时，告知用户手动切页，不得擅自将浏览器拉到前台抢占焦点（仅在用户本轮明确要求切到前台时例外）。
+
 ## Superpowers 与交互工具适配
 
 ### Matt 与 Superpowers 分工
@@ -234,7 +242,7 @@
 
 ### 执行方式选择不得自动降级
 
-- 当 skill 要求在 inline execution、subagent-driven 等执行方式之间让用户选择时，必须在普通可见回复中展示选项并等待用户明确选择；不得自行决定。
+- 当 skill 要求在 inline execution、subagent-driven 等执行方式之间让用户选择时，必须在普通可见回复中展示选项并等待用户明确选择；不得自行决定。展示选项时按「代码审查门禁」准确说明差异：`Inline Execution` 仅改为由主线程直接实现，L1/L2/L3 Task 仍逐 Task 独立审查，不照搬 `writing-plans` 中“直到最后才独立审查”的文案。
 - “未获 subagent 授权”只表示不得直接调用 `spawn_agent`，不表示用户已经授权 inline execution，也不得据此自动退化为当前线程执行。
 - 用户回复“继续”只表示通过当前正在等待的 review gate；除非同一条消息明确指定执行方式，否则不能把“继续”解释为选择 inline。需要选择时按「用户提问」使用适用工具或普通文本，并等待明确答复；skill 明确要求普通可见消息时遵守该要求。“能合理假设就继续推进”不适用于 skill 明确要求的执行方式选择。
 
@@ -319,7 +327,6 @@
 
 - 本规则只适用于 CreatorFramework 项目；其他项目目录不需要查找 `AGENTS.local.md`。
 - 如果当前 worktree 里 `AGENTS.local.md` 不存在，按团队 `AGENTS.md` + 本文件全局规则正常工作，不报错。
-- `CLAUDE.local.md` 与 `AGENTS.local.md` 内容互为镜像；改一处通常需要同步另一处。
 
 ### 主动 Read 清单（弥补 Codex 不解析 inline @import）
 
@@ -333,13 +340,11 @@
 
 文件不存在时跳过，不报错。优先级低于 `AGENTS.local.md`，但高于团队 `AGENTS.md`。
 
-如果 `AGENTS.local.md` §10 入口段的引用清单变动，必须同步修改本清单。
-
 ## 项目级 AGENTS 加载顺序（OpenCodex Relay）
 
 ### 适用范围
 
-当当前工作目录属于 `~/webstorm_project/opencodex-relay`，或属于该仓库的任意 git worktree 时，本规则生效。当前 worktree 根通过 `git rev-parse --show-toplevel` 获取，不要写死到子目录。
+当当前工作目录属于 `{{HOME}}/webstorm_project/opencodex-relay`，或属于该仓库的任意 git worktree 时，本规则生效。当前 worktree 根通过 `git rev-parse --show-toplevel` 获取，不要写死到子目录。
 
 ### 加载顺序（从高到低）
 
