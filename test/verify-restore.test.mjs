@@ -271,7 +271,9 @@ test('VERIFY_TARGET=antigravity（无需 CODEX_HOME）与 VERIFY_TARGET=all 覆�
         JSON.stringify({
           CLAUDE_MEM_GEMINI_API_KEY: 'FAKE_KEY_001',
           CLAUDE_MEM_CLOUD_SYNC_DEVICE_ID: 'uuid-001',
-          CLAUDE_MEM_PROJECT_ENVIRONMENTS: { a: '/opt/a' },
+          CLAUDE_MEM_PROJECT_ENVIRONMENTS: JSON.stringify([
+            { name: 'demo', patterns: ['**/demo/**'], inherit: ['personal'] },
+          ]),
           CLAUDE_MEM_MODE: 'old',
         }),
       );

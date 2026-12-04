@@ -88,13 +88,11 @@ Windows 下自动使用 `npx.cmd`（`shell: true`），所有 `source`、`skill`
    - 按 `claude-mem` 官方步骤将插件源码安装到 `~/.claude/plugins/marketplaces/thedotmack`。
    - 注意：`thedotmack` 上游安装器或更新流程可能会再次写入 `~/.gemini/antigravity/mcp_config.json`。本仓库只维护 `~/.gemini/config/mcp_config.json`，若发现 `claude-mem` MCP 重复注册，请检查并清理 `~/.gemini/antigravity/mcp_config.json`。
 3. **补全本机私有配置（`~/.claude-mem/settings.json`）**：
-   手工填入本机密钥与项目映射（切勿提交到 Git）：
+   手工填入本机密钥与项目映射（切勿提交到 Git；`CLAUDE_MEM_PROJECT_ENVIRONMENTS` 为 JSON 编码字符串）：
    ```json
    {
      "CLAUDE_MEM_GEMINI_API_KEY": "<你的 Gemini API Key>",
-     "CLAUDE_MEM_PROJECT_ENVIRONMENTS": {
-       "example-repo": "/path/to/example-repo"
-     }
+     "CLAUDE_MEM_PROJECT_ENVIRONMENTS": "[{\"name\":\"example-repo\",\"patterns\":[\"**/example-repo/**\"],\"inherit\":[\"personal\"]}]"
    }
    ```
 4. **Sidecar 首次授权**：重启 Antigravity 后，按需确认 `claude-mem-personal-distill` sidecar 的执行权限（状态由 Antigravity 写入 `config.json` 的 `sidecars`，后续恢复会自动保留）。

@@ -406,8 +406,13 @@ function verifyAntigravity(cfg) {
       typeof liveSettings.CLAUDE_MEM_CLOUD_SYNC_DEVICE_ID === 'string' && liveSettings.CLAUDE_MEM_CLOUD_SYNC_DEVICE_ID.trim().length > 0,
       '预期保留 ~/.claude-mem/settings.json 中的 CLAUDE_MEM_CLOUD_SYNC_DEVICE_ID',
     );
+    const projectEnvs = liveSettings.CLAUDE_MEM_PROJECT_ENVIRONMENTS;
+    const hasProjectEnvs =
+      (typeof projectEnvs === 'string' && projectEnvs.trim().length > 0) ||
+      isPlainObject(projectEnvs) ||
+      Array.isArray(projectEnvs);
     assert.ok(
-      isPlainObject(liveSettings.CLAUDE_MEM_PROJECT_ENVIRONMENTS),
+      hasProjectEnvs,
       '预期保留 ~/.claude-mem/settings.json 中的 CLAUDE_MEM_PROJECT_ENVIRONMENTS',
     );
   }
