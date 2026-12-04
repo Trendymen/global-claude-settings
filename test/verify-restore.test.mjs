@@ -18,10 +18,8 @@ const HOOK_FILES = [
   'creatorframework-rule-sync-reminder.mjs',
   'creatorframework-tscheck-reminder.mjs',
   'prefer-node-script.mjs',
-  'session-zh-reminder.mjs',
   'superpowers-document-review-reminder.mjs',
   'superpowers-reminder.mjs',
-  'zh-typo-guard.mjs',
 ];
 
 function makeCodexHome({ withBackup = false } = {}) {
@@ -31,7 +29,7 @@ function makeCodexHome({ withBackup = false } = {}) {
   fs.mkdirSync(path.join(codexHome, 'hooks'), { recursive: true });
   const hooksPrefix = 'node "' + codexHome.replaceAll('\\', '/') + '/hooks/';
   fs.writeFileSync(path.join(codexHome, 'AGENTS.md'), 'agents\n');
-  fs.writeFileSync(path.join(codexHome, 'config.toml'), hooksPrefix + 'session-zh-reminder.mjs"\n');
+  fs.writeFileSync(path.join(codexHome, 'config.toml'), hooksPrefix + 'prefer-node-script.mjs"\n');
   for (const name of AGENT_FILES) fs.writeFileSync(path.join(codexHome, 'agents', name), '');
   for (const name of HOOK_FILES) fs.writeFileSync(path.join(codexHome, 'hooks', name), '');
   if (withBackup) fs.mkdirSync(path.join(codexHome, 'AGENTS.md.before-restore-20260819000000000-1'));
@@ -60,7 +58,7 @@ test('合法恢复产物通过验证且容忍系统杂物文件', () => {
 test('hooks 基线漂移会被拦截', () => {
   const fixture = makeCodexHome();
   try {
-    fs.rmSync(path.join(fixture.codexHome, 'hooks', 'session-zh-reminder.mjs'));
+    fs.rmSync(path.join(fixture.codexHome, 'hooks', 'prefer-node-script.mjs'));
     const result = runVerify({ CODEX_HOME: fixture.codexHome });
     assert.equal(result.status, 1);
     assert.match(result.stderr + result.stdout, /基线清单不符/);

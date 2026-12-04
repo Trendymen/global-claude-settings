@@ -23,7 +23,7 @@ L1/L2/L3 先读 [code-reviewer.md](code-reviewer.md) 和 [reviewer contract](ref
 
 标有 `plan-mandated` 或与 Plan 正文冲突的 finding，由主线程先按 Spec 裁定并记入账本，再决定修复或保留。Plan 明文要求不构成忽略 finding 的理由。派发与 Plan 冲突的修改前，必须记录裁定。
 
-整分支合并前审查有待修项时，只安排一轮自动修复和一轮有界 `RE_REVIEW`。一次派发覆盖全部待修项，再按原 mode 分别交回有待修项的原 reviewer 会话。复审仍有 Critical 或 Important finding 时，保留 `FAIL`、暂停合并，逐项记录裁定并向用户报告。已有审查账本时，把裁定记入账本。
+整分支终审的修复循环适用于 Inline Execution 和 SDD。每轮修复全部待修 finding 并运行相关验证，再按原 `REVIEW_MODE` 将本节要求的复审材料交回对应的原 reviewer 会话，执行有界 `RE_REVIEW`。复审仍有 Critical 或 Important finding 时，保留 `FAIL` 并继续下一轮，同时处理复审中新发现的阻塞问题。所有必需的终审均为 `PASS` 后才可合并。已有审查账本时，逐轮记录 finding 的处理结论、验证结果和复审结果。
 
 L0 在主线程审查里记下需求核对、改动路径、验证证据和 residual risk，再继续。
 

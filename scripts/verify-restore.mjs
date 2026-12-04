@@ -13,10 +13,8 @@ const EXPECTED_HOOK_FILES = [
   'creatorframework-rule-sync-reminder.mjs',
   'creatorframework-tscheck-reminder.mjs',
   'prefer-node-script.mjs',
-  'session-zh-reminder.mjs',
   'superpowers-document-review-reminder.mjs',
   'superpowers-reminder.mjs',
-  'zh-typo-guard.mjs',
 ];
 
 const EXPECTED_AGENTS = ['architect.toml', 'explorer.toml', 'general.toml', 'reviewer.toml'];

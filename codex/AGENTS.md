@@ -122,8 +122,9 @@
 - L2/L3：其余实现 Task 必须分别派 `SPEC_COMPLIANCE` 与 `CODE_QUALITY` 两个独立 `reviewer`。任一 Critical/Important finding 均阻塞后续。
 - L1/L2/L3 修复后必须复用该 Task 原 reviewer thread，保持原 `REVIEW_MODE`，以 `REVIEW_PHASE: RE_REVIEW` 携带完整 `PRIOR_FINDINGS`、`FIX_DIFF` 与真实 `VERIFICATION_EVIDENCE`。唯一允许转换为 `COMBINED_REVIEW -> CODE_QUALITY` escalation，同时另起 `SPEC_COMPLIANCE` reviewer。
 - SDD（subagent-driven-development）及其他插件流程的 scoped re-review 同样受本门禁与 reviewer contract 约束：不派 general-purpose subagent，改用 `reviewer` 角色并优先以 followup 复用原 reviewer thread；原 thread 不可达时才新派 `reviewer` 并在审查包注明 RE_REVIEW。忽略 re-review-prompt.md 的 model 选择要求，模型与 effort 继承主线程。
-- SDD 复审派发保留 re-review-prompt.md 的材料（findings 清单、fix diff、fix report），并补齐 contract 三件套 header（`REVIEW_MODE` = 原 review 的 mode、`REVIEW_PHASE: RE_REVIEW`、`REVIEW_SCOPE_ID` 不变）；每条 finding 的 ADDRESSED | NOT ADDRESSED 裁定并入 Findings 正文，fix diff 的新破坏记为新 finding，最终输出保持 contract 的 `PASS | FAIL` 与「审查结果」双位置格式；主线程从 Findings 中提取逐条处理状态维护 SDD ledger，5 轮上限与 break 规则不变。
+- SDD 复审派发保留 re-review-prompt.md 的材料（findings 清单、fix diff、fix report），并补齐 contract 三件套 header（`REVIEW_MODE` = 原 review 的 mode、`REVIEW_PHASE: RE_REVIEW`、`REVIEW_SCOPE_ID` 不变）。每条 finding 的 ADDRESSED | NOT ADDRESSED 裁定并入 Findings 正文，fix diff 的新破坏记为新 finding，最终输出保持 contract 的 `PASS | FAIL` 与「审查结果」双位置格式。主线程从 Findings 中提取逐条处理状态维护 SDD ledger。5 轮上限与 break 规则适用于单个实现 Task。
 - 审查包只能包含当前 Task 的 brief、绑定约束、scoped diff/review package、必要实现报告与验证证据；禁止传主会话历史、无关 Task、完整 Plan 或预判 verdict。输出按 `$requesting-code-review` 的 reviewer contract。
+- 整分支终审（Inline Execution 和 SDD）使用用户级 `$requesting-code-review` 的修复循环，覆盖插件的默认返修上限。复审为 `FAIL` 时继续修复、验证和复审，直到所有必需的终审均为 `PASS`。
 
 ## 多 Agent 与并行规则
 
