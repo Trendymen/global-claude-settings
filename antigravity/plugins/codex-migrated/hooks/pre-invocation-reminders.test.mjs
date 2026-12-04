@@ -9,16 +9,20 @@ import { fileURLToPath } from 'node:url';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const HOOK_SCRIPT = path.join(__dirname, 'pre-invocation-reminders.mjs');
 
-function cleanGitEnv() {
+function cleanGitEnv(globalConfigPath) {
   const env = { ...process.env };
   for (const key of Object.keys(env)) {
-    if (key.startsWith('GIT_')) delete env[key];
+    if (/^GIT_/i.test(key)) delete env[key];
+  }
+  env.GIT_CONFIG_NOSYSTEM = '1';
+  if (globalConfigPath) {
+    env.GIT_CONFIG_GLOBAL = globalConfigPath;
   }
   return env;
 }
 
-function initGitRepo(dir) {
-  const env = cleanGitEnv();
+function initGitRepo(dir, globalConfigPath) {
+  const env = cleanGitEnv(globalConfigPath);
   execFileSync('git', ['init', '-q'], { cwd: dir, env });
   execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: dir, env });
   execFileSync('git', ['config', 'user.name', 'Test'], { cwd: dir, env });
@@ -27,11 +31,15 @@ function initGitRepo(dir) {
   execFileSync('git', ['-c', 'commit.gpgsign=false', 'commit', '-q', '-m', 'init'], { cwd: dir, env });
 }
 
-function runHook(script, payload, env) {
+function runHook(script, payload, env = {}, globalConfigPath) {
+  const baseEnv = cleanGitEnv(globalConfigPath);
+  for (const key of Object.keys(baseEnv)) {
+    if (/^CREATOR_FRAMEWORK_ROOT$/i.test(key)) delete baseEnv[key];
+  }
   const res = spawnSync(process.execPath, [script], {
     input: typeof payload === 'string' ? payload : JSON.stringify(payload),
     encoding: 'utf8',
-    env: { ...process.env, ...env },
+    env: { ...baseEnv, ...env },
   });
   assert.equal(res.status, 0, `hook exited with ${res.status}: ${res.stderr}`);
   return JSON.parse(res.stdout);
@@ -91,20 +99,31 @@ test('pre-invocation: 已挂载 .agents/hooks.json 的仓库跳过不重复，�
     mkdirSync(otherLocalRepo, { recursive: true });
     mkdirSync(plainRepo, { recursive: true });
 
-    initGitRepo(cfMain);
+    const emptyGitConfig = path.join(tmp, 'empty.gitconfig');
+    writeFileSync(emptyGitConfig, '', 'utf8');
+
+    initGitRepo(cfMain, emptyGitConfig);
     mkdirSync(path.join(cfMain, '.agents'), { recursive: true });
     writeFileSync(path.join(cfMain, '.agents', 'hooks.json'), '{}\n');
-    execFileSync('git', ['worktree', 'add', '-q', '-b', 'wt-test', cfWorktree], { cwd: cfMain, env: cleanGitEnv() });
+    execFileSync('git', ['worktree', 'add', '-q', '-b', 'wt-test', cfWorktree], {
+      cwd: cfMain,
+      env: cleanGitEnv(emptyGitConfig),
+    });
 
-    initGitRepo(otherLocalRepo);
+    initGitRepo(otherLocalRepo, emptyGitConfig);
     writeFileSync(path.join(otherLocalRepo, 'AGENTS.local.md'), '# local rules\n');
-    initGitRepo(plainRepo);
+    initGitRepo(plainRepo, emptyGitConfig);
 
     const env = { PLUGIN_DATA: dataDir, CREATOR_FRAMEWORK_ROOT: cfMain };
 
-    // 1. 普通仓库不误报
+    // 1. 普通仓库不误报（即使外部环境携带 GIT_DIR/GIT_WORK_TREE 指向 CF 也不误判）
     assert.deepEqual(
-      runHook(HOOK_SCRIPT, { conversationId: 'conv-cf', cwd: plainRepo, lastUserInput: '你好' }, env),
+      runHook(
+        HOOK_SCRIPT,
+        { conversationId: 'conv-cf', cwd: plainRepo, lastUserInput: '你好' },
+        { ...env, GIT_DIR: path.join(cfMain, '.git'), GIT_WORK_TREE: cfMain },
+        emptyGitConfig,
+      ),
       {},
     );
 

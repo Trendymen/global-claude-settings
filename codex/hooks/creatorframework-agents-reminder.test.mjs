@@ -21,19 +21,34 @@ function writeCreatorFrameworkRoot(homeDir, root) {
   writeFileSync(configPath, JSON.stringify({ root }), 'utf8');
 }
 
+function cleanSubprocessEnv(globalConfigPath) {
+  const env = { ...process.env };
+  for (const key of Object.keys(env)) {
+    if (/^GIT_/i.test(key) || /^CREATOR_FRAMEWORK_ROOT$/i.test(key)) delete env[key];
+  }
+  env.GIT_CONFIG_NOSYSTEM = '1';
+  if (globalConfigPath) {
+    env.GIT_CONFIG_GLOBAL = globalConfigPath;
+  }
+  return env;
+}
+
 function runHook({ homeDir, cwd, input }) {
+  const env = cleanSubprocessEnv();
   return spawnSync(process.execPath, [hookPath], {
     cwd,
     encoding: 'utf8',
     input: JSON.stringify(input),
-    env: { ...process.env, HOME: homeDir, USERPROFILE: homeDir },
+    env: { ...env, HOME: homeDir, USERPROFILE: homeDir },
   });
 }
 
 test('未配置 CreatorFramework 根时静默退出', () => {
   const fixture = makeFixture();
   try {
-    execFileSync('git', ['init', '--quiet', fixture.root]);
+    const gitCfg = path.join(fixture.root, 'empty.gitconfig');
+    writeFileSync(gitCfg, '', 'utf8');
+    execFileSync('git', ['init', '--quiet', fixture.root], { env: cleanSubprocessEnv(gitCfg) });
     const result = runHook({ homeDir: fixture.homeDir, cwd: fixture.root, input: { cwd: fixture.root } });
     assert.equal(result.status, 0, result.stderr);
     assert.equal(result.stdout, '');
@@ -45,10 +60,12 @@ test('未配置 CreatorFramework 根时静默退出', () => {
 test('CreatorFramework 内提醒读取 AGENTS.local 与 AGENTS', () => {
   const fixture = makeFixture();
   try {
+    const gitCfg = path.join(fixture.root, 'empty.gitconfig');
+    writeFileSync(gitCfg, '', 'utf8');
     writeCreatorFrameworkRoot(fixture.homeDir, fixture.projectRoot);
     const cwd = path.join(fixture.projectRoot, 'assets');
     mkdirSync(cwd, { recursive: true });
-    execFileSync('git', ['init', '--quiet', fixture.projectRoot]);
+    execFileSync('git', ['init', '--quiet', fixture.projectRoot], { env: cleanSubprocessEnv(gitCfg) });
 
     const result = runHook({ homeDir: fixture.homeDir, cwd, input: { cwd } });
     assert.equal(result.status, 0, result.stderr);
@@ -69,7 +86,9 @@ test('CreatorFramework 内提醒读取 AGENTS.local 与 AGENTS', () => {
 test('任意含 AGENTS.local.md 的 git worktree 都触发项目提醒', () => {
   const fixture = makeFixture();
   try {
-    execFileSync('git', ['init', '--quiet', fixture.root]);
+    const gitCfg = path.join(fixture.root, 'empty.gitconfig');
+    writeFileSync(gitCfg, '', 'utf8');
+    execFileSync('git', ['init', '--quiet', fixture.root], { env: cleanSubprocessEnv(gitCfg) });
     writeFileSync(path.join(fixture.root, 'AGENTS.local.md'), '# local rules\n', 'utf8');
 
     const result = runHook({ homeDir: fixture.homeDir, cwd: fixture.root, input: { cwd: fixture.root } });
@@ -102,6 +121,13 @@ test('loadCreatorFrameworkRoot 优先读取 ~/.agents/creatorframework.json，�
     writeFileSync(agentsConfig, JSON.stringify({ root: agentsRoot }), 'utf8');
     assert.equal(loadCreatorFrameworkRoot({ homeDir: fixture.homeDir, env: {} }), agentsRoot);
 
+    // ~/.agents/creatorframework.json 损坏或 root 为空白时安全回退 ~/.codex/creatorframework.json
+    writeFileSync(agentsConfig, '{invalid json', 'utf8');
+    assert.equal(loadCreatorFrameworkRoot({ homeDir: fixture.homeDir, env: {} }), codexRoot);
+    writeFileSync(agentsConfig, JSON.stringify({ root: '   ' }), 'utf8');
+    assert.equal(loadCreatorFrameworkRoot({ homeDir: fixture.homeDir, env: {} }), codexRoot);
+
+    writeFileSync(agentsConfig, JSON.stringify({ root: agentsRoot }), 'utf8');
     assert.equal(
       loadCreatorFrameworkRoot({ homeDir: fixture.homeDir, env: { CREATOR_FRAMEWORK_ROOT: envRoot } }),
       envRoot,

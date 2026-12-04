@@ -7,11 +7,36 @@ import {
   realpathSync,
   renameSync,
   statSync,
+  unlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+
+const nativeRealpath = realpathSync.native ?? realpathSync;
+
+function cleanGitProcessEnv(baseEnv = process.env) {
+  const env = { ...baseEnv };
+  for (const key of Object.keys(env)) {
+    if (/^GIT_/i.test(key)) delete env[key];
+  }
+  return env;
+}
+
+function runGitRevParse(dir, flag, env) {
+  try {
+    return execFileSync('git', ['-C', dir, 'rev-parse', flag], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      env,
+      timeout: 5000,
+      windowsHide: true,
+    }).trim();
+  } catch {
+    return '';
+  }
+}
 
 function readRootFromConfigFile(configPath, readFile) {
   try {
@@ -44,36 +69,34 @@ function fileUrlToPlatformPath(importMetaUrl, platform) {
   if (platform === 'win32' && /^file:\/\/\/[A-Za-z]:\//i.test(importMetaUrl)) {
     return path.win32.normalize(decodeURIComponent(importMetaUrl.slice('file:///'.length)));
   }
+  if (platform !== 'win32' && process.platform === 'win32' && importMetaUrl.startsWith('file:///')) {
+    return path.posix.normalize(decodeURIComponent(importMetaUrl.slice('file://'.length)));
+  }
   return fileURLToPath(importMetaUrl);
 }
 
 export function isDirectExecution(
   importMetaUrl,
   argv1 = process.argv[1],
-  { platform = process.platform, realpath = realpathSync } = {},
+  { platform = process.platform, realpath } = {},
 ) {
   if (!argv1 || typeof argv1 !== 'string') return false;
-  const pathApi = platform === 'win32' ? path.win32 : path.posix;
-  const resolveCanonical = (value) => {
-    const resolved = pathApi.resolve(value);
-    try {
-      return pathApi.resolve(realpath(resolved));
-    } catch {
-      return resolved;
-    }
-  };
-  const selfPath = resolveCanonical(fileUrlToPlatformPath(importMetaUrl, platform));
-  const entryPath = resolveCanonical(argv1);
+  const selfPath = normalizeFsPath(fileUrlToPlatformPath(importMetaUrl, platform), { platform, realpath });
+  const entryPath = normalizeFsPath(argv1, { platform, realpath });
   return platform === 'win32'
     ? selfPath.toLowerCase() === entryPath.toLowerCase()
     : selfPath === entryPath;
 }
 
-export function normalizeFsPath(value) {
-  if (!value || typeof value !== 'string') return '';
-  const resolved = path.resolve(value.trim());
+export function normalizeFsPath(value, { platform = process.platform, realpath } = {}) {
+  if (!value || typeof value !== 'string' || !value.trim()) return '';
+  const pathApi = platform === 'win32' ? path.win32 : path.posix;
+  const resolved = pathApi.resolve(value.trim());
+  const shouldResolveRealpath = typeof realpath === 'function' || platform === process.platform;
+  if (!shouldResolveRealpath) return resolved;
+  const realpathFn = typeof realpath === 'function' ? realpath : nativeRealpath;
   try {
-    return realpathSync(resolved);
+    return pathApi.resolve(realpathFn(resolved));
   } catch {
     return resolved;
   }
@@ -151,6 +174,11 @@ export function writeConversationState(conversationId, state) {
     renameSync(tmpPath, filePath);
     return true;
   } catch {
+    try {
+      unlinkSync(tmpPath);
+    } catch {
+      // 忽略清理失败
+    }
     return false;
   }
 }
@@ -192,26 +220,28 @@ export function resolveDirectoryForPath(targetPath, fallbackCwd = '') {
   return fallbackCwd || '';
 }
 
-function isSamePath(leftPath, rightPath, { platform = process.platform } = {}) {
+export function isSamePath(leftPath, rightPath, { platform = process.platform, realpath } = {}) {
   if (!leftPath || !rightPath) return false;
-  if (platform === 'win32') {
-    return path.win32.resolve(leftPath).toLowerCase() === path.win32.resolve(rightPath).toLowerCase();
-  }
-  return normalizeFsPath(leftPath) === normalizeFsPath(rightPath);
+  const normLeft = normalizeFsPath(leftPath, { platform, realpath });
+  const normRight = normalizeFsPath(rightPath, { platform, realpath });
+  if (!normLeft || !normRight) return false;
+  return platform === 'win32'
+    ? normLeft.toLowerCase() === normRight.toLowerCase()
+    : normLeft === normRight;
 }
 
-export function isPathInside(targetPath, rootPath, { platform = process.platform } = {}) {
+export function isPathInside(targetPath, rootPath, { platform = process.platform, realpath } = {}) {
   if (typeof targetPath !== 'string' || typeof rootPath !== 'string' || !targetPath.trim() || !rootPath.trim()) {
     return false;
   }
   const pathApi = platform === 'win32' ? path.win32 : path.posix;
-  const normTarget = platform === 'win32' ? pathApi.resolve(targetPath.trim()) : normalizeFsPath(targetPath);
-  const normRoot = platform === 'win32' ? pathApi.resolve(rootPath.trim()) : normalizeFsPath(rootPath);
+  const normTarget = normalizeFsPath(targetPath, { platform, realpath });
+  const normRoot = normalizeFsPath(rootPath, { platform, realpath });
   if (!normTarget || !normRoot) return false;
   const comparableTarget = platform === 'win32' ? normTarget.toLowerCase() : normTarget;
   const comparableRoot = platform === 'win32' ? normRoot.toLowerCase() : normRoot;
   const relative = pathApi.relative(comparableRoot, comparableTarget);
-  return relative === '' || (!relative.startsWith('..') && !pathApi.isAbsolute(relative));
+  return relative === '' || (relative !== '..' && !relative.startsWith(`..${pathApi.sep}`) && !pathApi.isAbsolute(relative));
 }
 
 export function getGitInfo(dirPath, options = {}) {
@@ -224,44 +254,41 @@ export function getGitInfo(dirPath, options = {}) {
   };
   if (!dirPath || typeof dirPath !== 'string') return result;
 
+  const gitEnv = cleanGitProcessEnv({ ...process.env, ...(options.env ?? {}) });
   const cfRoot = getCreatorFrameworkRoot(options);
-  const cfCommonDir = cfRoot ? normalizeFsPath(path.join(cfRoot, '.git')) : '';
+  let cfCommonDir = '';
+  if (cfRoot) {
+    if (existsSync(cfRoot)) {
+      const cfCommon = runGitRevParse(cfRoot, '--git-common-dir', gitEnv);
+      cfCommonDir = cfCommon
+        ? normalizeFsPath(path.resolve(cfRoot, cfCommon))
+        : normalizeFsPath(path.join(cfRoot, '.git'));
+    } else {
+      cfCommonDir = normalizeFsPath(path.join(cfRoot, '.git'));
+    }
+  }
 
-  let checkDir = dirPath;
+  let checkDir = normalizeFsPath(dirPath);
   try {
-    if (existsSync(checkDir) && !statSync(checkDir).isDirectory()) {
-      checkDir = path.dirname(checkDir);
+    if (checkDir && existsSync(checkDir) && !statSync(checkDir).isDirectory()) {
+      checkDir = normalizeFsPath(path.dirname(checkDir));
     }
   } catch {
     // keep checkDir
   }
 
-  if (existsSync(checkDir)) {
-    try {
-      const top = execFileSync('git', ['-C', checkDir, 'rev-parse', '--show-toplevel'], {
-        encoding: 'utf8',
-        stdio: ['ignore', 'pipe', 'ignore'],
-      }).trim();
-      if (top) result.worktreeRoot = normalizeFsPath(top);
-    } catch {
-      // 非 git 目录或 git 不可用
-    }
+  if (checkDir && existsSync(checkDir)) {
+    const top = runGitRevParse(checkDir, '--show-toplevel', gitEnv);
+    if (top) result.worktreeRoot = normalizeFsPath(top);
 
-    try {
-      const common = execFileSync('git', ['-C', checkDir, 'rev-parse', '--git-common-dir'], {
-        encoding: 'utf8',
-        stdio: ['ignore', 'pipe', 'ignore'],
-      }).trim();
-      if (common) {
-        result.commonDir = normalizeFsPath(path.resolve(checkDir, common));
-      }
-    } catch {
-      // 非 git 目录或 git 不可用
+    const common = runGitRevParse(checkDir, '--git-common-dir', gitEnv);
+    if (common) {
+      result.commonDir = normalizeFsPath(path.resolve(checkDir, common));
     }
   }
 
   if (cfRoot) {
-    if (result.commonDir && isSamePath(result.commonDir, cfCommonDir)) {
+    if (result.commonDir && cfCommonDir && isSamePath(result.commonDir, cfCommonDir)) {
       result.isCreatorFramework = true;
     } else if (isPathInside(dirPath, cfRoot)) {
       result.isCreatorFramework = true;
