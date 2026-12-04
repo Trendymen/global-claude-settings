@@ -340,3 +340,196 @@ test('diagnoseWhitelistedDrift 仅返回差异与未归类键名且绝不泄露�
     (err) => err instanceof ConfigMergeError && err.exitCode === 3,
   );
 });
+
+test('mergeWhitelistedPaths 直接拦截损坏 JSON、顶层数组、非数组路径与不安全键名', () => {
+  const templateObj = { userSettings: { themeMode: 'THEME_MODE_INHERIT' } };
+  const managedPaths = [['userSettings', 'themeMode']];
+
+  for (const badRaw of ['{bad', '[]']) {
+    assert.throws(
+      () => mergeWhitelistedPaths(badRaw, templateObj, managedPaths, { filePath: '/tmp/config.json' }),
+      (err) => err instanceof ConfigMergeError && err.exitCode === 3,
+    );
+  }
+  assert.throws(
+    () => mergeWhitelistedPaths('{}', templateObj, 'not-array', { filePath: '/tmp/config.json' }),
+    (err) => err instanceof ConfigMergeError && err.exitCode === 3,
+  );
+  for (const unsafe of ['__proto__', 'prototype', 'constructor']) {
+    assert.throws(
+      () => mergeFlatWhitelistedKeys('{}', { [unsafe]: 1 }, [unsafe], { filePath: '/tmp/settings.json' }),
+      (err) => err instanceof ConfigMergeError && err.exitCode === 3,
+    );
+  }
+});
+
+test('mergeNestedKey 覆盖新机、缺容器键自动创建与顶层无变更', () => {
+  const mcpVal = { command: '/usr/bin/node', args: ['/Users/u/mcp.cjs'] };
+  const freshNested = mergeNestedKey(undefined, 'mcpServers', 'claude-mem', mcpVal, { filePath: '/tmp/mcp.json' });
+  assert.equal(freshNested.changed, true);
+  assert.deepEqual(JSON.parse(freshNested.content), { mcpServers: { 'claude-mem': mcpVal } });
+
+  const missingContainer = mergeNestedKey('{}', 'mcpServers', 'claude-mem', mcpVal, { filePath: '/tmp/mcp.json' });
+  assert.equal(missingContainer.changed, true);
+  assert.deepEqual(JSON.parse(missingContainer.content), { mcpServers: { 'claude-mem': mcpVal } });
+
+  const hooksVal = { Stop: [{ type: 'command', command: 'bun run' }] };
+  const freshTop = mergeNestedKey(undefined, null, 'claude-mem', hooksVal, { filePath: '/tmp/hooks.json' });
+  assert.equal(freshTop.changed, true);
+  assert.deepEqual(JSON.parse(freshTop.content), { 'claude-mem': hooksVal });
+
+  const unchangedTop = mergeNestedKey(freshTop.content, null, 'claude-mem', hooksVal, { filePath: '/tmp/hooks.json' });
+  assert.equal(unchangedTop.changed, false);
+  assert.deepEqual(unchangedTop.changedKeys, []);
+});
+
+test('mergeSkillsJson 覆盖 darwin 大小写敏感、缺 entries、0 命中追加、include_only、反向冲突与 UNC/根目录/__proto__ 边界', () => {
+  const macOpts = { homeDir: '/Users/Alice', platform: 'darwin', filePath: '/tmp/skills.json' };
+  const macDesired = '/Users/Alice/.agents/skills';
+
+  // darwin 大小写敏感：/users/alice/.agents/skills 与 /Users/Alice/.agents/skills 视为不同路径，追加而不覆盖
+  const caseDiff = { entries: [{ path: '/users/alice/.agents/skills' }] };
+  const appendedMac = mergeSkillsJson(JSON.stringify(caseDiff), macOpts);
+  assert.equal(appendedMac.changed, true);
+  assert.deepEqual(JSON.parse(appendedMac.content), {
+    entries: [{ path: '/users/alice/.agents/skills' }, { path: macDesired }],
+  });
+
+  // 缺 entries 键（仅有 inherits）时初始化 entries 数组并保留 inherits
+  const missingEntries = { inherits: [{ path: '/shared/skills.json' }] };
+  const initEntries = mergeSkillsJson(JSON.stringify(missingEntries), macOpts);
+  assert.equal(initEntries.changed, true);
+  assert.deepEqual(JSON.parse(initEntries.content), {
+    inherits: [{ path: '/shared/skills.json' }],
+    entries: [{ path: macDesired }],
+  });
+
+  // 保留 include_only 属性
+  const includeOnly = { entries: [{ path: '~/.agents/skills', include_only: ['shuorenhua'] }] };
+  const upgradedIncludeOnly = mergeSkillsJson(JSON.stringify(includeOnly), macOpts);
+  assert.equal(upgradedIncludeOnly.changed, true);
+  assert.deepEqual(JSON.parse(upgradedIncludeOnly.content), {
+    entries: [{ path: macDesired, include_only: ['shuorenhua'] }],
+  });
+
+  // 反向顺序冲突：首条无过滤属性、次条有 include_only，不得静默丢弃规则
+  const reverseConflict = {
+    entries: [{ path: '~/.agents/skills' }, { path: macDesired, include_only: ['shuorenhua'] }],
+  };
+  assert.throws(
+    () => mergeSkillsJson(JSON.stringify(reverseConflict), macOpts),
+    (err) => err instanceof ConfigMergeError && err.exitCode === 3,
+  );
+
+  // UNC homeDir 不把单斜杠 /server/share/... 误判为等价项
+  const uncOpts = { homeDir: '\\\\server\\share\\Alice', platform: 'win32', filePath: '/tmp/skills.json' };
+  const nonUncEntry = { entries: [{ path: '/server/share/Alice/.agents/skills' }] };
+  const uncResult = mergeSkillsJson(JSON.stringify(nonUncEntry), uncOpts);
+  assert.deepEqual(JSON.parse(uncResult.content), {
+    entries: [
+      { path: '/server/share/Alice/.agents/skills' },
+      { path: '//server/share/Alice/.agents/skills' },
+    ],
+  });
+
+  // 根目录 homeDir 不产生双斜杠
+  assert.deepEqual(
+    JSON.parse(mergeSkillsJson(undefined, { homeDir: '/', platform: 'darwin', filePath: '/tmp/skills.json' }).content),
+    { entries: [{ path: '/.agents/skills' }] },
+  );
+  assert.deepEqual(
+    JSON.parse(mergeSkillsJson(undefined, { homeDir: 'C:\\', platform: 'win32', filePath: '/tmp/skills.json' }).content),
+    { entries: [{ path: 'C:/.agents/skills' }] },
+  );
+
+  // 重复条目包含自有 "__proto__" 属性不能绕过冲突检测
+  const protoDupRaw = '{"entries":[{"path":"~/.agents/skills"},{"path":"/Users/Alice/.agents/skills","__proto__":{"x":1}}]}';
+  assert.throws(
+    () => mergeSkillsJson(protoDupRaw, macOpts),
+    (err) => err instanceof ConfigMergeError && err.exitCode === 3,
+  );
+});
+
+test('diagnoseWhitelistedDrift 覆盖无漂移、缺父节点、结构冲突、顶层未知键、flat 差异及非法入参校验', () => {
+  const pathSpec = {
+    mode: 'paths',
+    managedPaths: [
+      ['plugins', 'codex-migrated', 'enabled'],
+      ['userSettings', 'agentSoundVolume'],
+    ],
+    ignoredTopKeys: ['sidecars'],
+    ignoredNested: { plugins: ['gdrive'], userSettings: ['remoteControlHostname'] },
+  };
+  const pathTemplate = {
+    plugins: { 'codex-migrated': { enabled: true } },
+    userSettings: { agentSoundVolume: 75 },
+  };
+
+  // paths 无漂移
+  const cleanPaths = diagnoseWhitelistedDrift(
+    JSON.stringify({
+      plugins: { 'codex-migrated': { enabled: true }, gdrive: { installedFrom: {} } },
+      sidecars: {},
+      userSettings: { agentSoundVolume: 75, remoteControlHostname: 'host' },
+    }),
+    pathTemplate,
+    pathSpec,
+    { filePath: '/tmp/config.json' },
+  );
+  assert.deepEqual(cleanPaths, { differs: false, changedKeys: [], unknownKeys: [] });
+
+  // paths 缺中间父节点 + 顶层未知键
+  const missingParent = diagnoseWhitelistedDrift(
+    JSON.stringify({ extraTop: { secret: 'hide' } }),
+    pathTemplate,
+    pathSpec,
+    { filePath: '/tmp/config.json' },
+  );
+  assert.deepEqual(missingParent, {
+    differs: true,
+    changedKeys: ['plugins.codex-migrated.enabled', 'userSettings.agentSoundVolume'],
+    unknownKeys: ['extraTop'],
+  });
+
+  // paths 中间父节点类型冲突抛 ConfigMergeError
+  assert.throws(
+    () => diagnoseWhitelistedDrift('{"userSettings":[]}', pathTemplate, pathSpec, { filePath: '/tmp/config.json' }),
+    (err) => err instanceof ConfigMergeError && err.exitCode === 3,
+  );
+
+  // flat 无漂移与受管键差异
+  const flatSpec = {
+    mode: 'flat',
+    managedKeys: ['CLAUDE_MEM_PROVIDER', 'CLAUDE_MEM_MODE'],
+    excludedKeys: ['CLAUDE_MEM_GEMINI_API_KEY'],
+  };
+  const flatTemplate = { CLAUDE_MEM_PROVIDER: 'gemini', CLAUDE_MEM_MODE: 'code--zh' };
+  assert.deepEqual(
+    diagnoseWhitelistedDrift(
+      JSON.stringify({ CLAUDE_MEM_PROVIDER: 'gemini', CLAUDE_MEM_MODE: 'code--zh', CLAUDE_MEM_GEMINI_API_KEY: 'k' }),
+      flatTemplate,
+      flatSpec,
+      { filePath: '/tmp/settings.json' },
+    ),
+    { differs: false, changedKeys: [], unknownKeys: [] },
+  );
+  assert.deepEqual(
+    diagnoseWhitelistedDrift(
+      JSON.stringify({ CLAUDE_MEM_PROVIDER: 'openai', CLAUDE_MEM_MODE: 'code--zh' }),
+      flatTemplate,
+      flatSpec,
+      { filePath: '/tmp/settings.json' },
+    ),
+    { differs: true, changedKeys: ['CLAUDE_MEM_PROVIDER'], unknownKeys: [] },
+  );
+
+  // 非法 spec / templateObj / 空 segments 统一抛 ConfigMergeError（不抛原始 TypeError）
+  for (const fn of [
+    () => diagnoseWhitelistedDrift('{}', pathTemplate, null, { filePath: '/tmp/config.json' }),
+    () => diagnoseWhitelistedDrift('{}', null, flatSpec, { filePath: '/tmp/settings.json' }),
+    () => diagnoseWhitelistedDrift('{}', pathTemplate, { mode: 'paths', managedPaths: [[]] }, { filePath: '/tmp/config.json' }),
+    () => diagnoseWhitelistedDrift('{}', flatTemplate, { mode: 'flat', managedKeys: 'bad' }, { filePath: '/tmp/settings.json' }),
+  ]) {
+    assert.throws(fn, (err) => err instanceof ConfigMergeError && err.exitCode === 3);
+  }
+});

@@ -75,16 +75,20 @@ function stripTrailingSeparators(value) {
 
 function normalizeSkillEntryPath(rawPath, { homeDir, platform }) {
   const posixHome = stripTrailingSeparators(toPosixPath(homeDir));
+  const homePrefix = posixHome.endsWith('/') ? posixHome : `${posixHome}/`;
   let trimmed = rawPath.trim();
   if (trimmed === '~') {
     trimmed = posixHome;
   } else if (trimmed.startsWith('~/') || trimmed.startsWith('~\\')) {
-    trimmed = `${posixHome}/${trimmed.slice(2)}`;
+    trimmed = `${homePrefix}${trimmed.slice(2)}`;
   }
 
   let normalized = toPosixPath(trimmed);
   if (/^[A-Za-z]:\//.test(normalized)) {
     normalized = `${normalized.slice(0, 2)}${path.posix.normalize(normalized.slice(2))}`;
+  } else if (normalized.startsWith('//') && !normalized.startsWith('///')) {
+    const rest = path.posix.normalize(normalized.slice(2)).replace(/^\/+/, '');
+    normalized = `//${rest}`;
   } else {
     normalized = path.posix.normalize(normalized);
   }
@@ -93,7 +97,7 @@ function normalizeSkillEntryPath(rawPath, { homeDir, platform }) {
 }
 
 function extractRestProps(entry) {
-  const rest = {};
+  const rest = Object.create(null);
   for (const [key, value] of Object.entries(entry)) {
     if (key === 'path') continue;
     rest[key] = value;
@@ -109,7 +113,7 @@ export function parseJsonObject(rawText, filePath) {
   try {
     parsed = JSON.parse(rawText);
   } catch {
-    throw new ConfigMergeError(`JSON 语法错误，已中止避免覆盖: ${filePath}`);
+    throw new ConfigMergeError(`JSON 语法错误，已中止处理: ${filePath}`);
   }
   if (!isPlainObject(parsed)) {
     throw new ConfigMergeError(`JSON 顶层必须是对象: ${filePath}`);
@@ -124,6 +128,9 @@ export function serializeJson(obj) {
 export function mergeWhitelistedPaths(existingRaw, templateObj, managedPaths, { filePath }) {
   if (!isPlainObject(templateObj)) {
     throw new ConfigMergeError(`模板必须是对象: ${filePath}`);
+  }
+  if (!Array.isArray(managedPaths)) {
+    throw new ConfigMergeError(`受管路径列表必须是数组: ${filePath}`);
   }
 
   const target = existingRaw === undefined ? {} : parseJsonObject(existingRaw, filePath);
@@ -166,6 +173,9 @@ export function mergeWhitelistedPaths(existingRaw, templateObj, managedPaths, { 
 export function mergeFlatWhitelistedKeys(existingRaw, templateObj, managedKeys, { filePath }) {
   if (!isPlainObject(templateObj)) {
     throw new ConfigMergeError(`模板必须是对象: ${filePath}`);
+  }
+  if (!Array.isArray(managedKeys)) {
+    throw new ConfigMergeError(`受管键列表必须是数组: ${filePath}`);
   }
 
   const target = existingRaw === undefined ? {} : parseJsonObject(existingRaw, filePath);
@@ -228,7 +238,7 @@ export function mergeNestedKey(existingRaw, containerKey, entryKey, renderedValu
 
 export function mergeSkillsJson(existingRaw, { homeDir, platform, filePath }) {
   const posixHome = stripTrailingSeparators(toPosixPath(homeDir));
-  const desiredPath = `${posixHome}/.agents/skills`;
+  const desiredPath = posixHome.endsWith('/') ? `${posixHome}.agents/skills` : `${posixHome}/.agents/skills`;
   const normalizedDesired = normalizeSkillEntryPath(desiredPath, { homeDir, platform });
 
   if (existingRaw === undefined) {
@@ -310,15 +320,28 @@ export function mergeSkillsJson(existingRaw, { homeDir, platform, filePath }) {
 }
 
 export function diagnoseWhitelistedDrift(existingRaw, templateObj, spec, { filePath }) {
+  if (!isPlainObject(templateObj)) {
+    throw new ConfigMergeError(`模板必须是对象: ${filePath}`);
+  }
+  if (!isPlainObject(spec)) {
+    throw new ConfigMergeError(`漂移诊断规格必须是对象: ${filePath}`);
+  }
+
   const existing = parseJsonObject(existingRaw, filePath);
   const changedKeys = [];
   const unknownKeys = [];
 
   if (spec.mode === 'paths') {
+    if (!Array.isArray(spec.managedPaths)) {
+      throw new ConfigMergeError(`受管路径列表必须是数组: ${filePath}`);
+    }
     const managedTopKeys = new Set();
     const managedNestedByTop = new Map();
 
     for (const segments of spec.managedPaths) {
+      if (!Array.isArray(segments) || segments.length === 0) {
+        throw new ConfigMergeError(`受管路径定义无效: ${filePath}`);
+      }
       managedTopKeys.add(segments[0]);
       if (segments.length >= 2) {
         if (!managedNestedByTop.has(segments[0])) managedNestedByTop.set(segments[0], new Set());
@@ -367,6 +390,9 @@ export function diagnoseWhitelistedDrift(existingRaw, templateObj, spec, { fileP
       }
     }
   } else if (spec.mode === 'flat') {
+    if (!Array.isArray(spec.managedKeys)) {
+      throw new ConfigMergeError(`受管键列表必须是数组: ${filePath}`);
+    }
     const managedSet = new Set(spec.managedKeys);
     const excludedSet = new Set(spec.excludedKeys ?? []);
 
