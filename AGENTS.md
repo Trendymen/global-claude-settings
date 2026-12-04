@@ -1,27 +1,54 @@
 # 本仓库协作规则（面向 AI 助手）
 
-本仓库是可移植的 Codex 全局配置备份。任何「同步/更新配置」的请求，按以下规则执行。
+本仓库保存可移植的 Codex、Antigravity（含 `claude-mem`）与共用 skills 全局配置。任何「同步/更新/恢复配置」请求，必须遵守以下规则。
 
-## 同步边界：脚本自动 vs 人工/AI 判断
+## 双向同步防倒灌规则（硬约束）
 
-- `AGENTS.md`、`agents/`、`hooks/`：脚本 `--pull-from-home` 会从 `~/.codex` 原样覆盖，无需判断。
-- `codex/config.toml`：**脚本刻意不同步**（测试锁定该行为），必须对照本机 `~/.codex/config.toml` 与仓库模板逐段判断，不要因为脚本不覆盖就跳过它。
+1. **同步前必跑只读诊断**：动手前先运行 `node install.mjs --status` 查看全部受管项的状态（`in-sync` / `repo-only` / `home-only` / `diff`）、仓库侧时间（`git:` / `file:`）与本机侧 `file:` mtime。严禁不看差异直接盲跑单向 `restore` 或 `--pull-from-home`。
+2. **禁止仅凭文件 mtime 判方向**：`git checkout`、复制或编辑工具改写都可能改变 mtime。必须结合**具体内容 diff**、仓库 git 提交时间与本机 mtime 逐项确认更新方向：
+   - **仅本机有较新改动**：自动项执行 `--pull-from-home`（按需加 `--target`），手工模板项按下方边界人工审阅合入仓库。
+   - **仅仓库有较新改动**：执行 `node install.mjs`（先 `--dry-run` 确认计划）同步到本机。
+   - **双边均有独立改动**：先在内存中或人工逐项做语义合并，向用户核对 diff 后，再同步到仓库与本机，确保双方一致且不丢失任一侧改动。
+3. **敏感信息零入库、零回显**：严禁把 `CLAUDE_MEM_GEMINI_API_KEY`、OAuth Token、设备 UUID、本机用户名路径（`/Users/<name>`、`C:\Users\<name>`）或 `CLAUDE_MEM_PROJECT_ENVIRONMENTS` 写入仓库或打印到日志。
 
-## config.toml 同步判定
+## 三层同步矩阵：脚本自动 vs 人工/AI 审阅
 
-遇到本机 config 与模板差异时，逐项归类：
+| 层级与条目 | `--pull-from-home` 行为 | `restore` 行为 | 同步策略 |
+| --- | --- | --- | --- |
+| `shared/skills/*`（3 项） | 自动回拉并脱敏 `{{HOME}}` | 渲染 `{{HOME}}` 并目录外备份旧目录 | 脚本自动 |
+| `shared/external-skills.json` | 不修改 | 只读扫描提示缺失项 | 人工/AI 维护清单 |
+| `codex/AGENTS.md`、`codex/agents/`、`codex/hooks/` | 自动回拉并脱敏 `{{HOME}}` | 渲染 `{{HOME}}` 并备份覆写 | 脚本自动（注意保持 `AGENTS.md` 中 `<当前 CreatorFramework 根>` 与 `<Codex worktree>/CreatorFramework` 泛化） |
+| `codex/config.toml` | **刻意不覆盖** | 渲染 `{{CODEX_HOME}}` | 人工/AI 逐段判定 |
+| `antigravity/GEMINI.md`、`agents-rules/claude-mem-context.md` | 自动回拉并脱敏 `{{HOME}}` | 渲染 `{{HOME}}` | 脚本自动 |
+| `antigravity/plugins/codex-migrated/` 6 子项 | 自动回拉并脱敏 `{{HOME}}`（仅 `rules/`、`agents/`） | 仅写入 6 个白名单子项，保留 `agent-tools/` | 脚本自动 |
+| `antigravity/hooks.json`、`mcp_config.json` | 仅提取 `"claude-mem"` / `mcpServers["claude-mem"]` 并脱敏 | 仅合并对应子键，保留本机其他组与 `peekaboo` | 脚本自动 |
+| `antigravity/sidecars/claude-mem-personal-distill/sidecar.json` | 自动回拉并按先 `{{NODE_BIN}}` 后 `{{HOME}}` 脱敏 | 渲染 `{{NODE_BIN}}` 与 `{{HOME}}` | 脚本自动 |
+| `antigravity/claude-mem/scripts/collect-personal-distill.mjs` | 自动回拉 | 原样恢复 | 脚本自动 |
+| `antigravity/skills.json` | **刻意不覆盖** | 幂等确保 `entries` 含 `<homeDir>/.agents/skills` | 模板固定，非必要不动 |
+| `antigravity/config.template.json` | **刻意不覆盖**，仅输出只读漂移键名 | 仅合并 15 个白名单叶路径 | 人工/AI 逐键判定 |
+| `antigravity/claude-mem/settings.template.json` | **刻意不覆盖**，仅输出只读漂移键名 | 仅合并 30 个白名单行为键 | 人工/AI 逐键判定 |
 
-1. **应同步**：纯行为键与结构段——`[features]`、`[features.multi_agent_v2]`、hooks 注册段（`command` 必须写成 `node "{{CODEX_HOME}}/hooks/..."` 占位符形式）、上下文窗口/压缩/搜索/输出样式等开关、可移植的 `[model_providers.*]` 能力声明。
-2. **不同步**：机器绑定内容——用户目录绝对路径（如 `model_catalog_json`、`notify` 里的 App 路径）、凭据与 token、一次性状态（hooks.state、projects 信任列表、marketplaces 缓存）。
-3. **需判断或询问**：
-   - `model`、`model_reasoning_effort` 等个性化默认值：模板保留自己的默认值，除非用户明确要求对齐。
-   - 本机地址：`127.0.0.1` 回环地址可同步；局域网/外网地址先问用户。
-   - 用户目录下的文件引用：优先改写成 `{{CODEX_HOME}}/...` 占位符（渲染器支持），无法改写的按机器绑定处理。
+## 手工审阅模板的判定边界
+
+### 1. `codex/config.toml`
+- **应同步**：`[features]`、`[features.multi_agent_v2]`、hooks 注册段（`command` 必须写成 `node "{{CODEX_HOME}}/hooks/..."`）、上下文窗口/压缩/搜索/输出样式开关、可移植的 `[model_providers.*]` 能力声明。
+- **不同步**：机器绑定路径（如 `model_catalog_json`、App 路径）、凭据与 token、一次性状态（`projects` 信任列表、marketplaces 缓存、环境注入段）。
+- **需确认**：`model` / `model_reasoning_effort` 等个人默认值；非 `127.0.0.1` 的网络地址。
+
+### 2. `antigravity/config.template.json`
+- **应同步**：跨机器通用的插件启用开关（`plugins.codex-migrated.enabled`、`plugins.swarm.enabled`）与纯行为偏好（`userSettings.*`）。增减白名单路径时必须同步更新 `src/targets/antigravity.mjs` 的 `MANAGED_ANTIGRAVITY_CONFIG_PATHS`。
+- **不同步**：市场插件 provenance（`plugins.gdrive`、`plugins.superpowers`）、已停用项（`plugins.engram-memory`）、`sidecars`（含 `projectId` 与 `resolvedPermissions`）、主机名与迁移标记（`remoteControlEnabled`、`remoteControlHostname`、`permissionGrantsV2Migrated`、`sandboxEnabledAtV2Migration`）。
+
+### 3. `antigravity/claude-mem/settings.template.json`
+- **应同步**：纯行为开关、模型名、端口、过滤工具列表（`CLAUDE_MEM_SKIP_TOOLS`）等跨机通用键。增减受管键时必须同步更新 `src/targets/antigravity.mjs` 的 `CLAUDE_MEM_MANAGED_KEYS`。
+- **不同步（严禁入库）**：任何含 `KEY`、`TOKEN`、`SECRET`、`PASSWORD`、`DEVICE_ID`、`PROJECT_ENVIRONMENTS` 的键。
+
+### 4. `shared/external-skills.json`
+- 新增或移除第三方开源 skill 时更新该清单，保持与 `shared/skills/` 零交集，且所有 `source` 与 `name` 均满足 `^[A-Za-z0-9._/@-]+$` 白名单。
 
 ## 同步后的必做验证
 
-1. TOML 解析检查（python3 tomllib 或等价方式）。
-2. `npm run check` 全绿（含全部用例与可移植性断言：codex/ 内不得出现机器路径）。
-3. 端到端恢复一次并用 `scripts/verify-restore.mjs` 验证产物（见 docs/RESTORE.md）。
-4. 推送后确认两条 CI（restore-macos / restore-windows）全绿。
-
+1. **格式解析检查**：确认改动过的 TOML（`codex/config.toml`）与全部 JSON 模板解析无误。
+2. **全量自动化门禁**：运行 `npm run check`，确认 27 个脚本语法检查、全部 14 个测试文件及全仓库静态可移植性门禁全绿。
+3. **状态与端到端核对**：运行 `node install.mjs --status` 核对双边状态；若修改了恢复逻辑或模板，在临时目录执行一次端到端恢复并用 `scripts/verify-restore.mjs` 校验。
+4. **双平台 CI 确认**：推送后确认 GitHub Actions `restore-macos` 与 `restore-windows` 全绿。

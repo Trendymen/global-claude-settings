@@ -1,97 +1,143 @@
-# Codex 配置恢复指南
+# Codex 与 Antigravity 配置恢复手册
 
-本指南适用于 macOS 与 Windows。开始前安装 Node.js LTS、Git 和 Codex；Node 用于运行恢复器与 hook，Git 用于克隆仓库。
+本手册适用于 macOS 与 Windows。开始前请安装 Node.js 22+ 与 Git；若启用 Antigravity 侧的 `claude-mem`，还需安装 `bun` 与 `thedotmack` 插件源码。
 
-恢复器只处理可移植的 `AGENTS.md`、`config.toml`、`agents/`、`hooks/`，以及通用 skill `requesting-code-review`（恢复到 `~/.agents/skills/`，按 skill 目录整体覆盖，不影响该目录下的其他 skill）。它不会恢复认证、会话或其他运行时状态。
+## CLI 参数矩阵与退出码
 
-`shuorenhua` 不在恢复和同步范围内。普通恢复与 `--dry-run` 会显示 GitHub 全局安装提示：`npx skills add MrGeDiao/shuorenhua --global --agent codex`；`--pull-from-home` 不显示该提示。
-
-## Windows PowerShell
-
-```powershell
-git clone <仓库地址> "$HOME\codex-settings"
-Set-Location "$HOME\codex-settings"
-
-# 仅恢复通用 Codex 配置
-node install.mjs
+```text
+node install.mjs [--target all|codex|antigravity] [--creatorframework-path <abs>] [--node-bin <abs>] [--bun-bin <abs>] [--no-overwrite] [--dry-run]
+node install.mjs --pull-from-home [--target all|codex|antigravity] [--no-overwrite] [--dry-run]
+node install.mjs --status [--target all|codex|antigravity] [--node-bin <abs>] [--bun-bin <abs>]
+node install.mjs --help | -h
+node scripts/install-external-skills.mjs [--only <a,b>] [--force] [--dry-run]
 ```
 
-如已准备好 CreatorFramework，可同时写入其本机绝对路径：
+- `--target`：`all`（默认）、`codex` 或 `antigravity`。`shared/` 层（3 个共用 skills 与可选 `creatorframework.json`）在三种目标下均生效。
+- `--creatorframework-path <abs>`：校验并规范化为目标平台绝对路径（macOS POSIX 路径；Windows 盘符或 UNC 路径），统一写入 `~/.agents/creatorframework.json`，不再写入 `~/.codex/creatorframework.json`。省略时不创建、不修改、不删除已有文件。两端 hook 按 `CREATOR_FRAMEWORK_ROOT` > `~/.agents/creatorframework.json` > `~/.codex/creatorframework.json` > 空串三级回退读取。
+- `--node-bin <abs>` / `--bun-bin <abs>`：显式覆盖渲染 `mcp_config.json`、`hooks.json`、`sidecar.json` 时使用的可执行文件绝对路径；与 `--pull-from-home`、`--target codex` 互斥。
+- `--dry-run`：仅输出计划，不备份、不写入。
+- `--no-overwrite`：跳过所有已存在目标（受控 JSON 合并目标也不读取、不改写；遗留 `codex-migrated/skills/` 同样跳过并打印重复加载提示）。
+- `--status`：只读差异诊断，零写入、零备份、零网络；与 `--pull-from-home`、`--dry-run`、`--no-overwrite`、`--creatorframework-path` 互斥。
 
-```powershell
-node install.mjs --creatorframework-path 'D:\projects\CreatorFramework'
-```
+退出码约定：
+- `0`：执行成功（含 `--help`、`--dry-run`、`--status`）。
+- `2`：参数用法错误（缺值、重复、互斥组合、相对路径、非 `darwin`/`win32` 平台），零探测、零写入。
+- `3`：配置校验或迁移冲突（目标/本机 JSON 损坏、结构冲突、或遗留 `codex-migrated/skills/` 混入真实文件/非预期软链），在任何备份或写入之前中止。
 
-也接受 UNC 路径，例如：
+## 双向占位符与运行时探测
 
-```powershell
-node install.mjs --creatorframework-path '\\server\share\CreatorFramework'
-```
+仓库使用 4 个正交占位符，保证跨机器、跨平台往返零 diff：
 
-## macOS shell
+| 占位符 | 作用域 | `restore` 正向渲染 | `--pull-from-home` 反向脱敏 |
+| --- | --- | --- | --- |
+| `{{CODEX_HOME}}` | `codex/config.toml` | `<homeDir>/.codex`（正斜杠） | 不适用（`config.toml` 手工同步） |
+| `{{HOME}}` | 文本规则/代理/skills、`skills.json`、`hooks.json`、`mcp_config.json`、`sidecar.json` | 文本/`skills.json`/`sidecar.json` 用正斜杠绝对路径；`hooks.json` 与 `mcp_config.json` 按目标平台规范化（Windows 纯反斜杠，macOS 纯正斜杠） | 匹配正/反斜杠 `homeDir`（Windows 忽略大小写）还原为 `{{HOME}}` 并统一为 `/`，保留原文中的字面 `~` |
+| `{{NODE_BIN}}` | `antigravity/mcp_config.json`、`sidecar.json` | 优先级：`--node-bin` > 稳定 Volta shim（`~/.volta/bin/node` 或 `VOLTA_HOME/bin/node.exe` / `AppData/Local/Volta/bin/node.exe`）> `process.execPath` | 严格先脱敏 `{{NODE_BIN}}` 再脱敏 `{{HOME}}` |
+| `{{BUN_BIN}}` | `antigravity/hooks.json` | 优先级：`--bun-bin` > `~/.bun/bin/bun(.exe)` > `PATH` 探测 > 约定默认路径并打印未检测到提示 | 严格先脱敏 `{{BUN_BIN}}` 再脱敏 `{{HOME}}`，同时将旧版无引号命令规范化为双引号 Windows 安全格式 |
+
+## 受控 JSON 合并、备份与回滚
+
+以下 5 个文件不整份覆写，而是按受管边界做 JSON 合并；若所有受管键与模板已一致则 `skip (unchanged)`，不产生冗余备份；若本机 JSON 损坏或存在结构类型冲突，直接以退出码 `3` 中止且零写入：
+
+1. `~/.gemini/config/config.json`：仅覆盖 15 个白名单叶路径（`plugins.codex-migrated.enabled`、`plugins.swarm.enabled` 与 13 个 `userSettings.*`）。完整保留 `plugins.gdrive`、`plugins.superpowers`、`plugins.engram-memory`、`sidecars`（含 `projectId` 与 `resolvedPermissions`）、`remoteControlEnabled`、`remoteControlHostname` 及其他未知键。
+2. `~/.claude-mem/settings.json`：仅覆盖 30 个纯行为键。完整保留 `CLAUDE_MEM_GEMINI_API_KEY`、`CLAUDE_MEM_CLOUD_SYNC_DEVICE_ID`、`CLAUDE_MEM_PROJECT_ENVIRONMENTS` 及任何未知键。
+3. `~/.gemini/config/mcp_config.json`：仅管理 `mcpServers["claude-mem"]`，完整保留 `peekaboo` 等本机 MCP。
+4. `~/.gemini/config/hooks.json`：仅管理顶层 `"claude-mem"`，完整保留其他用户自定义 hook 组。
+5. `~/.gemini/config/skills.json`：幂等确保 `entries` 含渲染后的 `<homeDir>/.agents/skills`。保留其他条目、`inherits` 与单条上的 `exclude`/`include_only`；多条等价项若过滤规则互异则以退出码 `3` 交人工合并。
+
+### 备份位置与回滚
+
+- **普通文件、目录与受控 JSON**：覆盖前重命名为同级 `<目标>.before-restore-<时间戳>-<序号>`。回滚时直接删除新目标并将对应备份重命名回原路径即可。
+- **共用 skills（`shared/skills/*`）**：`~/.agents/skills/` 会被 Codex 与 Antigravity 共同扫描，同级 `.before-restore-*` 会导致同名 skill 重复加载。因此共用 skills 的旧目录统一备份到扫描目录之外：
+  `~/.agents/.restore-backups/skills/<skill名>.before-restore-<时间戳>-<序号>`。
+  `~/.agents/skills/` 内不会生成任何 `.before-restore-*` 子目录。回滚时从 `~/.agents/.restore-backups/skills/` 移回即可。
+
+## 遗留 `codex-migrated/skills/` 软链安全迁移
+
+老机若曾在 `~/.gemini/config/plugins/codex-migrated/skills/` 放过指向 `~/.agents/skills/*` 的符号链接（或 Windows Junction），与新引入的 `~/.gemini/config/skills.json` 并存会导致重复加载。
+
+`restore` 会在写入前对该路径执行单层 `lstatSync` 检查（不递归、不跟随链接）：
+- 不存在：无动作。
+- 空目录（忽略 `.DS_Store`、`Thumbs.db`、`desktop.ini`）、自身是指向 `~/.agents/skills` 的软链，或目录内全部直接子项都是严格指向 `~/.agents/skills/<name>` 的软链（含悬空软链与 Windows `\\?\` 前缀）：自动安全卸载软链并移除该目录，不触碰 `~/.agents/skills/` 实体目录。
+- 混入真实文件/子目录，或存在指向 `~/.agents/skills` 之外（含 `.agents/skills-backup` 前缀欺骗）的软链：以退出码 `3` 中止，零备份、零写入，请手工移走无关文件后再重跑。
+- 传入 `--no-overwrite`：跳过清理并提示可能重复加载。
+
+## 11 个外部开源 Skills 独立安装
+
+`shared/external-skills.json` 声明了 5 个 GitHub 来源共 11 个开源 skills（含 `shuorenhua`、`find-skills`、`code-humanizer`、`remove-ai-comments` 与 7 个 `mattpocock/skills`）。`install.mjs` 永不联网，仅在恢复末尾报告就位数量与缺失清单。需要安装时单独运行：
 
 ```bash
-git clone <仓库地址> "$HOME/codex-settings"
-cd "$HOME/codex-settings"
+# 预览分组 npx 安装命令（零网络）
+node scripts/install-external-skills.mjs --dry-run
 
-# 仅恢复通用 Codex 配置
-node install.mjs
+# 安装全部缺失项（默认跳过已存在目录）
+npm run skills:install
+
+# 仅安装指定 skill 或强制重装
+node scripts/install-external-skills.mjs --only shuorenhua,grilling
+node scripts/install-external-skills.mjs --force
 ```
 
-如已准备好 CreatorFramework，可传入 POSIX 绝对路径：
+Windows 下自动使用 `npx.cmd`（`shell: true`），所有 `source`、`skill` 与 `agent` 名称均先通过严格字符白名单校验；单组失败会继续安装其余组并最终返回退出码 `1`。
+
+## Antigravity 新机补全步骤
+
+1. **安装市场插件**：在 Antigravity 插件市场中安装 `superpowers` 与 `gdrive`。
+2. **安装 `bun` 与 `thedotmack`（`claude-mem`）**：
+   - 安装 `bun`（默认路径 `~/.bun/bin/bun` 或 `bun.exe`），若路径非默认可重跑 `node install.mjs --target antigravity --bun-bin <abs>`。
+   - 按 `claude-mem` 官方步骤将插件源码安装到 `~/.claude/plugins/marketplaces/thedotmack`。
+   - 注意：`thedotmack` 上游安装器或更新流程可能会再次写入 `~/.gemini/antigravity/mcp_config.json`。本仓库只维护 `~/.gemini/config/mcp_config.json`，若发现 `claude-mem` MCP 重复注册，请检查并清理 `~/.gemini/antigravity/mcp_config.json`。
+3. **补全本机私有配置（`~/.claude-mem/settings.json`）**：
+   手工填入本机密钥与项目映射（切勿提交到 Git）：
+   ```json
+   {
+     "CLAUDE_MEM_GEMINI_API_KEY": "<你的 Gemini API Key>",
+     "CLAUDE_MEM_PROJECT_ENVIRONMENTS": {
+       "example-repo": "/path/to/example-repo"
+     }
+   }
+   ```
+4. **Sidecar 首次授权**：重启 Antigravity 后，按需确认 `claude-mem-personal-distill` sidecar 的执行权限（状态由 Antigravity 写入 `config.json` 的 `sidecars`，后续恢复会自动保留）。
+
+## 差异检查与双向同步
+
+同步前务必先执行只读检查：
 
 ```bash
-node install.mjs --creatorframework-path '/Users/你的用户名/projects/CreatorFramework'
+node install.mjs --status
 ```
 
-省略路径参数时，恢复器不会创建、删除或覆盖已有的 CreatorFramework 路径配置，因此不会启用该项目专属提醒。项目准备完成后，可重复运行带路径参数的命令以创建或更新配置。
+`--status` 会逐项列出 `in-sync` / `repo-only` / `home-only` / `diff`（5 份受控 JSON 仅比对受管键投影，不误报本机密钥或 `peekaboo`），并附带仓库侧时间（优先 `git:` 提交时间，非 Git 或未提交文件降级为 `file:` mtime）与本机 `file:` mtime，以及遗留软链、11 个外部 skills 和前置依赖状态。
 
-## 覆盖与预演
+确认方向后再执行同步：
+- 本机较新且属于可自动回拉项：`node install.mjs --pull-from-home`（或 `npm run pull:codex` / `npm run pull:antigravity`）。`--pull-from-home` 自动将路径还原为 `{{HOME}}` / `{{NODE_BIN}}` / `{{BUN_BIN}}`，且只提取 `hooks.json` 的 `"claude-mem"` 与 `mcp_config.json` 的 `mcpServers["claude-mem"]`。
+- 仓库较新：`node install.mjs`（可先加 `--dry-run` 预演）。
+- **手工维护模板**：`codex/config.toml`、`antigravity/config.template.json` 与 `antigravity/claude-mem/settings.template.json` 刻意不由 `--pull-from-home` 覆写。执行 `--pull-from-home` 时会对 `config.json` 与 `settings.json` 输出只读键名漂移提示（绝不打印敏感值）；具体人工判定边界见 [AGENTS.md](../AGENTS.md)。
 
-默认恢复会先备份同名目标，再写入新的可移植内容。可用以下选项调整行为：
-
-```bash
-# 仅打印计划，不写入或备份
-node install.mjs --dry-run
-
-# 保留已有目标，跳过同名文件或目录
-node install.mjs --no-overwrite
-```
-
-## 从本机同步回仓库
-
-确认本机配置需要保存后，在仓库根目录运行：
+## 恢复后校验
 
 ```bash
-node install.mjs --pull-from-home
-git add -A
-git diff --cached
-git commit -m "chore: 同步 Codex 全局配置"
-git push
-```
+# 1. 仓库语法、全部 14 个测试文件与静态可移植性门禁
+npm run check
 
-同步只取回可移植的 `AGENTS.md`、`agents/`、`hooks/` 与 `~/.agents/skills/requesting-code-review/`；不会取回本机路径配置或运行时状态。`--pull-from-home` 不能与 `--creatorframework-path` 同时使用。
+# 2. 独立校验脚本（零内部依赖）
+# 示例：校验全量恢复到隔离目录
+VERIFY_TARGET=all VERIFY_HOME="$FAKE_HOME" CODEX_HOME="$FAKE_HOME/.codex" node scripts/verify-restore.mjs
 
-### config.toml 的同步方式
-
-`config.toml` 是手工维护的可移植模板，脚本刻意不覆盖它（机器路径与个性化默认值无法自动判断）。它的同步依靠人工或 AI 对照判断：
-
-1. 对照本机 `~/.codex/config.toml` 与仓库 `codex/config.toml`，按 [AGENTS.md](../AGENTS.md) 的「config.toml 同步判定」归类每处差异。
-2. 行为开关与 hooks 注册补进模板（路径写成 `{{CODEX_HOME}}` 占位符）；机器绑定内容留在本机，不入仓库。
-3. 完成后依次运行 TOML 解析检查、`npm run check` 与端到端恢复验证，推送后等待双平台 CI 全绿。
-
-## 登录、重启与验证
-
-恢复之后，请独立完成 Codex 登录，并完全退出后重新启动 Codex，再执行：
-
-```bash
+# 3. 独立登录并完全退出重启 Codex 与 Antigravity，核对 MCP 与 hooks
 codex --version
 codex mcp list
-npm run check
 ```
-
-`npm run check` 仅覆盖静态语法和自动化测试，不代表真实 Windows 运行时已经验收。
 
 ## Pending：Windows 实机验收
 
-仍需在真实 Windows 环境中完成以下验收：恢复配置、独立登录并重启 Codex、运行 `codex mcp list`，以及在已配置 CreatorFramework 工作区触发三个专属 hook。完成前，不能以自动化测试或模拟 Windows 结果替代这些运行时检查。
+`npm run check` 与 GitHub Actions `restore-windows` 不能替代真实 Windows 机器上的运行时验收。在完成以下实机核对前，Windows 支持保持 Pending：
+
+1. **Codex**：实机恢复、独立登录并重启 Codex、执行 `codex mcp list`，以及在已配置 CreatorFramework worktree 中触发全部 CreatorFramework 专属 hooks。
+2. **Antigravity**：
+   - `~/.gemini/config/skills.json` 正常加载 `~/.agents/skills/` 全部 14 个共用 skills 且无重复；
+   - `~/.gemini/config/hooks.json` 经 `cmd /c` 正常调用 `bun.exe` 执行 `worker-service.cjs`；
+   - `~/.gemini/config/mcp_config.json` 正常启动 `claude-mem` MCP；
+   - 含空格 `node.exe` 路径（如 `C:\Program Files\nodejs\node.exe`）下，`sidecar.json` 的 `agent_permissions.access_grants` 权限匹配语义实测通过；
+   - `npm run skills:install` 通过 `npx.cmd` 正常安装外部 skill；
+   - `plugins/codex-migrated/hooks/` 在 CreatorFramework worktree 下正常触发提醒。
