@@ -1054,3 +1054,223 @@ test('边界保护：源类型错位 fail-fast 返回 3 零写入；悬空软链
     }
   }
 });
+
+test('.gitattributes 锁定文本 LF 行尾，且 CRLF JSON 模板经 restore -> pull 归一后二次往返零 diff', () => {
+  const gitattributes = fs.readFileSync(path.join(REPO_ROOT, '.gitattributes'), 'utf8');
+  assert.match(gitattributes, /^\*\s+text=auto\s+eol=lf$/m);
+
+  const { root, fakeRepo, fakeHome } = makeTempFixture();
+  try {
+    const jsonTemplates = [
+      path.join('antigravity', 'hooks.json'),
+      path.join('antigravity', 'mcp_config.json'),
+      path.join('antigravity', 'sidecars', 'claude-mem-personal-distill', 'sidecar.json'),
+    ];
+    for (const rel of jsonTemplates) {
+      const full = path.join(fakeRepo, rel);
+      const lf = fs.readFileSync(full, 'utf8').replace(/\r\n/g, '\n');
+      fs.writeFileSync(full, lf.replace(/\n/g, '\r\n'), 'utf8');
+    }
+
+    const detectBins = () => ({
+      nodeBin: SAMPLE_NODE_BIN,
+      bunBin: SAMPLE_BUN_BIN,
+      bunDetected: true,
+    });
+
+    // 首次 restore -> pull 将 CRLF 模板无损归一为标准 LF JSON
+    assert.equal(
+      runCli({
+        argv: ['--target', 'antigravity', '--node-bin', SAMPLE_NODE_BIN, '--bun-bin', SAMPLE_BUN_BIN],
+        platform: HOST,
+        homeDir: fakeHome,
+        repoRoot: fakeRepo,
+        io: makeIo(),
+        fs,
+        now: FIXED_NOW,
+      }),
+      0,
+    );
+    assert.equal(
+      runCli({
+        argv: ['--pull-from-home', '--target', 'antigravity'],
+        platform: HOST,
+        homeDir: fakeHome,
+        repoRoot: fakeRepo,
+        io: makeIo(),
+        fs,
+        now: FIXED_NOW,
+        detectRuntimeBins: detectBins,
+      }),
+      0,
+    );
+
+    const normalized = new Map();
+    for (const rel of jsonTemplates) {
+      const text = fs.readFileSync(path.join(fakeRepo, rel), 'utf8');
+      assert.equal(text.includes('\r\n'), false, `归一后不应残留 CRLF: ${rel}`);
+      assert.doesNotThrow(() => JSON.parse(text), `归一后 JSON 应合法: ${rel}`);
+      normalized.set(rel, text);
+    }
+
+    // 二次 restore -> pull 逐字节零 diff
+    assert.equal(
+      runCli({
+        argv: ['--target', 'antigravity', '--node-bin', SAMPLE_NODE_BIN, '--bun-bin', SAMPLE_BUN_BIN],
+        platform: HOST,
+        homeDir: fakeHome,
+        repoRoot: fakeRepo,
+        io: makeIo(),
+        fs,
+        now: FIXED_NOW,
+      }),
+      0,
+    );
+    assert.equal(
+      runCli({
+        argv: ['--pull-from-home', '--target', 'antigravity'],
+        platform: HOST,
+        homeDir: fakeHome,
+        repoRoot: fakeRepo,
+        io: makeIo(),
+        fs,
+        now: FIXED_NOW,
+        detectRuntimeBins: detectBins,
+      }),
+      0,
+    );
+    for (const rel of jsonTemplates) {
+      assert.equal(fs.readFileSync(path.join(fakeRepo, rel), 'utf8'), normalized.get(rel));
+    }
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('祖先目录被常规文件占位（ENOTDIR）与受管目录内符号链接均以退出码 3 拦截且零写入', () => {
+  // 1. ~/.agents/skills 本身为常规文件 -> --status 与 restore 均以退出码 3 拦截
+  {
+    const { root, fakeRepo, fakeHome } = makeTempFixture();
+    try {
+      const agentsDir = path.join(fakeHome, '.agents');
+      fs.mkdirSync(agentsDir, { recursive: true });
+      fs.writeFileSync(path.join(agentsDir, 'skills'), 'not-a-directory', 'utf8');
+
+      const statusIo = makeIo();
+      assert.equal(
+        runCli({
+          argv: ['--status', '--target', 'codex'],
+          platform: HOST,
+          homeDir: fakeHome,
+          repoRoot: fakeRepo,
+          io: statusIo,
+          fs,
+          now: FIXED_NOW,
+        }),
+        3,
+      );
+      assert.match(statusIo.errors.join('\n'), /配置校验失败/);
+
+      if (HOST !== 'win32') {
+        const restoreIo = makeIo();
+        assert.equal(
+          runCli({
+            argv: ['--target', 'codex'],
+            platform: HOST,
+            homeDir: fakeHome,
+            repoRoot: fakeRepo,
+            io: restoreIo,
+            fs,
+            now: FIXED_NOW,
+          }),
+          3,
+        );
+        assert.equal(fs.existsSync(path.join(fakeHome, '.codex')), false, 'ENOTDIR 拦截后不得写入目标');
+      }
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  }
+
+  // 2. 受管目录内部包含符号链接（Windows 用 junction）-> restore / --status / --pull-from-home 均返回 3 且零写入
+  {
+    const { root, fakeRepo, fakeHome } = makeTempFixture();
+    try {
+      const outsideDir = path.join(root, 'outside-dir');
+      fs.mkdirSync(outsideDir, { recursive: true });
+      fs.writeFileSync(path.join(outsideDir, 'secret.txt'), 'outside', 'utf8');
+
+      const repoSkillLink = path.join(fakeRepo, 'shared', 'skills', 'requesting-code-review', 'linked-sub');
+      fs.symlinkSync(outsideDir, repoSkillLink, HOST === 'win32' ? 'junction' : 'dir');
+
+      const restoreIo = makeIo();
+      assert.equal(
+        runCli({
+          argv: ['--target', 'codex'],
+          platform: HOST,
+          homeDir: fakeHome,
+          repoRoot: fakeRepo,
+          io: restoreIo,
+          fs,
+          now: FIXED_NOW,
+        }),
+        3,
+      );
+      assert.match(restoreIo.errors.join('\n'), /符号链接/);
+      assert.equal(fs.existsSync(path.join(fakeHome, '.codex')), false, '受管目录含软链时不得执行任何写入');
+
+      const statusIo = makeIo();
+      assert.equal(
+        runCli({
+          argv: ['--status', '--target', 'codex'],
+          platform: HOST,
+          homeDir: fakeHome,
+          repoRoot: fakeRepo,
+          io: statusIo,
+          fs,
+          now: FIXED_NOW,
+        }),
+        3,
+      );
+
+      // 移除 repo 软链并正常恢复后，在 home 受管目录注入软链 -> --pull-from-home 返回 3 且不改写仓库
+      if (HOST === 'win32') {
+        fs.rmdirSync(repoSkillLink);
+      } else {
+        fs.unlinkSync(repoSkillLink);
+      }
+      assert.equal(
+        runCli({
+          argv: ['--target', 'codex'],
+          platform: HOST,
+          homeDir: fakeHome,
+          repoRoot: fakeRepo,
+          io: makeIo(),
+          fs,
+          now: FIXED_NOW,
+        }),
+        0,
+      );
+      const homeSkillLink = path.join(fakeHome, '.agents', 'skills', 'requesting-code-review', 'linked-sub');
+      fs.symlinkSync(outsideDir, homeSkillLink, HOST === 'win32' ? 'junction' : 'dir');
+
+      const pullIo = makeIo();
+      assert.equal(
+        runCli({
+          argv: ['--pull-from-home', '--target', 'codex'],
+          platform: HOST,
+          homeDir: fakeHome,
+          repoRoot: fakeRepo,
+          io: pullIo,
+          fs,
+          now: FIXED_NOW,
+        }),
+        3,
+      );
+      assert.match(pullIo.errors.join('\n'), /符号链接/);
+      assert.equal(fs.existsSync(repoSkillLink), false, 'pull 拦截后仓库目录不得被写入软链');
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  }
+});

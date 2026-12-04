@@ -33,6 +33,9 @@ function fileExists(fs, target) {
     return true;
   } catch (err) {
     if (err?.code === 'ENOENT') return false;
+    if (err?.code === 'ENOTDIR') {
+      throw new ConfigMergeError(`路径祖先不是目录，无法访问目标: ${target}`);
+    }
     return fs.existsSync(target);
   }
 }
@@ -140,6 +143,9 @@ function readDirectoryTree(fs, rootDir, prefix = '') {
     if (IGNORED_JUNK_NAMES.has(item.name)) continue;
     const rel = prefix ? `${prefix}/${item.name}` : item.name;
     const full = path.join(rootDir, item.name);
+    if (item.isSymbolicLink()) {
+      throw new ConfigMergeError(`受管目录内不允许包含符号链接: ${full}`);
+    }
     if (item.isDirectory()) {
       const nested = readDirectoryTree(fs, full, rel);
       Object.assign(files, nested.files);
@@ -152,6 +158,8 @@ function readDirectoryTree(fs, rootDir, prefix = '') {
         mtimeMs: stat.mtimeMs,
       };
       if (stat.mtimeMs > latestMtimeMs) latestMtimeMs = stat.mtimeMs;
+    } else {
+      throw new ConfigMergeError(`受管目录内包含不支持的条目类型: ${full}`);
     }
   }
 
@@ -164,6 +172,9 @@ function readPathSnapshot(fs, targetPath) {
     lstat = fs.lstatSync(targetPath);
   } catch (err) {
     if (err?.code === 'ENOENT') return { exists: false };
+    if (err?.code === 'ENOTDIR') {
+      throw new ConfigMergeError(`路径祖先不是目录，无法访问目标: ${targetPath}`);
+    }
     throw err;
   }
 
@@ -217,6 +228,9 @@ function inspectLegacySkillsDir(fs, legacySkillsDir) {
     rootStat = fs.lstatSync(legacySkillsDir);
   } catch (err) {
     if (err?.code === 'ENOENT') return { kind: 'missing', path: legacySkillsDir };
+    if (err?.code === 'ENOTDIR') {
+      throw new ConfigMergeError(`遗留软链目录祖先不是目录: ${legacySkillsDir}`);
+    }
     throw err;
   }
 
@@ -262,6 +276,9 @@ function readInstalledExternalSkills(fs, sharedSkillsDir) {
     entries = fs.readdirSync(sharedSkillsDir, { withFileTypes: true });
   } catch (err) {
     if (err?.code === 'ENOENT') return [];
+    if (err?.code === 'ENOTDIR') {
+      throw new ConfigMergeError(`共用 skills 目录不是目录: ${sharedSkillsDir}`);
+    }
     throw err;
   }
 
@@ -538,12 +555,17 @@ function copyDirectoryWithoutJunk(fs, sourceDir, targetDir) {
     if (IGNORED_JUNK_NAMES.has(item.name)) continue;
     const src = path.join(sourceDir, item.name);
     const dst = path.join(targetDir, item.name);
+    if (item.isSymbolicLink()) {
+      throw new ConfigMergeError(`受管目录内不允许包含符号链接: ${src}`);
+    }
     if (item.isDirectory()) {
       copyDirectoryWithoutJunk(fs, src, dst);
     } else if (item.isFile()) {
       const stat = fs.statSync(src);
       fs.copyFileSync(src, dst);
       fs.chmodSync(dst, stat.mode);
+    } else {
+      throw new ConfigMergeError(`受管目录内包含不支持的条目类型: ${src}`);
     }
   }
 }
