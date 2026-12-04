@@ -33,12 +33,14 @@ function joinTargetPath(platform, ...segments) {
 
 export function buildCodexEntries({ platform, homeDir, repoRoot, mode }) {
   assertTargetContext({ platform, homeDir, repoRoot, mode });
+  const cleanHome = homeDir.trim();
+  const cleanRepo = repoRoot.trim();
   const isPull = mode === 'pull';
   const specs = isPull ? CODEX_ENTRY_SPECS.filter((item) => item.pullable) : CODEX_ENTRY_SPECS;
 
   return specs.map((item) => {
-    const repoPath = joinTargetPath(platform, repoRoot, 'codex', item.name);
-    const homePath = joinTargetPath(platform, homeDir, '.codex', item.name);
+    const repoPath = joinTargetPath(platform, cleanRepo, 'codex', item.name);
+    const homePath = joinTargetPath(platform, cleanHome, '.codex', item.name);
     return {
       id: `codex:${item.name}`,
       scope: 'codex',

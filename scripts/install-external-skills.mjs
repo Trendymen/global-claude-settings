@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 
 import {
   ExternalSkillsUsageError,
+  assertSupportedPlatform,
   buildExternalSkillsInstallPlan,
   parseExternalSkillsCliArgs,
 } from '../src/external-skills.mjs';
@@ -33,7 +34,7 @@ function isDirectExecution(importMetaUrl, argv1 = process.argv[1], platform = pr
     : selfPath === entryPath;
 }
 
-function readInstalledSkills(skillsDir, readdirSync) {
+function readInstalledSkills(skillsDir, { readdirSync, statSync, pathApi }) {
   let entries;
   try {
     entries = readdirSync(skillsDir, { withFileTypes: true });
@@ -49,11 +50,22 @@ function readInstalledSkills(skillsDir, readdirSync) {
       continue;
     }
     if (!item || typeof item.name !== 'string' || !item.name || item.name.startsWith('.')) continue;
-    const isDirOrLink =
-      (typeof item.isDirectory === 'function' && item.isDirectory()) ||
-      (typeof item.isSymbolicLink === 'function' && item.isSymbolicLink());
-    if (isDirOrLink) {
+    if (typeof item.isDirectory === 'function' && item.isDirectory()) {
       names.push(item.name);
+      continue;
+    }
+    if (typeof item.isSymbolicLink === 'function' && item.isSymbolicLink()) {
+      try {
+        const targetStat = statSync(pathApi.join(skillsDir, item.name));
+        if (targetStat && typeof targetStat.isDirectory === 'function' && targetStat.isDirectory()) {
+          names.push(item.name);
+        }
+      } catch (err) {
+        if (err?.code === 'ENOENT' || err?.code === 'ENOTDIR' || err?.code === 'ELOOP') {
+          continue;
+        }
+        throw err;
+      }
     }
   }
   return names;
@@ -81,6 +93,7 @@ export function runExternalSkillsCli(argv = process.argv.slice(2), deps = {}) {
     manifestPath = DEFAULT_MANIFEST_PATH,
     readFileSync = fs.readFileSync,
     readdirSync = fs.readdirSync,
+    statSync = fs.statSync,
     spawnSync = childProcess.spawnSync,
     stdout = process.stdout,
     stderr = process.stderr,
@@ -99,6 +112,13 @@ export function runExternalSkillsCli(argv = process.argv.slice(2), deps = {}) {
     return 0;
   }
 
+  try {
+    assertSupportedPlatform(platform);
+  } catch (err) {
+    stderr.write(`${err.message}\n`);
+    return err instanceof ExternalSkillsUsageError ? err.exitCode : 2;
+  }
+
   let manifest;
   try {
     manifest = JSON.parse(readFileSync(manifestPath, 'utf8'));
@@ -112,7 +132,7 @@ export function runExternalSkillsCli(argv = process.argv.slice(2), deps = {}) {
 
   let installedSkillNames;
   try {
-    installedSkillNames = readInstalledSkills(skillsDir, readdirSync);
+    installedSkillNames = readInstalledSkills(skillsDir, { readdirSync, statSync, pathApi });
   } catch (err) {
     stderr.write(`扫描已安装 skills 目录失败 (${skillsDir}): ${err.message}\n`);
     return 1;

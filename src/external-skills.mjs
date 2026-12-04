@@ -8,6 +8,12 @@ export class ExternalSkillsUsageError extends Error {
   }
 }
 
+export function assertSupportedPlatform(platform) {
+  if (platform !== 'darwin' && platform !== 'win32') {
+    throw new ExternalSkillsUsageError(`仅支持 darwin 与 win32 平台，收到: ${String(platform)}`);
+  }
+}
+
 function isPlainObject(value) {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
   const proto = Object.getPrototypeOf(value);
@@ -18,8 +24,13 @@ function assertSafeSourceToken(value) {
   if (typeof value !== 'string' || !value || !EXTERNAL_SKILL_TOKEN_RE.test(value)) {
     throw new Error(`非法 external skills source（未通过白名单校验）: ${String(value)}`);
   }
-  if (value.startsWith('-') || /(?:^|\/)\.\.(?:\/|$)/.test(value)) {
-    throw new Error(`非法 external skills source（禁止参数或路径穿越）: ${value}`);
+  if (
+    value.startsWith('-') ||
+    value.startsWith('/') ||
+    value.startsWith('.') ||
+    /(?:^|\/)\.\.(?:\/|$)/.test(value)
+  ) {
+    throw new Error(`非法 external skills source（禁止参数、本地路径或路径穿越）: ${value}`);
   }
 }
 
@@ -33,7 +44,15 @@ function assertSafeSkillName(value) {
 }
 
 function assertSafeAgentToken(value) {
-  if (typeof value !== 'string' || !value || !EXTERNAL_SKILL_TOKEN_RE.test(value) || value.startsWith('-')) {
+  if (
+    typeof value !== 'string' ||
+    !value ||
+    !EXTERNAL_SKILL_TOKEN_RE.test(value) ||
+    value.startsWith('-') ||
+    value.includes('/') ||
+    value === '.' ||
+    value === '..'
+  ) {
     throw new Error(`非法 external skills agent（未通过白名单校验）: ${String(value)}`);
   }
 }
@@ -58,13 +77,24 @@ export function validateExternalSkillsManifest(manifest, selfManagedSkills = [])
     if (!Array.isArray(manifest.defaultAgents) || manifest.defaultAgents.length === 0) {
       throw new Error('external-skills 清单的 defaultAgents 必须是非空数组');
     }
+    const seenAgents = new Set();
     for (const agent of manifest.defaultAgents) {
       assertSafeAgentToken(agent);
+      const loweredAgent = agent.toLowerCase();
+      if (seenAgents.has(loweredAgent)) {
+        throw new Error(`external-skills 清单包含重复 defaultAgent: ${agent}`);
+      }
+      seenAgents.add(loweredAgent);
     }
     defaultAgents = [...manifest.defaultAgents];
   }
 
-  const selfSet = new Set(selfManagedSkills ?? []);
+  const selfSet = new Set();
+  for (const item of selfManagedSkills ?? []) {
+    if (typeof item === 'string' && item.trim()) {
+      selfSet.add(item.trim().toLowerCase());
+    }
+  }
   const seenSources = new Set();
   const seenSkills = new Set();
   const skillNames = [];
@@ -75,10 +105,11 @@ export function validateExternalSkillsManifest(manifest, selfManagedSkills = [])
       throw new Error('external-skills sources 条目必须是对象');
     }
     assertSafeSourceToken(group.source);
-    if (seenSources.has(group.source)) {
+    const loweredSource = group.source.toLowerCase();
+    if (seenSources.has(loweredSource)) {
       throw new Error(`external-skills 清单包含重复 source: ${group.source}`);
     }
-    seenSources.add(group.source);
+    seenSources.add(loweredSource);
 
     if (!Array.isArray(group.skills) || group.skills.length === 0) {
       throw new Error(`external-skills source(${group.source}) 必须包含非空 skills 数组`);
@@ -90,13 +121,14 @@ export function validateExternalSkillsManifest(manifest, selfManagedSkills = [])
         throw new Error(`external-skills source(${group.source}) 的 skill 条目必须是对象`);
       }
       assertSafeSkillName(skill.name);
-      if (seenSkills.has(skill.name)) {
+      const loweredSkill = skill.name.toLowerCase();
+      if (seenSkills.has(loweredSkill)) {
         throw new Error(`external-skills 清单包含重复 skill: ${skill.name}`);
       }
-      if (selfSet.has(skill.name)) {
+      if (selfSet.has(loweredSkill)) {
         throw new Error(`external-skills 清单与自维护 skill 冲突: ${skill.name}`);
       }
-      seenSkills.add(skill.name);
+      seenSkills.add(loweredSkill);
       skillNames.push(skill.name);
       groupSkillNames.push(skill.name);
     }
@@ -117,6 +149,7 @@ export function validateExternalSkillsManifest(manifest, selfManagedSkills = [])
 }
 
 export function findMissingExternalSkills(manifest, installedSkillNames = [], { platform = 'darwin', selfManagedSkills = [] } = {}) {
+  assertSupportedPlatform(platform);
   const validated = validateExternalSkillsManifest(manifest, selfManagedSkills);
   const installedSet = new Set();
   for (const name of installedSkillNames ?? []) {
@@ -146,9 +179,7 @@ export function buildExternalSkillsInstallPlan(
   manifest,
   { installedSkillNames = [], only, force = false, platform = 'darwin', selfManagedSkills = [] } = {},
 ) {
-  if (platform !== 'darwin' && platform !== 'win32') {
-    throw new ExternalSkillsUsageError(`仅支持 darwin 与 win32 平台，收到: ${String(platform)}`);
-  }
+  assertSupportedPlatform(platform);
 
   const validated = validateExternalSkillsManifest(manifest, selfManagedSkills);
   const knownSet = new Set(validated.skillNames);
@@ -267,12 +298,16 @@ export function parseExternalSkillsCliArgs(argv) {
       case '--only': {
         seen.add(arg);
         const raw = argv[idx + 1];
-        if (raw === undefined || typeof raw !== 'string' || raw.trim().length === 0 || raw.startsWith('--')) {
+        if (raw === undefined || typeof raw !== 'string') {
           throw new ExternalSkillsUsageError('--only 缺少有效 skill 列表（格式: --only a,b）');
         }
-        const parts = raw.split(',').map((item) => item.trim());
-        if (parts.some((item) => item.length === 0)) {
-          throw new ExternalSkillsUsageError(`--only 包含空项: ${raw}`);
+        const trimmed = raw.trim();
+        if (trimmed.length === 0 || trimmed.startsWith('-')) {
+          throw new ExternalSkillsUsageError('--only 缺少有效 skill 列表（格式: --only a,b）');
+        }
+        const parts = trimmed.split(',').map((item) => item.trim());
+        if (parts.some((item) => item.length === 0 || item.startsWith('-'))) {
+          throw new ExternalSkillsUsageError(`--only 包含非法项: ${raw}`);
         }
         args.only = parts;
         idx += 1;

@@ -84,6 +84,7 @@ export const CODEX_MIGRATED_SUBENTRIES = Object.freeze([
 
 const ANTIGRAVITY_CONFIG_MERGE_SPEC = Object.freeze({
   type: 'whitelisted-paths',
+  mode: 'paths',
   managedPaths: MANAGED_ANTIGRAVITY_CONFIG_PATHS,
   ignoredTopKeys: IGNORED_ANTIGRAVITY_CONFIG_TOP_KEYS,
   ignoredNested: IGNORED_ANTIGRAVITY_CONFIG_NESTED_KEYS,
@@ -91,6 +92,7 @@ const ANTIGRAVITY_CONFIG_MERGE_SPEC = Object.freeze({
 
 const CLAUDE_MEM_SETTINGS_MERGE_SPEC = Object.freeze({
   type: 'flat-whitelisted-keys',
+  mode: 'flat',
   managedKeys: CLAUDE_MEM_MANAGED_KEYS,
   excludedKeys: CLAUDE_MEM_EXCLUDED_KEYS,
 });
@@ -105,6 +107,7 @@ function assertNonEmptyString(value, name) {
   if (typeof value !== 'string' || value.trim().length === 0) {
     throw new TypeError(`${name} 必须是非空字符串`);
   }
+  return value.trim();
 }
 
 function assertMode(mode) {
@@ -120,29 +123,29 @@ function joinTargetPath(platform, ...segments) {
 
 export function getAntigravityLegacySkillsDir({ platform, homeDir }) {
   assertPlatform(platform);
-  assertNonEmptyString(homeDir, 'homeDir');
-  return joinTargetPath(platform, homeDir, '.gemini', 'config', 'plugins', 'codex-migrated', 'skills');
+  const cleanHome = assertNonEmptyString(homeDir, 'homeDir');
+  return joinTargetPath(platform, cleanHome, '.gemini', 'config', 'plugins', 'codex-migrated', 'skills');
 }
 
 export function buildAntigravityDiagnosticEntries({ platform, homeDir, repoRoot }) {
   assertPlatform(platform);
-  assertNonEmptyString(homeDir, 'homeDir');
-  assertNonEmptyString(repoRoot, 'repoRoot');
+  const cleanHome = assertNonEmptyString(homeDir, 'homeDir');
+  const cleanRepo = assertNonEmptyString(repoRoot, 'repoRoot');
   return [
     {
       id: 'antigravity:config.json',
       scope: 'antigravity',
       kind: 'file',
-      repoPath: joinTargetPath(platform, repoRoot, 'antigravity', 'config.template.json'),
-      homePath: joinTargetPath(platform, homeDir, '.gemini', 'config', 'config.json'),
+      repoPath: joinTargetPath(platform, cleanRepo, 'antigravity', 'config.template.json'),
+      homePath: joinTargetPath(platform, cleanHome, '.gemini', 'config', 'config.json'),
       mergeSpec: ANTIGRAVITY_CONFIG_MERGE_SPEC,
     },
     {
       id: 'antigravity:claude-mem/settings.json',
       scope: 'antigravity',
       kind: 'file',
-      repoPath: joinTargetPath(platform, repoRoot, 'antigravity', 'claude-mem', 'settings.template.json'),
-      homePath: joinTargetPath(platform, homeDir, '.claude-mem', 'settings.json'),
+      repoPath: joinTargetPath(platform, cleanRepo, 'antigravity', 'claude-mem', 'settings.template.json'),
+      homePath: joinTargetPath(platform, cleanHome, '.claude-mem', 'settings.json'),
       mergeSpec: CLAUDE_MEM_SETTINGS_MERGE_SPEC,
     },
   ];
@@ -151,14 +154,14 @@ export function buildAntigravityDiagnosticEntries({ platform, homeDir, repoRoot 
 export function buildAntigravityEntries({ platform, homeDir, repoRoot, mode }) {
   assertPlatform(platform);
   assertMode(mode);
-  assertNonEmptyString(homeDir, 'homeDir');
-  assertNonEmptyString(repoRoot, 'repoRoot');
+  const cleanHome = assertNonEmptyString(homeDir, 'homeDir');
+  const cleanRepo = assertNonEmptyString(repoRoot, 'repoRoot');
   const isPull = mode === 'pull';
 
   const makeEntry = ({ id, kind, repoSegments, homeSegments, placeholderMode, mergeSpec, pullable = true }) => {
     if (isPull && !pullable) return null;
-    const repoPath = joinTargetPath(platform, repoRoot, ...repoSegments);
-    const homePath = joinTargetPath(platform, homeDir, ...homeSegments);
+    const repoPath = joinTargetPath(platform, cleanRepo, ...repoSegments);
+    const homePath = joinTargetPath(platform, cleanHome, ...homeSegments);
     const entry = {
       id,
       scope: 'antigravity',
@@ -205,7 +208,7 @@ export function buildAntigravityEntries({ platform, homeDir, repoRoot, mode }) {
       kind: 'file',
       repoSegments: ['antigravity', 'skills.json'],
       homeSegments: ['.gemini', 'config', 'skills.json'],
-      placeholderMode: 'skills-json',
+      placeholderMode: 'none',
       pullable: false,
       mergeSpec: { type: 'skills-json' },
     }),

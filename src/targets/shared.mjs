@@ -32,15 +32,22 @@ function joinTargetPath(platform, ...segments) {
 
 export function buildSharedEntries({ platform, homeDir, repoRoot, mode, creatorFrameworkPath }) {
   assertTargetContext({ platform, homeDir, repoRoot, mode });
-  if (creatorFrameworkPath !== undefined && (typeof creatorFrameworkPath !== 'string' || creatorFrameworkPath.trim().length === 0)) {
-    throw new TypeError('creatorFrameworkPath 必须是非空字符串');
+  const cleanHome = homeDir.trim();
+  const cleanRepo = repoRoot.trim();
+  if (creatorFrameworkPath !== undefined) {
+    if (mode !== 'restore') {
+      throw new RangeError(`creatorFrameworkPath 仅支持 restore 模式，收到: ${mode}`);
+    }
+    if (typeof creatorFrameworkPath !== 'string' || creatorFrameworkPath.trim().length === 0) {
+      throw new TypeError('creatorFrameworkPath 必须是非空字符串');
+    }
   }
   const isPull = mode === 'pull';
-  const backupRoot = joinTargetPath(platform, homeDir, '.agents', '.restore-backups', 'skills');
+  const backupRoot = joinTargetPath(platform, cleanHome, '.agents', '.restore-backups', 'skills');
 
   const entries = SHARED_SKILLS.map((skillName) => {
-    const repoPath = joinTargetPath(platform, repoRoot, 'shared', 'skills', skillName);
-    const homePath = joinTargetPath(platform, homeDir, '.agents', 'skills', skillName);
+    const repoPath = joinTargetPath(platform, cleanRepo, 'shared', 'skills', skillName);
+    const homePath = joinTargetPath(platform, cleanHome, '.agents', 'skills', skillName);
     return {
       id: `shared:skills/${skillName}`,
       scope: 'shared',
@@ -57,7 +64,7 @@ export function buildSharedEntries({ platform, homeDir, repoRoot, mode, creatorF
   });
 
   if (mode === 'restore' && creatorFrameworkPath !== undefined) {
-    const cfTarget = joinTargetPath(platform, homeDir, '.agents', 'creatorframework.json');
+    const cfTarget = joinTargetPath(platform, cleanHome, '.agents', 'creatorframework.json');
     entries.push({
       id: 'shared:creatorframework.json',
       scope: 'shared',
@@ -67,7 +74,7 @@ export function buildSharedEntries({ platform, homeDir, repoRoot, mode, creatorF
       repoPath: null,
       homePath: cfTarget,
       backupMode: 'sibling',
-      content: `${JSON.stringify({ root: creatorFrameworkPath }, null, 2)}\n`,
+      content: `${JSON.stringify({ root: creatorFrameworkPath.trim() }, null, 2)}\n`,
     });
   }
 
