@@ -1,0 +1,25 @@
+{
+  "plugins": {
+    "codex-migrated": {
+      "enabled": true
+    },
+    "swarm": {
+      "enabled": true
+    }
+  },
+  "userSettings": {
+    "agentSoundVolume": 75,
+    "autoExecutionPolicy": "CASCADE_COMMANDS_AUTO_EXECUTION_EAGER",
+    "contextUsageIndicatorEnabled": true,
+    "conversationWidth": "CONVERSATION_WIDTH_DEFAULT",
+    "enableSoundsForSpecialEvents": true,
+    "enableTerminalSandbox": false,
+    "nonWorkspaceFileAccessPolicy": "AGENT_SETTING_POLICY_ALLOW",
+    "orchestratorExecutorModel": "MODEL_PLACEHOLDER_M528",
+    "orchestratorModel": "MODEL_PLACEHOLDER_M535",
+    "permissionPreset": "AGENT_PERMISSION_PRESET_TURBO",
+    "themeMode": "THEME_MODE_INHERIT",
+    "useAiCredits": false,
+    "verboseConversationSteps": true
+  }
+}

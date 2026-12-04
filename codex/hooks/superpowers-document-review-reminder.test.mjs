@@ -87,7 +87,7 @@ test('文档审查 hook 订阅 exec', async () => {
     /command = 'node "\{\{CODEX_HOME\}\}\/hooks\/superpowers-document-review-reminder\.mjs"'/,
   );
   const matcher = config.match(
-    /\[\[hooks\.PostToolUse\]\]\nmatcher = "([^"]+)"\n\[\[hooks\.PostToolUse\.hooks\]\]\ntype = "command"\ncommand = 'node "\{\{CODEX_HOME\}\}\/hooks\/superpowers-document-review-reminder\.mjs"'/,
+    /\[\[hooks\.PostToolUse\]\]\r?\nmatcher = "([^"]+)"\r?\n\[\[hooks\.PostToolUse\.hooks\]\]\r?\ntype = "command"\r?\ncommand = 'node "\{\{CODEX_HOME\}\}\/hooks\/superpowers-document-review-reminder\.mjs"'/,
   )?.[1];
   assert.ok(matcher, '未找到文档审查 hook 的 matcher');
   const runtimeMatcher = matcher.replaceAll('\\\\', '\\');
@@ -170,7 +170,9 @@ test('CLI 写入可审计的文档审查事件', async () => {
     assert.deepEqual(event.paths, ['/tmp/docs/superpowers/specs/audit-cli.md']);
     assert.equal(event.emitted, true);
     assert.doesNotMatch(JSON.stringify(event), /secret-content/);
-    assert.equal(logStat.mode & 0o777, 0o600);
+    if (process.platform !== 'win32') {
+      assert.equal(logStat.mode & 0o777, 0o600);
+    }
   } finally {
     await rm(directory, { recursive: true, force: true });
   }

@@ -2,14 +2,31 @@ import { readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import path from 'node:path';
 
-export function loadCreatorFrameworkRoot({ homeDir = homedir(), readFile = readFileSync } = {}) {
+function readRootFromConfigFile(configPath, readFile) {
   try {
-    const configPath = path.join(homeDir, '.codex', 'creatorframework.json');
     const config = JSON.parse(readFile(configPath, 'utf8'));
     return typeof config?.root === 'string' && config.root.trim() ? config.root.trim() : '';
   } catch {
     return '';
   }
+}
+
+export function loadCreatorFrameworkRoot({
+  homeDir = homedir(),
+  readFile = readFileSync,
+  env = process.env,
+} = {}) {
+  const fromEnv = typeof env?.CREATOR_FRAMEWORK_ROOT === 'string' ? env.CREATOR_FRAMEWORK_ROOT.trim() : '';
+  if (fromEnv) return fromEnv;
+
+  for (const configPath of [
+    path.join(homeDir, '.agents', 'creatorframework.json'),
+    path.join(homeDir, '.codex', 'creatorframework.json'),
+  ]) {
+    const root = readRootFromConfigFile(configPath, readFile);
+    if (root) return root;
+  }
+  return '';
 }
 
 export function readHookInput(rawInput) {

@@ -1,0 +1,44 @@
+{
+  "claude-mem": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "\"{{BUN_BIN}}\" \"{{HOME}}/.claude/plugins/marketplaces/thedotmack/plugin/scripts/worker-service.cjs\" hook antigravity-cli context",
+        "timeout": 30
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "\"{{BUN_BIN}}\" \"{{HOME}}/.claude/plugins/marketplaces/thedotmack/plugin/scripts/worker-service.cjs\" hook antigravity-cli session-init",
+        "timeout": 30
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"{{BUN_BIN}}\" \"{{HOME}}/.claude/plugins/marketplaces/thedotmack/plugin/scripts/worker-service.cjs\" hook antigravity-cli observation",
+            "timeout": 30
+          }
+        ]
+      }
+    ],
+    "PostInvocation": [
+      {
+        "type": "command",
+        "command": "\"{{BUN_BIN}}\" \"{{HOME}}/.claude/plugins/marketplaces/thedotmack/plugin/scripts/worker-service.cjs\" hook antigravity-cli observation",
+        "timeout": 30
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "\"{{BUN_BIN}}\" \"{{HOME}}/.claude/plugins/marketplaces/thedotmack/plugin/scripts/worker-service.cjs\" hook antigravity-cli summarize",
+        "timeout": 30
+      }
+    ]
+  }
+}

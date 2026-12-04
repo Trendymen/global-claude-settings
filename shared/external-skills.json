@@ -1,0 +1,85 @@
+{
+  "schemaVersion": 1,
+  "canonicalDir": "{{HOME}}/.agents/skills",
+  "defaultAgents": [
+    "codex"
+  ],
+  "sources": [
+    {
+      "source": "vercel-labs/skills",
+      "sourceUrl": "https://github.com/vercel-labs/skills.git",
+      "skills": [
+        {
+          "name": "find-skills",
+          "skillPath": "skills/find-skills/SKILL.md"
+        }
+      ]
+    },
+    {
+      "source": "leonardnju/code-humanizer",
+      "sourceUrl": "https://github.com/leonardnju/code-humanizer.git",
+      "skills": [
+        {
+          "name": "code-humanizer",
+          "skillPath": "SKILL.md"
+        }
+      ]
+    },
+    {
+      "source": "chambersxdu/enhance-comment",
+      "sourceUrl": "https://github.com/chambersxdu/enhance-comment.git",
+      "skills": [
+        {
+          "name": "remove-ai-comments",
+          "skillPath": "SKILL.md"
+        }
+      ]
+    },
+    {
+      "source": "MrGeDiao/shuorenhua",
+      "sourceUrl": "https://github.com/MrGeDiao/shuorenhua.git",
+      "skills": [
+        {
+          "name": "shuorenhua",
+          "skillPath": "SKILL.md"
+        }
+      ]
+    },
+    {
+      "source": "mattpocock/skills",
+      "sourceUrl": "https://github.com/mattpocock/skills.git",
+      "ref": "3cca18b368ae95cdbdebbff572ccafa662551015",
+      "pinning": "advisory",
+      "skills": [
+        {
+          "name": "codebase-design",
+          "skillPath": "skills/engineering/codebase-design/SKILL.md"
+        },
+        {
+          "name": "domain-modeling",
+          "skillPath": "skills/engineering/domain-modeling/SKILL.md"
+        },
+        {
+          "name": "grill-with-docs",
+          "skillPath": "skills/engineering/grill-with-docs/SKILL.md"
+        },
+        {
+          "name": "grilling",
+          "skillPath": "skills/productivity/grilling/SKILL.md"
+        },
+        {
+          "name": "improve-codebase-architecture",
+          "skillPath": "skills/engineering/improve-codebase-architecture/SKILL.md"
+        },
+        {
+          "name": "setup-matt-pocock-skills",
+          "skillPath": "skills/engineering/setup-matt-pocock-skills/SKILL.md"
+        },
+        {
+          "name": "writing-for-agents",
+          "skillPath": "skills/productivity/writing-for-agents/SKILL.md"
+        }
+      ]
+    }
+  ]
+}

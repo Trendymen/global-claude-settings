@@ -83,3 +83,30 @@ test('任意含 AGENTS.local.md 的 git worktree 都触发项目提醒', () => {
     rmSync(fixture.root, { recursive: true, force: true });
   }
 });
+
+test('loadCreatorFrameworkRoot 优先读取 ~/.agents/creatorframework.json，回退 ~/.codex 并支持环境变量覆写', async () => {
+  const { loadCreatorFrameworkRoot } = await import('./creatorframework-root.mjs');
+  const fixture = makeFixture();
+  try {
+    const codexRoot = path.join(fixture.root, 'cf-codex');
+    const agentsRoot = path.join(fixture.root, 'cf-agents');
+    const envRoot = path.join(fixture.root, 'cf-env');
+
+    assert.equal(loadCreatorFrameworkRoot({ homeDir: fixture.homeDir, env: {} }), '');
+
+    writeCreatorFrameworkRoot(fixture.homeDir, codexRoot);
+    assert.equal(loadCreatorFrameworkRoot({ homeDir: fixture.homeDir, env: {} }), codexRoot);
+
+    const agentsConfig = path.join(fixture.homeDir, '.agents', 'creatorframework.json');
+    mkdirSync(path.dirname(agentsConfig), { recursive: true });
+    writeFileSync(agentsConfig, JSON.stringify({ root: agentsRoot }), 'utf8');
+    assert.equal(loadCreatorFrameworkRoot({ homeDir: fixture.homeDir, env: {} }), agentsRoot);
+
+    assert.equal(
+      loadCreatorFrameworkRoot({ homeDir: fixture.homeDir, env: { CREATOR_FRAMEWORK_ROOT: envRoot } }),
+      envRoot,
+    );
+  } finally {
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+});

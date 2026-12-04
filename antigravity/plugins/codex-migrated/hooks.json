@@ -1,0 +1,76 @@
+{
+  "codex-migrated-reminders": {
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "node ./hooks/pre-invocation-reminders.mjs",
+        "timeout": 10
+      }
+    ]
+  },
+  "codex-migrated-prefer-node-script": {
+    "PreToolUse": [
+      {
+        "matcher": "run_command|edit_file|write_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node ./hooks/prefer-node-script.mjs",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  },
+  "codex-migrated-enforce-chinese-ui": {
+    "PreToolUse": [
+      {
+        "matcher": "update_steps|update_focus|run_command|ask_question",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node ./hooks/enforce-chinese-ui.mjs",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  },
+  "codex-migrated-no-chrome-bring-to-front": {
+    "PreToolUse": [
+      {
+        "matcher": "call_mcp_tool",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node ./hooks/no-chrome-bring-to-front.mjs",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  },
+  "codex-migrated-post-tool-tracker": {
+    "PostToolUse": [
+      {
+        "matcher": "edit_file|write_file|invoke_subagent",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node ./hooks/post-tool-tracker.mjs",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  },
+  "codex-migrated-stop-guard": {
+    "Stop": [
+      {
+        "type": "command",
+        "command": "node ./hooks/stop-guard.mjs",
+        "timeout": 10
+      }
+    ]
+  }
+}

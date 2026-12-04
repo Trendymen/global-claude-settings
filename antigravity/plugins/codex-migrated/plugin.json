@@ -1,0 +1,6 @@
+{
+  "name": "codex-migrated",
+  "displayName": "Codex Migrated Setup",
+  "version": "1.0.0",
+  "description": "MCP servers (chrome-devtools, ben-cocos-mcp), custom subagents (architect, explorer, general, reviewer), and adapted global rules migrated from Codex."
+}
