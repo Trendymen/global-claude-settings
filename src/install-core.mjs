@@ -199,11 +199,12 @@ function pathExists(fileState, target) {
   return Boolean(getPathRecord(fileState?.paths, target)?.exists);
 }
 
-function stripExtendedWindowsPrefix(value) {
-  if (value.startsWith('\\\\?\\UNC\\') || value.startsWith('//?/UNC/')) {
+function stripExtendedWindowsPrefix(value, platform) {
+  if (platform !== 'win32') return value;
+  if (/^(?:\\\\\?\\|\/\/\?\/)unc[\\/]/i.test(value)) {
     return `\\\\${value.slice(8)}`;
   }
-  if (value.startsWith('\\\\?\\') || value.startsWith('//?/')) {
+  if (/^(?:\\\\\?\\|\/\/\?\/)/.test(value)) {
     return value.slice(4);
   }
   return value;
@@ -220,7 +221,10 @@ function stripTrailingSeparatorsForPlatform(value, platform) {
 
 function normalizeComparablePath(rawTarget, baseDir, platform) {
   const pathApi = platform === 'win32' ? path.win32 : path.posix;
-  const stripped = stripTrailingSeparatorsForPlatform(stripExtendedWindowsPrefix(String(rawTarget ?? '').trim()), platform);
+  const stripped = stripTrailingSeparatorsForPlatform(
+    stripExtendedWindowsPrefix(String(rawTarget ?? '').trim(), platform),
+    platform,
+  );
   if (!stripped) return '';
   const resolved = pathApi.resolve(baseDir, stripped);
   const cleaned = stripTrailingSeparatorsForPlatform(resolved, platform);
@@ -429,6 +433,9 @@ function desanitizeFileByMode(entry, sourceRaw, intent) {
       if (!Object.hasOwn(parsed, entryKey) || parsed[entryKey] === undefined) {
         return { missingKey: true };
       }
+      if (!isPlainObject(parsed[entryKey])) {
+        throw new ConfigMergeError(`配置字段 ${entryKey} 类型冲突，预期对象: ${entry.source}`);
+      }
       const desanitized = desanitizeAntigravityHooksEntry(parsed[entryKey], {
         homeDir: intent.homeDir,
         bunBin: intent.runtimeBins.bunBin,
@@ -446,6 +453,9 @@ function desanitizeFileByMode(entry, sourceRaw, intent) {
       const container = parsed[containerKey];
       if (!container || !Object.hasOwn(container, entryKey) || container[entryKey] === undefined) {
         return { missingKey: true };
+      }
+      if (!isPlainObject(container[entryKey])) {
+        throw new ConfigMergeError(`配置字段 ${containerKey}.${entryKey} 类型冲突，预期对象: ${entry.source}`);
       }
       const desanitized = desanitizeAntigravityMcpEntry(container[entryKey], {
         homeDir: intent.homeDir,
@@ -489,8 +499,8 @@ function runControlledJsonMerge(entry, existingRaw, repoRaw, intent) {
     let renderedValue;
     if (entry.placeholderMode === 'antigravity-hooks') {
       const rawEntry = repoObj[spec.entryKey];
-      if (rawEntry === undefined) {
-        throw new ConfigMergeError(`模板缺少键 ${spec.entryKey}: ${entry.repoPath ?? entry.source}`);
+      if (!isPlainObject(rawEntry)) {
+        throw new ConfigMergeError(`模板键 ${spec.entryKey} 缺失或非对象: ${entry.repoPath ?? entry.source}`);
       }
       renderedValue = renderAntigravityHooksEntry(rawEntry, {
         homeDir: intent.homeDir,
@@ -499,9 +509,9 @@ function runControlledJsonMerge(entry, existingRaw, repoRaw, intent) {
       });
     } else if (entry.placeholderMode === 'antigravity-mcp') {
       const container = repoObj[spec.containerKey];
-      if (!isPlainObject(container) || container[spec.entryKey] === undefined) {
+      if (!isPlainObject(container) || !isPlainObject(container[spec.entryKey])) {
         throw new ConfigMergeError(
-          `模板缺少键 ${spec.containerKey}.${spec.entryKey}: ${entry.repoPath ?? entry.source}`,
+          `模板键 ${spec.containerKey}.${spec.entryKey} 缺失或非对象: ${entry.repoPath ?? entry.source}`,
         );
       }
       renderedValue = renderAntigravityMcpEntry(container[spec.entryKey], {
@@ -692,6 +702,7 @@ export function buildInstallIntent({ platform, homeDir, repoRoot, args, runtimeB
       nodeBin: effectiveNodeBin,
       bunBin: effectiveBunBin,
       bunDetected: Boolean(runtimeBins.bunDetected),
+      bunSource: runtimeBins.bunSource ?? (ctx.normalizedBunBin ? 'flag' : 'default'),
     },
     entries,
     diagnosticEntries,
@@ -732,7 +743,21 @@ export function resolveFilePlan(intent, fileState = {}) {
       continue;
     }
 
-    // 2. restore 侧受控 JSON 合并条目（Spec 5.1）
+    if (sourceRecord?.exists) {
+      if (sourceRecord.isDanglingSymlink) {
+        throw new ConfigMergeError(`源路径是悬空符号链接: ${entry.source}`);
+      }
+      if (typeof sourceRecord.isDirectory === 'boolean') {
+        if (entry.kind === 'file' && sourceRecord.isDirectory) {
+          throw new ConfigMergeError(`源路径预期为文件但实际是目录: ${entry.source}`);
+        }
+        if (entry.kind === 'dir' && !sourceRecord.isDirectory) {
+          throw new ConfigMergeError(`源路径预期为目录但实际是文件: ${entry.source}`);
+        }
+      }
+    }
+
+    // 2. restore 侧受控 JSON 合并条目（Spec 5.1，严禁穿透降级为整文件覆盖）
     if (intent.mode === 'restore' && entry.mergeSpec !== undefined) {
       if (intent.noOverwrite && targetExists) {
         plan.push({ type: 'skip', source: entry.source, target: entry.target, reason: 'target-exists' });
@@ -741,43 +766,39 @@ export function resolveFilePlan(intent, fileState = {}) {
       if (targetExists && targetRecord?.isDirectory) {
         throw new ConfigMergeError(`受控 JSON 目标预期为文件但实际是目录: ${entry.target}`);
       }
-      if (sourceRecord?.raw !== undefined) {
-        const mergeResult = runControlledJsonMerge(
-          entry,
-          targetExists ? targetRecord.raw : undefined,
-          sourceRecord.raw,
-          intent,
-        );
-        if (targetExists && !mergeResult.changed) {
-          plan.push({ type: 'skip', source: entry.source, target: entry.target, reason: 'unchanged' });
-          continue;
-        }
-        if (targetExists) {
-          const backup = allocateBackupPath(entry, timestamp, fileState, reservedBackups);
-          plan.push({ type: 'backup', from: entry.target, to: backup });
-        }
-        plan.push({
-          type: 'write',
-          source: entry.source,
-          target: entry.target,
-          content: mergeResult.content,
-          changedKeys: mergeResult.changedKeys,
-        });
+      if (targetExists && targetRecord?.isDanglingSymlink) {
+        throw new ConfigMergeError(`受控 JSON 目标是悬空符号链接: ${entry.target}`);
+      }
+      if (entry.mergeSpec.type !== 'skills-json' && sourceRecord?.raw === undefined) {
+        throw new ConfigMergeError(`受控 JSON 合并缺少模板内容，拒绝降级为整文件覆盖: ${entry.source}`);
+      }
+      const mergeResult = runControlledJsonMerge(
+        entry,
+        targetExists ? targetRecord.raw : undefined,
+        sourceRecord?.raw,
+        intent,
+      );
+      if (targetExists && !mergeResult.changed) {
+        plan.push({ type: 'skip', source: entry.source, target: entry.target, reason: 'unchanged' });
         continue;
       }
+      if (targetExists) {
+        const backup = allocateBackupPath(entry, timestamp, fileState, reservedBackups);
+        plan.push({ type: 'backup', from: entry.target, to: backup });
+      }
+      plan.push({
+        type: 'write',
+        source: entry.source,
+        target: entry.target,
+        content: mergeResult.content,
+        changedKeys: mergeResult.changedKeys,
+      });
+      continue;
     }
 
     // 3. pull 侧条目（包含 JSON 校验与缺键跳过，Spec 5.2）
     if (intent.mode === 'pull') {
       if (entry.kind === 'file') {
-        const isJsonSource =
-          entry.mergeSpec !== undefined ||
-          entry.placeholderMode === 'sidecar-json' ||
-          entry.placeholderMode === 'antigravity-hooks' ||
-          entry.placeholderMode === 'antigravity-mcp';
-        if (isJsonSource && sourceRecord?.isDirectory) {
-          throw new ConfigMergeError(`受控 JSON 源文件预期为文件但实际是目录: ${entry.source}`);
-        }
         let computedContent;
         if (sourceRecord?.raw !== undefined) {
           const desan = desanitizeFileByMode(entry, sourceRecord.raw, intent);
@@ -898,6 +919,12 @@ export function resolvePullDiagnostics(intent, fileState = {}) {
     if (homeRecord.isDirectory) {
       throw new ConfigMergeError(`受控 JSON 目标预期为文件但实际是目录: ${diag.homePath}`);
     }
+    if (homeRecord.isDanglingSymlink) {
+      throw new ConfigMergeError(`受控 JSON 目标是悬空符号链接: ${diag.homePath}`);
+    }
+
+    // 先校验本机 JSON 合法性，即使仓库模板缺失也不漏拦损坏文件
+    parseJsonObject(homeRecord.raw, diag.homePath);
 
     const repoRaw =
       diagRecord?.repoRaw !== undefined
@@ -941,6 +968,9 @@ export function resolveStatusReport(intent, statusState = {}) {
       if (homeInfo.isDirectory) {
         throw new ConfigMergeError(`受控 JSON 目标预期为文件但实际是目录: ${entry.homePath}`);
       }
+      if (homeInfo.isDanglingSymlink) {
+        throw new ConfigMergeError(`受控 JSON 目标是悬空符号链接: ${entry.homePath}`);
+      }
       if (entry.mergeSpec.type === 'whitelisted-paths' || entry.mergeSpec.type === 'flat-whitelisted-keys') {
         const templateObj = parseJsonObject(repoInfo.raw, entry.repoPath);
         const drift = diagnoseWhitelistedDrift(homeInfo.raw, templateObj, entry.mergeSpec, {
@@ -955,11 +985,20 @@ export function resolveStatusReport(intent, statusState = {}) {
         state = mergeResult.changed ? 'diff' : 'in-sync';
       }
     } else if (entry.kind === 'file') {
+      if (entry.placeholderMode === 'sidecar-json') {
+        if (homeInfo.isDirectory) {
+          throw new ConfigMergeError(`受控 JSON 目标预期为文件但实际是目录: ${entry.homePath}`);
+        }
+        if (homeInfo.isDanglingSymlink) {
+          throw new ConfigMergeError(`受控 JSON 目标是悬空符号链接: ${entry.homePath}`);
+        }
+        parseJsonObject(homeInfo.raw, entry.homePath);
+      }
       const rendered = renderFileByMode(entry, repoInfo.raw, intent);
-      state = rendered === homeInfo.raw ? 'in-sync' : 'diff';
+      state = !homeInfo.isDirectory && !homeInfo.isDanglingSymlink && rendered === homeInfo.raw ? 'in-sync' : 'diff';
     } else if (entry.kind === 'dir') {
       const renderedFiles = transformDirTree(repoInfo.files, entry.placeholderMode, 'restore', intent);
-      state = dirTreesEqual(renderedFiles, homeInfo.files) ? 'in-sync' : 'diff';
+      state = homeInfo.isDirectory && dirTreesEqual(renderedFiles, homeInfo.files) ? 'in-sync' : 'diff';
     }
 
     items.push({
@@ -980,7 +1019,7 @@ export function resolveStatusReport(intent, statusState = {}) {
         homeDir: intent.homeDir,
         platform: intent.platform,
       })
-    : { status: 'none', items: [] };
+    : null;
 
   const externalSkills = statusState?.externalSkillsManifest
     ? findMissingExternalSkills(statusState.externalSkillsManifest, statusState.installedExternalSkills ?? [], {

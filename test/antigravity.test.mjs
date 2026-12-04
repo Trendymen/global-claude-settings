@@ -13,6 +13,7 @@ import {
   buildInstallIntent,
   evaluateLegacySymlinks,
   parseCliArgs,
+  resolveFilePlan,
 } from '../src/install-core.mjs';
 import { detectRuntimeBins, runCli, runInstall } from '../src/install.mjs';
 import { SHARED_SKILLS } from '../src/targets/shared.mjs';
@@ -281,7 +282,7 @@ test('evaluateLegacySymlinks 覆盖全部 7 种遗留形态', () => {
   assert.equal(emptyDir.status, 'cleanable-symlinks');
   assert.equal(emptyDir.removeSelf, 'empty-dir');
 
-  // 5. 纯指向 .agents/skills/<name> 软链（含尾斜杠、Windows \\?\ 扩展前缀、悬空软链、相对软链）
+  // 5. 纯指向 .agents/skills/<name> 软链（含尾斜杠、Windows \\?\ 与小写 \\?\unc\、悬空软链、相对软链）
   const winClean = evaluateLegacySymlinks(
     {
       kind: 'dir',
@@ -296,6 +297,38 @@ test('evaluateLegacySymlinks 覆盖全部 7 种遗留形态', () => {
   assert.equal(winClean.status, 'cleanable-symlinks');
   assert.equal(winClean.removeSelf, 'dir-with-symlinks');
   assert.equal(winClean.symlinkPaths.length, 2);
+
+  // Windows 小写 \\?\unc\ 扩展前缀
+  const winUncLegacy = '\\\\server\\share\\alice\\.gemini\\config\\plugins\\codex-migrated\\skills';
+  const winUncClean = evaluateLegacySymlinks(
+    {
+      kind: 'dir',
+      path: winUncLegacy,
+      children: [
+        {
+          name: 'shuorenhua',
+          path: `${winUncLegacy}\\shuorenhua`,
+          kind: 'symlink',
+          linkTarget: '\\\\?\\unc\\server\\share\\alice\\.agents\\skills\\shuorenhua',
+        },
+      ],
+    },
+    { homeDir: '\\\\server\\share\\alice', platform: 'win32' },
+  );
+  assert.equal(winUncClean.status, 'cleanable-symlinks');
+
+  // 相对软链（指向 ../../../../../.agents/skills/rel-skill）
+  const relClean = evaluateLegacySymlinks(
+    {
+      kind: 'dir',
+      path: macLegacy,
+      children: [
+        { name: 'rel-skill', path: `${macLegacy}/rel-skill`, kind: 'symlink', linkTarget: '../../../../../.agents/skills/rel-skill' },
+      ],
+    },
+    { homeDir: macHome, platform: 'darwin' },
+  );
+  assert.equal(relClean.status, 'cleanable-symlinks');
 
   // 6. 前缀欺骗 (.agents/skills-backup) 或指向根目录本身 -> conflict
   const prefixSpoof = evaluateLegacySymlinks(
@@ -647,8 +680,13 @@ test('restore 侧 JSON 损坏或遗留 skills 混入真实文件均返回退出�
 test('pull 侧 5 份 JSON 损坏拦截（退出码 3 零写入）、缺键跳过与只读漂移诊断（零密钥泄露）', () => {
   const corruptPullFiles = [
     [['.gemini', 'config', 'hooks.json'], '{broken'],
+    [['.gemini', 'config', 'hooks.json'], JSON.stringify({ 'claude-mem': null })],
+    [['.gemini', 'config', 'hooks.json'], JSON.stringify({ 'claude-mem': [] })],
+    [['.gemini', 'config', 'hooks.json'], JSON.stringify({ 'claude-mem': 'bad' })],
     [['.gemini', 'config', 'mcp_config.json'], '{broken'],
     [['.gemini', 'config', 'mcp_config.json'], JSON.stringify({ mcpServers: 'not-an-object' })],
+    [['.gemini', 'config', 'mcp_config.json'], JSON.stringify({ mcpServers: { 'claude-mem': null } })],
+    [['.gemini', 'config', 'mcp_config.json'], JSON.stringify({ mcpServers: { 'claude-mem': [] } })],
     [['.gemini', 'config', 'sidecars', 'claude-mem-personal-distill', 'sidecar.json'], '[]'],
     [['.gemini', 'config', 'config.json'], '{broken'],
     [['.claude-mem', 'settings.json'], '{broken'],
@@ -813,7 +851,24 @@ test('--status 专项：非 Git 目录与未提交新文件优雅降级 file: mt
     );
     assert.match(conflictIo.lines.join('\n'), /conflict/);
 
-    // 4. 本机 JSON 损坏 -> --status 返回退出码 3
+    // 4. 本机 JSON 损坏（含 sidecar.json）-> --status 返回退出码 3
+    const sidecarPath = path.join(fakeHome, '.gemini', 'config', 'sidecars', 'claude-mem-personal-distill', 'sidecar.json');
+    fs.mkdirSync(path.dirname(sidecarPath), { recursive: true });
+    fs.writeFileSync(sidecarPath, '{corrupt-sidecar', 'utf8');
+    assert.equal(
+      runCli({
+        argv: ['--status', '--node-bin', SAMPLE_NODE_BIN, '--bun-bin', SAMPLE_BUN_BIN],
+        platform: HOST,
+        homeDir: fakeHome,
+        repoRoot: fakeRepo,
+        io: makeIo(),
+        fs,
+        now: FIXED_NOW,
+      }),
+      3,
+    );
+    fs.rmSync(sidecarPath);
+
     const cfgPath = path.join(fakeHome, '.gemini', 'config', 'config.json');
     fs.mkdirSync(path.dirname(cfgPath), { recursive: true });
     fs.writeFileSync(cfgPath, '{corrupt', 'utf8');
@@ -830,6 +885,22 @@ test('--status 专项：非 Git 目录与未提交新文件优雅降级 file: mt
       }),
       3,
     );
+
+    // 5. --status --target codex 不检查遗留软链，也不应误输出 legacy-symlinks: none
+    const codexStatusIo = makeIo();
+    assert.equal(
+      runCli({
+        argv: ['--status', '--target', 'codex'],
+        platform: HOST,
+        homeDir: fakeHome,
+        repoRoot: fakeRepo,
+        io: codexStatusIo,
+        fs,
+        now: FIXED_NOW,
+      }),
+      0,
+    );
+    assert.doesNotMatch(codexStatusIo.lines.join('\n'), /legacy-symlinks/);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
@@ -902,4 +973,84 @@ test('单端隔离：--target codex 不创建 .gemini/.claude-mem 且跳过 runt
     args: parseCliArgs(['--target', 'antigravity']),
   });
   assert.equal(intent.target, 'antigravity');
+
+  // 受控 JSON 条目在缺少 sources.raw 时禁止穿透降级为整文件覆盖
+  assert.throws(
+    () => resolveFilePlan(intent, { timestamp: '20261204120000000', paths: {} }),
+    (err) => err instanceof ConfigMergeError && err.exitCode === 3,
+  );
+});
+
+test('边界保护：源类型错位 fail-fast 返回 3 零写入；悬空软链目标可安全跳过或替换而不穿透外部文件', () => {
+  // 1. pull 侧源端目录项实际是普通文件 -> 返回退出码 3 且不删仓库原有目录
+  {
+    const { root, fakeRepo, fakeHome } = makeTempFixture();
+    try {
+      const codexHome = path.join(fakeHome, '.codex');
+      fs.mkdirSync(codexHome, { recursive: true });
+      fs.writeFileSync(path.join(codexHome, 'agents'), 'not a directory\n', 'utf8');
+
+      const origReviewer = fs.readFileSync(path.join(fakeRepo, 'codex', 'agents', 'reviewer.toml'), 'utf8');
+      const code = runCli({
+        argv: ['--pull-from-home', '--target', 'codex'],
+        platform: HOST,
+        homeDir: fakeHome,
+        repoRoot: fakeRepo,
+        io: makeIo(),
+        fs,
+        now: FIXED_NOW,
+      });
+      assert.equal(code, 3);
+      assert.equal(fs.readFileSync(path.join(fakeRepo, 'codex', 'agents', 'reviewer.toml'), 'utf8'), origReviewer);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  }
+
+  // 2. 悬空软链目标：--no-overwrite 识别并跳过；restore 备份悬空软链并安全写入且不穿透外部路径
+  if (HOST !== 'win32') {
+    const { root, fakeRepo, fakeHome } = makeTempFixture();
+    try {
+      const codexHome = path.join(fakeHome, '.codex');
+      const outsidePath = path.join(root, 'outside-do-not-create.md');
+      fs.mkdirSync(codexHome, { recursive: true });
+      const targetAgents = path.join(codexHome, 'AGENTS.md');
+      fs.symlinkSync(outsidePath, targetAgents);
+
+      // --no-overwrite 跳过悬空软链，不穿透写入 outsidePath
+      assert.equal(
+        runCli({
+          argv: ['--target', 'codex', '--no-overwrite'],
+          platform: HOST,
+          homeDir: fakeHome,
+          repoRoot: fakeRepo,
+          io: makeIo(),
+          fs,
+          now: FIXED_NOW,
+        }),
+        0,
+      );
+      assert.equal(fs.existsSync(outsidePath), false);
+      assert.equal(fs.lstatSync(targetAgents).isSymbolicLink(), true);
+
+      // 正常 restore 移走悬空软链为备份并写入新文件，不创建 outsidePath
+      assert.equal(
+        runCli({
+          argv: ['--target', 'codex'],
+          platform: HOST,
+          homeDir: fakeHome,
+          repoRoot: fakeRepo,
+          io: makeIo(),
+          fs,
+          now: FIXED_NOW,
+        }),
+        0,
+      );
+      assert.equal(fs.existsSync(outsidePath), false);
+      assert.equal(fs.lstatSync(targetAgents).isFile(), true);
+      assert.equal(fs.readdirSync(codexHome).some((n) => n.startsWith('AGENTS.md.before-restore-')), true);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  }
 });

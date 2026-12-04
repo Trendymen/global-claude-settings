@@ -28,7 +28,13 @@ function formatTimestamp(value) {
 }
 
 function fileExists(fs, target) {
-  return fs.existsSync(target);
+  try {
+    fs.lstatSync(target);
+    return true;
+  } catch (err) {
+    if (err?.code === 'ENOENT') return false;
+    return fs.existsSync(target);
+  }
 }
 
 function cleanGitEnv(baseEnv = process.env) {
@@ -153,16 +159,40 @@ function readDirectoryTree(fs, rootDir, prefix = '') {
 }
 
 function readPathSnapshot(fs, targetPath) {
-  if (!fileExists(fs, targetPath)) {
-    return { exists: false };
+  let lstat;
+  try {
+    lstat = fs.lstatSync(targetPath);
+  } catch (err) {
+    if (err?.code === 'ENOENT') return { exists: false };
+    throw err;
   }
-  const stat = fs.statSync(targetPath);
+
+  let stat = lstat;
+  if (lstat.isSymbolicLink()) {
+    try {
+      stat = fs.statSync(targetPath);
+    } catch (err) {
+      if (err?.code === 'ENOENT' || err?.code === 'ENOTDIR' || err?.code === 'ELOOP') {
+        return {
+          exists: true,
+          isDirectory: false,
+          isSymlink: true,
+          isDanglingSymlink: true,
+          mtimeMs: lstat.mtimeMs,
+          mtimeIso: new Date(lstat.mtimeMs).toISOString(),
+        };
+      }
+      throw err;
+    }
+  }
+
   if (stat.isDirectory()) {
     const tree = readDirectoryTree(fs, targetPath);
     const mtimeMs = tree.latestMtimeMs || stat.mtimeMs;
     return {
       exists: true,
       isDirectory: true,
+      isSymlink: lstat.isSymbolicLink(),
       files: tree.files,
       mtimeMs,
       mtimeIso: new Date(mtimeMs).toISOString(),
@@ -172,6 +202,7 @@ function readPathSnapshot(fs, targetPath) {
   return {
     exists: true,
     isDirectory: false,
+    isSymlink: lstat.isSymbolicLink(),
     raw,
     mode: stat.mode,
     mtimeMs: stat.mtimeMs,
@@ -395,6 +426,7 @@ export function collectFileState({
       diagnostics[diag.homePath] = {
         exists: homeSnap.exists,
         isDirectory: homeSnap.isDirectory,
+        isDanglingSymlink: homeSnap.isDanglingSymlink,
         raw: homeSnap.raw,
         repoExists: repoSnap.exists,
         repoRaw: repoSnap.raw,
@@ -519,6 +551,7 @@ function copyDirectoryWithoutJunk(fs, sourceDir, targetDir) {
 function writeFileAction(action, fs) {
   if (action.content !== undefined) {
     ensureParentDirectory(fs, action.target);
+    removeExistingTarget(fs, action.target);
     fs.writeFileSync(action.target, action.content, 'utf8');
     if (action.mode !== undefined) {
       fs.chmodSync(action.target, action.mode);
@@ -681,7 +714,11 @@ function printPostRestoreGuidance({ intent, fileState, fs, io }) {
   const prereqs = intent.dryRun ? fileState.prerequisites : inspectPrerequisites(fs, intent);
   if (!prereqs) return;
   if (!prereqs.bunDetected) {
-    log(io, `提示: 未检测到 bun（当前已写入占位默认路径 ${prereqs.bunBin}）。安装 bun 后请重新执行 restore 或传 --bun-bin <abs>。`);
+    if (intent.runtimeBins?.bunSource === 'flag') {
+      log(io, `提示: 指定的 --bun-bin 路径不存在 (${prereqs.bunBin})，请确认 bun 安装位置后重新执行 restore。`);
+    } else {
+      log(io, `提示: 未检测到 bun（当前已写入占位默认路径 ${prereqs.bunBin}）。安装 bun 后请重新执行 restore 或传 --bun-bin <abs>。`);
+    }
   }
   if (!prereqs.thedotmackInstalled) {
     log(io, '提示: 未检测到 ~/.claude/plugins/marketplaces/thedotmack，请按 docs/RESTORE.md 安装 claude-mem 插件源码。');

@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 
 import {
   CliUsageError,
+  IGNORED_JUNK_NAMES,
   buildInstallIntent,
   parseCliArgs,
   renderCodexConfig,
@@ -322,7 +323,7 @@ test('pull 默认直接覆盖且 --no-overwrite 对两种模式都生成 skip', 
     platform: 'darwin',
     homeDir: '/Users/name',
     repoRoot: '/repo',
-    args: parseCliArgs(['--no-overwrite']),
+    args: parseCliArgs(['--target', 'codex', '--no-overwrite']),
   });
   const restorePlan = resolveFilePlan(restoreNoOverwrite, {
     timestamp: '20260819000000000',
@@ -815,6 +816,7 @@ test('可移植 config 不含机器绑定集成且全仓库静态载荷零本机
   const walk = (dir) => {
     const out = [];
     for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (IGNORED_JUNK_NAMES.has(entry.name)) continue;
       const full = path.join(dir, entry.name);
       if (entry.isDirectory()) out.push(...walk(full));
       else if (entry.isFile()) out.push(full);
