@@ -409,8 +409,8 @@ function verifyAntigravity(cfg) {
     const projectEnvs = liveSettings.CLAUDE_MEM_PROJECT_ENVIRONMENTS;
     const hasProjectEnvs =
       (typeof projectEnvs === 'string' && projectEnvs.trim().length > 0) ||
-      isPlainObject(projectEnvs) ||
-      Array.isArray(projectEnvs);
+      (isPlainObject(projectEnvs) && Object.keys(projectEnvs).length > 0) ||
+      (Array.isArray(projectEnvs) && projectEnvs.length > 0);
     assert.ok(
       hasProjectEnvs,
       '预期保留 ~/.claude-mem/settings.json 中的 CLAUDE_MEM_PROJECT_ENVIRONMENTS',

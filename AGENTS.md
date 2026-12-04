@@ -17,11 +17,11 @@
 | --- | --- | --- | --- |
 | `shared/skills/*`（3 项） | 自动回拉并脱敏 `{{HOME}}` | 渲染 `{{HOME}}` 并目录外备份旧目录 | 脚本自动 |
 | `shared/external-skills.json` | 不修改 | 只读扫描提示缺失项 | 人工/AI 维护清单 |
-| `codex/AGENTS.md`、`codex/agents/`、`codex/hooks/` | 自动回拉并脱敏 `{{HOME}}` | 渲染 `{{HOME}}` 并备份覆写 | 脚本自动（注意保持 `AGENTS.md` 中 `<当前 CreatorFramework 根>` 与 `<Codex worktree>/CreatorFramework` 泛化） |
+| `codex/AGENTS.md`、`codex/agents/`、`codex/hooks/` | 自动回拉并脱敏 `{{HOME}}`（仅 `AGENTS.md`、`agents/`；`hooks/` 原样回拉） | 渲染 `{{HOME}}`（仅 `AGENTS.md`、`agents/`；`hooks/` 原样恢复）并备份覆写 | 脚本自动（注意保持 `AGENTS.md` 中 `<当前 CreatorFramework 根>` 与 `<Codex worktree>/CreatorFramework` 泛化） |
 | `codex/config.toml` | **刻意不覆盖** | 渲染 `{{CODEX_HOME}}` | 人工/AI 逐段判定 |
-| `antigravity/GEMINI.md`、`agents-rules/claude-mem-context.md` | 自动回拉并脱敏 `{{HOME}}` | 渲染 `{{HOME}}` | 脚本自动 |
+| `antigravity/GEMINI.md`、`antigravity/agents-rules/claude-mem-context.md` | 自动回拉并脱敏 `{{HOME}}` | 渲染 `{{HOME}}` | 脚本自动 |
 | `antigravity/plugins/codex-migrated/` 6 子项 | 自动回拉并脱敏 `{{HOME}}`（仅 `rules/`、`agents/`） | 仅写入 6 个白名单子项，保留 `agent-tools/` | 脚本自动 |
-| `antigravity/hooks.json`、`mcp_config.json` | 仅提取 `"claude-mem"` / `mcpServers["claude-mem"]` 并脱敏 | 仅合并对应子键，保留本机其他组与 `peekaboo` | 脚本自动 |
+| `antigravity/hooks.json`、`antigravity/mcp_config.json` | 仅提取 `"claude-mem"` / `mcpServers["claude-mem"]` 并脱敏 | 仅合并对应子键，保留本机其他组与 `peekaboo` | 脚本自动 |
 | `antigravity/sidecars/claude-mem-personal-distill/sidecar.json` | 自动回拉并按先 `{{NODE_BIN}}` 后 `{{HOME}}` 脱敏 | 渲染 `{{NODE_BIN}}` 与 `{{HOME}}` | 脚本自动 |
 | `antigravity/claude-mem/scripts/collect-personal-distill.mjs` | 自动回拉 | 原样恢复 | 脚本自动 |
 | `antigravity/skills.json` | **刻意不覆盖** | 幂等确保 `entries` 含 `<homeDir>/.agents/skills` | 模板固定，非必要不动 |

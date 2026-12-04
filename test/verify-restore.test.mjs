@@ -400,6 +400,46 @@ test('VERIFY_TARGET=antigravity（无需 CODEX_HOME）与 VERIFY_TARGET=all 覆�
       });
       assert.equal(leakedDrift.status, 1);
       assert.equal((leakedDrift.stdout + leakedDrift.stderr).includes(secretVal), false, '漂移报错不得泄露密钥');
+
+      // (d) CLAUDE_MEM_PROJECT_ENVIRONMENTS 兼容 plain object 与 array 形态
+      for (const compatValue of [{ demo: '/tmp/demo' }, [{ name: 'demo', patterns: ['**/demo/**'] }]]) {
+        fs.writeFileSync(
+          path.join(claudeMemHome, 'settings.json'),
+          JSON.stringify({ ...baseSettings, CLAUDE_MEM_PROJECT_ENVIRONMENTS: compatValue }, null, 2),
+        );
+        const compatRes = runVerify({
+          VERIFY_TARGET: 'antigravity',
+          VERIFY_HOME: homeDir,
+          VERIFY_CREATORFRAMEWORK_ROOT: cfRoot,
+          VERIFY_EXPECT_PRESERVED_CONFIG: '1',
+        });
+        assert.equal(compatRes.status, 0, compatRes.stderr);
+      }
+
+      // (e) CLAUDE_MEM_PROJECT_ENVIRONMENTS 缺失、空白串或空容器时必须拦截且不得泄露密钥
+      const withoutProjectEnvs = { ...baseSettings };
+      delete withoutProjectEnvs.CLAUDE_MEM_PROJECT_ENVIRONMENTS;
+      for (const invalidSettings of [
+        withoutProjectEnvs,
+        { ...baseSettings, CLAUDE_MEM_PROJECT_ENVIRONMENTS: '   ' },
+        { ...baseSettings, CLAUDE_MEM_PROJECT_ENVIRONMENTS: {} },
+        { ...baseSettings, CLAUDE_MEM_PROJECT_ENVIRONMENTS: [] },
+      ]) {
+        fs.writeFileSync(path.join(claudeMemHome, 'settings.json'), JSON.stringify(invalidSettings, null, 2));
+        const badEnvRes = runVerify({
+          VERIFY_TARGET: 'antigravity',
+          VERIFY_HOME: homeDir,
+          VERIFY_CREATORFRAMEWORK_ROOT: cfRoot,
+          VERIFY_EXPECT_PRESERVED_CONFIG: '1',
+        });
+        assert.equal(badEnvRes.status, 1);
+        assert.equal(
+          (badEnvRes.stdout + badEnvRes.stderr).includes(secretVal),
+          false,
+          'PROJECT_ENVIRONMENTS 校验报错不得泄露密钥',
+        );
+      }
+      fs.writeFileSync(path.join(claudeMemHome, 'settings.json'), origSettings);
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
     }

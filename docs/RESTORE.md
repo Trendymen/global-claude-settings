@@ -19,7 +19,7 @@ node scripts/install-external-skills.mjs [--only <a,b>] [--force] [--dry-run]
 - `--no-overwrite`：跳过所有已存在目标（受控 JSON 合并目标也不读取、不改写；遗留 `codex-migrated/skills/` 同样跳过并打印重复加载提示）。
 - `--status`：只读差异诊断，零写入、零备份、零网络；与 `--pull-from-home`、`--dry-run`、`--no-overwrite`、`--creatorframework-path` 互斥。
 
-退出码约定：
+`install.mjs` 退出码约定（`install-external-skills.mjs` 用法错误返回 `2`，清单异常或安装失败返回 `1`）：
 - `0`：执行成功（含 `--help`、`--dry-run`、`--status`）。
 - `2`：参数用法错误（缺值、重复、互斥组合、相对路径、非 `darwin`/`win32` 平台），零探测、零写入。
 - `3`：配置校验或迁移冲突（目标/本机 JSON 损坏、结构冲突、或遗留 `codex-migrated/skills/` 混入真实文件/非预期软链），在任何备份或写入之前中止。
@@ -105,7 +105,7 @@ Windows 下自动使用 `npx.cmd`（`shell: true`），所有 `source`、`skill`
 node install.mjs --status
 ```
 
-`--status` 会逐项列出 `in-sync` / `repo-only` / `home-only` / `diff`（5 份受控 JSON 仅比对受管键投影，不误报本机密钥或 `peekaboo`），并附带仓库侧时间（优先 `git:` 提交时间，非 Git 或未提交文件降级为 `file:` mtime）与本机 `file:` mtime，以及遗留软链、11 个外部 skills 和前置依赖状态。
+`--status` 会逐项列出 `in-sync` / `repo-only` / `home-only` / `diff`（5 份受控 JSON 仅比对受管键投影，不误报本机密钥或 `peekaboo`），并附带仓库侧时间（优先 `git:` 提交时间，非 Git 目录或尚无 Git 提交记录的文件降级为 `file:` mtime）与本机 `file:` mtime，以及遗留软链、11 个外部 skills 和前置依赖状态。
 
 确认方向后再执行同步：
 - 本机较新且属于可自动回拉项：`node install.mjs --pull-from-home`（或 `npm run pull:codex` / `npm run pull:antigravity`）。`--pull-from-home` 自动将路径还原为 `{{HOME}}` / `{{NODE_BIN}}` / `{{BUN_BIN}}`，且只提取 `hooks.json` 的 `"claude-mem"` 与 `mcp_config.json` 的 `mcpServers["claude-mem"]`。
