@@ -204,6 +204,16 @@ test('VERIFY_TARGET=antigravity（无需 CODEX_HOME）与 VERIFY_TARGET=all 覆�
       );
       const ok = runVerify({ VERIFY_TARGET: 'antigravity', VERIFY_HOME: homeDir });
       assert.equal(ok.status, 0, ok.stderr);
+      const freshSettings = JSON.parse(
+        fs.readFileSync(path.join(homeDir, '.claude-mem', 'settings.json'), 'utf8'),
+      );
+      assert.deepEqual(JSON.parse(freshSettings.CLAUDE_MEM_PROJECT_ENVIRONMENTS), [
+        {
+          name: 'general',
+          patterns: ['~/.claude-mem/workspaces/general/**'],
+          inherit: ['personal'],
+        },
+      ]);
 
       // 空机出现非受管目录 agent-tools/ -> 拦截失败
       const agPluginDir = path.join(homeDir, '.gemini', 'config', 'plugins', 'codex-migrated');
@@ -401,29 +411,105 @@ test('VERIFY_TARGET=antigravity（无需 CODEX_HOME）与 VERIFY_TARGET=all 覆�
       assert.equal(leakedDrift.status, 1);
       assert.equal((leakedDrift.stdout + leakedDrift.stderr).includes(secretVal), false, '漂移报错不得泄露密钥');
 
-      // (d) CLAUDE_MEM_PROJECT_ENVIRONMENTS 兼容 plain object 与 array 形态
-      for (const compatValue of [{ demo: '/tmp/demo' }, [{ name: 'demo', patterns: ['**/demo/**'] }]]) {
-        fs.writeFileSync(
-          path.join(claudeMemHome, 'settings.json'),
-          JSON.stringify({ ...baseSettings, CLAUDE_MEM_PROJECT_ENVIRONMENTS: compatValue }, null, 2),
-        );
-        const compatRes = runVerify({
-          VERIFY_TARGET: 'antigravity',
-          VERIFY_HOME: homeDir,
-          VERIFY_CREATORFRAMEWORK_ROOT: cfRoot,
-          VERIFY_EXPECT_PRESERVED_CONFIG: '1',
-        });
-        assert.equal(compatRes.status, 0, compatRes.stderr);
-      }
+      // (d) CLAUDE_MEM_PROJECT_ENVIRONMENTS 必须为合法 JSON 字符串数组且含 general（保留态需含业务项，非保留态允许仅含 general）
+      const validGeneralEntry = {
+        name: 'general',
+        patterns: ['~/.claude-mem/workspaces/general/**'],
+        inherit: ['personal'],
+      };
+      const validDemoEntry = {
+        name: 'demo',
+        patterns: ['**/demo/**'],
+        inherit: ['personal'],
+      };
+      fs.writeFileSync(
+        path.join(claudeMemHome, 'settings.json'),
+        JSON.stringify(
+          {
+            ...baseSettings,
+            CLAUDE_MEM_PROJECT_ENVIRONMENTS: JSON.stringify([validDemoEntry, validGeneralEntry]),
+          },
+          null,
+          2,
+        ),
+      );
+      const validPreservedRes = runVerify({
+        VERIFY_TARGET: 'antigravity',
+        VERIFY_HOME: homeDir,
+        VERIFY_CREATORFRAMEWORK_ROOT: cfRoot,
+        VERIFY_EXPECT_PRESERVED_CONFIG: '1',
+      });
+      assert.equal(validPreservedRes.status, 0, validPreservedRes.stderr);
 
-      // (e) CLAUDE_MEM_PROJECT_ENVIRONMENTS 缺失、空白串或空容器时必须拦截且不得泄露密钥
+      // 保留态缺少业务条目（仅含 general）必须拦截且不泄露密钥
+      fs.writeFileSync(
+        path.join(claudeMemHome, 'settings.json'),
+        JSON.stringify(
+          {
+            ...baseSettings,
+            CLAUDE_MEM_PROJECT_ENVIRONMENTS: JSON.stringify([validGeneralEntry]),
+          },
+          null,
+          2,
+        ),
+      );
+      const missingBizRes = runVerify({
+        VERIFY_TARGET: 'antigravity',
+        VERIFY_HOME: homeDir,
+        VERIFY_CREATORFRAMEWORK_ROOT: cfRoot,
+        VERIFY_EXPECT_PRESERVED_CONFIG: '1',
+      });
+      assert.equal(missingBizRes.status, 1);
+      assert.equal((missingBizRes.stdout + missingBizRes.stderr).includes(secretVal), false);
+
+      // (e) CLAUDE_MEM_PROJECT_ENVIRONMENTS 缺失、空白串、plain object、原始数组、缺 general 或重复 general 时必须拦截且不得泄露密钥或业务项
+      const bizSecretName = 'secretBizRepoName';
       const withoutProjectEnvs = { ...baseSettings };
       delete withoutProjectEnvs.CLAUDE_MEM_PROJECT_ENVIRONMENTS;
       for (const invalidSettings of [
         withoutProjectEnvs,
         { ...baseSettings, CLAUDE_MEM_PROJECT_ENVIRONMENTS: '   ' },
-        { ...baseSettings, CLAUDE_MEM_PROJECT_ENVIRONMENTS: {} },
-        { ...baseSettings, CLAUDE_MEM_PROJECT_ENVIRONMENTS: [] },
+        { ...baseSettings, CLAUDE_MEM_PROJECT_ENVIRONMENTS: `[broken "${bizSecretName}"` },
+        { ...baseSettings, CLAUDE_MEM_PROJECT_ENVIRONMENTS: { [bizSecretName]: '/tmp/demo' } },
+        { ...baseSettings, CLAUDE_MEM_PROJECT_ENVIRONMENTS: JSON.stringify({ [bizSecretName]: '/tmp/demo' }) },
+        {
+          ...baseSettings,
+          CLAUDE_MEM_PROJECT_ENVIRONMENTS: [
+            { name: bizSecretName, patterns: ['**/demo/**'], inherit: ['personal'] },
+            validGeneralEntry,
+          ],
+        },
+        { ...baseSettings, CLAUDE_MEM_PROJECT_ENVIRONMENTS: JSON.stringify([null]) },
+        { ...baseSettings, CLAUDE_MEM_PROJECT_ENVIRONMENTS: JSON.stringify({}) },
+        { ...baseSettings, CLAUDE_MEM_PROJECT_ENVIRONMENTS: JSON.stringify([]) },
+        {
+          ...baseSettings,
+          CLAUDE_MEM_PROJECT_ENVIRONMENTS: JSON.stringify([
+            { name: bizSecretName, patterns: ['**/demo/**'], inherit: ['personal'] },
+          ]),
+        },
+        {
+          ...baseSettings,
+          CLAUDE_MEM_PROJECT_ENVIRONMENTS: JSON.stringify([
+            { name: bizSecretName, patterns: ['**/demo/**'], inherit: ['personal'] },
+            validGeneralEntry,
+            validGeneralEntry,
+          ]),
+        },
+        {
+          ...baseSettings,
+          CLAUDE_MEM_PROJECT_ENVIRONMENTS: JSON.stringify([
+            { name: bizSecretName, patterns: ['**/demo/**'], inherit: ['personal'] },
+            { name: 'general', patterns: [], inherit: ['personal'] },
+          ]),
+        },
+        {
+          ...baseSettings,
+          CLAUDE_MEM_PROJECT_ENVIRONMENTS: JSON.stringify([
+            { name: bizSecretName, patterns: ['**/demo/**'], inherit: ['personal'] },
+            { name: 'general', patterns: ['~/.claude-mem/workspaces/general/**'], inherit: [] },
+          ]),
+        },
       ]) {
         fs.writeFileSync(path.join(claudeMemHome, 'settings.json'), JSON.stringify(invalidSettings, null, 2));
         const badEnvRes = runVerify({
@@ -433,13 +519,68 @@ test('VERIFY_TARGET=antigravity（无需 CODEX_HOME）与 VERIFY_TARGET=all 覆�
           VERIFY_EXPECT_PRESERVED_CONFIG: '1',
         });
         assert.equal(badEnvRes.status, 1);
-        assert.equal(
-          (badEnvRes.stdout + badEnvRes.stderr).includes(secretVal),
-          false,
-          'PROJECT_ENVIRONMENTS 校验报错不得泄露密钥',
-        );
+        const combinedOut = badEnvRes.stdout + badEnvRes.stderr;
+        assert.equal(combinedOut.includes(secretVal), false, 'PROJECT_ENVIRONMENTS 校验报错不得泄露密钥');
+        assert.equal(combinedOut.includes(bizSecretName), false, 'PROJECT_ENVIRONMENTS 校验报错不得泄露业务项目名');
       }
       fs.writeFileSync(path.join(claudeMemHome, 'settings.json'), origSettings);
+
+      // (f) 新增受管脚本、prompt.md 与锚点文件缺失、残留占位符或 hooks.json 缺 wrapper 均被拦截
+      const sidecarDir = path.join(agHome, 'sidecars', 'claude-mem-personal-distill');
+      for (const requiredFile of [
+        path.join(claudeMemHome, 'scripts', 'antigravity-hook-wrapper.mjs'),
+        path.join(claudeMemHome, 'workspaces', 'general', '.claude-mem-project'),
+        path.join(sidecarDir, 'prompt.md'),
+        path.join(sidecarDir, 'scheduler-lib.mjs'),
+        path.join(sidecarDir, 'scheduler.mjs'),
+      ]) {
+        const savedContent = fs.readFileSync(requiredFile, 'utf8');
+        fs.rmSync(requiredFile);
+        assert.equal(
+          runVerify({
+            VERIFY_TARGET: 'antigravity',
+            VERIFY_HOME: homeDir,
+            VERIFY_CREATORFRAMEWORK_ROOT: cfRoot,
+            VERIFY_EXPECT_PRESERVED_CONFIG: '1',
+          }).status,
+          1,
+          `缺少 ${requiredFile} 应被拦截`,
+        );
+        fs.writeFileSync(requiredFile, savedContent, 'utf8');
+      }
+
+      const promptFile = path.join(sidecarDir, 'prompt.md');
+      const origPrompt = fs.readFileSync(promptFile, 'utf8');
+      for (const placeholder of ['{{NODE_BIN}}', '{{HOME}}']) {
+        fs.writeFileSync(promptFile, `${origPrompt}\n${placeholder}\n`, 'utf8');
+        assert.equal(
+          runVerify({
+            VERIFY_TARGET: 'antigravity',
+            VERIFY_HOME: homeDir,
+            VERIFY_CREATORFRAMEWORK_ROOT: cfRoot,
+            VERIFY_EXPECT_PRESERVED_CONFIG: '1',
+          }).status,
+          1,
+          `prompt.md 残留 ${placeholder} 应被拦截`,
+        );
+      }
+      fs.writeFileSync(promptFile, origPrompt, 'utf8');
+
+      const origHooks = fs.readFileSync(path.join(agHome, 'hooks.json'), 'utf8');
+      const badHooks = JSON.parse(origHooks);
+      badHooks['claude-mem'].SessionStart[0].command = '"bun" "worker-service.cjs" hook antigravity-cli context';
+      fs.writeFileSync(path.join(agHome, 'hooks.json'), JSON.stringify(badHooks, null, 2));
+      assert.equal(
+        runVerify({
+          VERIFY_TARGET: 'antigravity',
+          VERIFY_HOME: homeDir,
+          VERIFY_CREATORFRAMEWORK_ROOT: cfRoot,
+          VERIFY_EXPECT_PRESERVED_CONFIG: '1',
+        }).status,
+        1,
+        'hooks.json["claude-mem"] 未引用 antigravity-hook-wrapper.mjs 应被拦截',
+      );
+      fs.writeFileSync(path.join(agHome, 'hooks.json'), origHooks, 'utf8');
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
     }

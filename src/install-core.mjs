@@ -5,12 +5,14 @@ import {
   desanitizeAntigravityMcpEntry,
   desanitizeHomeText,
   desanitizeSidecarConfig,
+  desanitizeSidecarPrompt,
   isHomeTextFile,
   renderAntigravityHooksEntry,
   renderAntigravityMcpEntry,
   renderCodexConfig,
   renderHomeText,
   renderSidecarConfig,
+  renderSidecarPrompt,
   toPosixPath,
 } from './placeholders.mjs';
 import {
@@ -403,6 +405,12 @@ function renderFileByMode(entry, sourceRaw, intent) {
       });
       return serializeJson(rendered);
     }
+    case 'sidecar-prompt':
+      return renderSidecarPrompt(sourceRaw, {
+        homeDir: intent.homeDir,
+        nodeBin: intent.runtimeBins.nodeBin,
+        platform: intent.platform,
+      });
     case 'none':
     case undefined:
       return sourceRaw;
@@ -427,6 +435,15 @@ function desanitizeFileByMode(entry, sourceRaw, intent) {
       });
       return { missingKey: false, content: serializeJson(desanitized) };
     }
+    case 'sidecar-prompt':
+      return {
+        missingKey: false,
+        content: desanitizeSidecarPrompt(sourceRaw, {
+          homeDir: intent.homeDir,
+          nodeBin: intent.runtimeBins.nodeBin,
+          platform: intent.platform,
+        }),
+      };
     case 'antigravity-hooks': {
       const parsed = parseJsonObject(sourceRaw, entry.source);
       const entryKey = entry.mergeSpec?.entryKey ?? 'claude-mem';
@@ -483,7 +500,10 @@ function runControlledJsonMerge(entry, existingRaw, repoRaw, intent) {
 
   if (spec.type === 'flat-whitelisted-keys') {
     const templateObj = parseJsonObject(repoRaw, entry.repoPath ?? entry.source);
-    return mergeFlatWhitelistedKeys(existingRaw, templateObj, spec.managedKeys, { filePath });
+    return mergeFlatWhitelistedKeys(existingRaw, templateObj, spec.managedKeys, {
+      filePath,
+      requiredProjectEnvironments: spec.requiredProjectEnvironments,
+    });
   }
 
   if (spec.type === 'skills-json') {
@@ -504,6 +524,7 @@ function runControlledJsonMerge(entry, existingRaw, repoRaw, intent) {
       }
       renderedValue = renderAntigravityHooksEntry(rawEntry, {
         homeDir: intent.homeDir,
+        nodeBin: intent.runtimeBins.nodeBin,
         bunBin: intent.runtimeBins.bunBin,
         platform: intent.platform,
       });
@@ -975,6 +996,7 @@ export function resolveStatusReport(intent, statusState = {}) {
         const templateObj = parseJsonObject(repoInfo.raw, entry.repoPath);
         const drift = diagnoseWhitelistedDrift(homeInfo.raw, templateObj, entry.mergeSpec, {
           filePath: entry.homePath,
+          includeRequiredProjectEnvironments: entry.mergeSpec.type === 'flat-whitelisted-keys',
         });
         changedKeys = drift.changedKeys;
         unknownKeys = drift.unknownKeys;

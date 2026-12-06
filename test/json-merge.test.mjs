@@ -533,3 +533,558 @@ test('diagnoseWhitelistedDrift 覆盖无漂移、缺父节点、结构冲突、�
     assert.throws(fn, (err) => err instanceof ConfigMergeError && err.exitCode === 3);
   }
 });
+
+test('mergeFlatWhitelistedKeys 按项幂等合并 CLAUDE_MEM_PROJECT_ENVIRONMENTS 并保留自定义内容与格式', () => {
+  const templateObj = { CLAUDE_MEM_PROVIDER: 'gemini' };
+  const managedKeys = ['CLAUDE_MEM_PROVIDER'];
+  const requiredGeneral = Object.freeze({
+    name: 'general',
+    patterns: Object.freeze(['~/.claude-mem/workspaces/general/**']),
+    inherit: Object.freeze(['personal']),
+  });
+  const requiredProjectEnvironments = Object.freeze([requiredGeneral]);
+
+  // 1. 空机 / 缺失键 / 空白字符串：写入 JSON.stringify([general])
+  const fresh = mergeFlatWhitelistedKeys(undefined, templateObj, managedKeys, {
+    filePath: '/tmp/settings.json',
+    requiredProjectEnvironments,
+  });
+  assert.equal(fresh.changed, true);
+  assert.deepEqual(fresh.changedKeys, ['CLAUDE_MEM_PROVIDER', 'CLAUDE_MEM_PROJECT_ENVIRONMENTS']);
+  assert.equal(
+    JSON.parse(fresh.content).CLAUDE_MEM_PROJECT_ENVIRONMENTS,
+    JSON.stringify([requiredGeneral]),
+  );
+
+  for (const existingCase of [
+    { CLAUDE_MEM_PROVIDER: 'gemini' },
+    { CLAUDE_MEM_PROVIDER: 'gemini', CLAUDE_MEM_PROJECT_ENVIRONMENTS: '' },
+    { CLAUDE_MEM_PROVIDER: 'gemini', CLAUDE_MEM_PROJECT_ENVIRONMENTS: '   \n\t  ' },
+    { CLAUDE_MEM_PROVIDER: 'gemini', CLAUDE_MEM_PROJECT_ENVIRONMENTS: '[]' },
+  ]) {
+    const merged = mergeFlatWhitelistedKeys(JSON.stringify(existingCase), templateObj, managedKeys, {
+      filePath: '/tmp/settings.json',
+      requiredProjectEnvironments,
+    });
+    assert.equal(merged.changed, true);
+    assert.deepEqual(merged.changedKeys, ['CLAUDE_MEM_PROJECT_ENVIRONMENTS']);
+    assert.equal(
+      JSON.parse(merged.content).CLAUDE_MEM_PROJECT_ENVIRONMENTS,
+      JSON.stringify([requiredGeneral]),
+    );
+
+    const secondPass = mergeFlatWhitelistedKeys(merged.content, templateObj, managedKeys, {
+      filePath: '/tmp/settings.json',
+      requiredProjectEnvironments,
+    });
+    assert.equal(secondPass.changed, false);
+    assert.deepEqual(secondPass.changedKeys, []);
+    assert.equal(secondPass.content, merged.content);
+  }
+
+  // 2. 老机已有业务项目 JSON 字符串数组：原样保留并追加 general，同时保留 API Key / Device ID
+  const bizEntry = { name: 'projA', patterns: ['**/projA/**'], inherit: ['personal'] };
+  const withBiz = mergeFlatWhitelistedKeys(
+    JSON.stringify({
+      CLAUDE_MEM_PROVIDER: 'gemini',
+      CLAUDE_MEM_GEMINI_API_KEY: 'secret-key-do-not-touch',
+      CLAUDE_MEM_CLOUD_SYNC_DEVICE_ID: 'device-uuid-999',
+      CLAUDE_MEM_PROJECT_ENVIRONMENTS: JSON.stringify([bizEntry]),
+    }),
+    templateObj,
+    managedKeys,
+    { filePath: '/tmp/settings.json', requiredProjectEnvironments },
+  );
+  assert.equal(withBiz.changed, true);
+  assert.deepEqual(withBiz.changedKeys, ['CLAUDE_MEM_PROJECT_ENVIRONMENTS']);
+  const withBizParsed = JSON.parse(withBiz.content);
+  assert.equal(withBizParsed.CLAUDE_MEM_GEMINI_API_KEY, 'secret-key-do-not-touch');
+  assert.equal(withBizParsed.CLAUDE_MEM_CLOUD_SYNC_DEVICE_ID, 'device-uuid-999');
+  assert.equal(typeof withBizParsed.CLAUDE_MEM_PROJECT_ENVIRONMENTS, 'string');
+  assert.deepEqual(JSON.parse(withBizParsed.CLAUDE_MEM_PROJECT_ENVIRONMENTS), [bizEntry, requiredGeneral]);
+
+  // 3. 老机已有含自定义缩进/换行的合法 JSON 字符串且已包含完整 general：原字符串逐字符不变
+  const customFormatted = [
+    '[',
+    '    {',
+    '        "name": "projA",',
+    '        "patterns": ["**/projA/**"],',
+    '        "inherit": ["personal"]',
+    '    },',
+    '    {',
+    '        "inherit": ["personal", "team"],',
+    '        "name": "general",',
+    '        "patterns": ["~/extra/**", "~/.claude-mem/workspaces/general/**"]',
+    '    }',
+    ']',
+  ].join('\n');
+  const unchangedCustom = mergeFlatWhitelistedKeys(
+    JSON.stringify({
+      CLAUDE_MEM_PROVIDER: 'gemini',
+      CLAUDE_MEM_PROJECT_ENVIRONMENTS: customFormatted,
+    }),
+    templateObj,
+    managedKeys,
+    { filePath: '/tmp/settings.json', requiredProjectEnvironments },
+  );
+  assert.equal(unchangedCustom.changed, false);
+  assert.deepEqual(unchangedCustom.changedKeys, []);
+  assert.equal(JSON.parse(unchangedCustom.content).CLAUDE_MEM_PROJECT_ENVIRONMENTS, customFormatted);
+
+  // 即使其他受管键变化，就位的自定义格式字符串也不得被重写
+  const otherKeyChanged = mergeFlatWhitelistedKeys(
+    JSON.stringify({
+      CLAUDE_MEM_PROVIDER: 'openai',
+      CLAUDE_MEM_PROJECT_ENVIRONMENTS: customFormatted,
+    }),
+    templateObj,
+    managedKeys,
+    { filePath: '/tmp/settings.json', requiredProjectEnvironments },
+  );
+  assert.equal(otherKeyChanged.changed, true);
+  assert.deepEqual(otherKeyChanged.changedKeys, ['CLAUDE_MEM_PROVIDER']);
+  assert.equal(JSON.parse(otherKeyChanged.content).CLAUDE_MEM_PROJECT_ENVIRONMENTS, customFormatted);
+
+  // 4. 已有 general 但缺少 patterns/inherit 字段或缺少必需项：保留原自定义字段与已有项并补齐缺失项
+  const partialCases = [
+    {
+      input: [bizEntry, { name: 'general', customFlag: true }],
+      expectedGeneral: {
+        name: 'general',
+        customFlag: true,
+        patterns: ['~/.claude-mem/workspaces/general/**'],
+        inherit: ['personal'],
+      },
+    },
+    {
+      input: [bizEntry, { name: 'general', patterns: ['~/custom/**'] }],
+      expectedGeneral: {
+        name: 'general',
+        patterns: ['~/custom/**', '~/.claude-mem/workspaces/general/**'],
+        inherit: ['personal'],
+      },
+    },
+    {
+      input: [
+        bizEntry,
+        {
+          name: 'general',
+          patterns: ['~/.claude-mem/workspaces/general/**'],
+          inherit: ['team'],
+        },
+      ],
+      expectedGeneral: {
+        name: 'general',
+        patterns: ['~/.claude-mem/workspaces/general/**'],
+        inherit: ['team', 'personal'],
+      },
+    },
+  ];
+  for (const { input, expectedGeneral } of partialCases) {
+    const mergedPartial = mergeFlatWhitelistedKeys(
+      JSON.stringify({
+        CLAUDE_MEM_PROVIDER: 'gemini',
+        CLAUDE_MEM_PROJECT_ENVIRONMENTS: JSON.stringify(input),
+      }),
+      templateObj,
+      managedKeys,
+      { filePath: '/tmp/settings.json', requiredProjectEnvironments },
+    );
+    assert.equal(mergedPartial.changed, true);
+    assert.deepEqual(mergedPartial.changedKeys, ['CLAUDE_MEM_PROJECT_ENVIRONMENTS']);
+    assert.deepEqual(
+      JSON.parse(JSON.parse(mergedPartial.content).CLAUDE_MEM_PROJECT_ENVIRONMENTS),
+      [bizEntry, expectedGeneral],
+    );
+  }
+
+  // 5. 老机原值为原始 JS 数组（无论是否已有 general）：兼容合并并规范化写回为 JSON 字符串
+  for (const rawArray of [[bizEntry], [bizEntry, requiredGeneral]]) {
+    const fromArray = mergeFlatWhitelistedKeys(
+      JSON.stringify({
+        CLAUDE_MEM_PROVIDER: 'gemini',
+        CLAUDE_MEM_PROJECT_ENVIRONMENTS: rawArray,
+      }),
+      templateObj,
+      managedKeys,
+      { filePath: '/tmp/settings.json', requiredProjectEnvironments },
+    );
+    assert.equal(fromArray.changed, true);
+    assert.deepEqual(fromArray.changedKeys, ['CLAUDE_MEM_PROJECT_ENVIRONMENTS']);
+    const parsedFromArray = JSON.parse(fromArray.content);
+    assert.equal(typeof parsedFromArray.CLAUDE_MEM_PROJECT_ENVIRONMENTS, 'string');
+    assert.deepEqual(JSON.parse(parsedFromArray.CLAUDE_MEM_PROJECT_ENVIRONMENTS), [bizEntry, requiredGeneral]);
+  }
+
+  // 6. 可变模板输入不被原地修改；空数组 requiredProjectEnvironments 保持跳过
+  const mutableRequired = [
+    {
+      name: 'general',
+      patterns: ['~/.claude-mem/workspaces/general/**'],
+      inherit: ['personal'],
+    },
+  ];
+  const snapshotBefore = structuredClone(mutableRequired);
+  const appendedFromMutable = mergeFlatWhitelistedKeys(undefined, templateObj, managedKeys, {
+    filePath: '/tmp/settings.json',
+    requiredProjectEnvironments: mutableRequired,
+  });
+  assert.equal(appendedFromMutable.changed, true);
+  assert.deepEqual(mutableRequired, snapshotBefore);
+
+  const emptyRequired = mergeFlatWhitelistedKeys(undefined, templateObj, managedKeys, {
+    filePath: '/tmp/settings.json',
+    requiredProjectEnvironments: [],
+  });
+  assert.deepEqual(emptyRequired.changedKeys, ['CLAUDE_MEM_PROVIDER']);
+  assert.equal(Object.hasOwn(JSON.parse(emptyRequired.content), 'CLAUDE_MEM_PROJECT_ENVIRONMENTS'), false);
+
+  // 7. 省略 patterns 或 inherit 的 required 条目：首次写入后二次合并与诊断均 100% 幂等
+  for (const partialRequired of [
+    [{ name: 'envOnlyPatterns', patterns: ['~/only-patterns/**'] }],
+    [{ name: 'envOnlyInherit', inherit: ['personal'] }],
+  ]) {
+    const first = mergeFlatWhitelistedKeys(undefined, templateObj, managedKeys, {
+      filePath: '/tmp/settings.json',
+      requiredProjectEnvironments: partialRequired,
+    });
+    assert.equal(first.changed, true);
+    const second = mergeFlatWhitelistedKeys(first.content, templateObj, managedKeys, {
+      filePath: '/tmp/settings.json',
+      requiredProjectEnvironments: partialRequired,
+    });
+    assert.equal(second.changed, false);
+    assert.deepEqual(second.changedKeys, []);
+    assert.equal(second.content, first.content);
+
+    const drift = diagnoseWhitelistedDrift(
+      first.content,
+      templateObj,
+      {
+        mode: 'flat',
+        managedKeys,
+        excludedKeys: ['CLAUDE_MEM_PROJECT_ENVIRONMENTS'],
+        requiredProjectEnvironments: partialRequired,
+      },
+      { filePath: '/tmp/settings.json', includeRequiredProjectEnvironments: true },
+    );
+    assert.deepEqual(drift, { differs: false, changedKeys: [], unknownKeys: [] });
+  }
+
+  // 8. 多条 requiredProjectEnvironments 顺序追加与同名叠加均幂等
+  const multiOrdered = [
+    { name: 'envA', patterns: ['~/a/**'], inherit: ['personal'] },
+    { name: 'envB', patterns: ['~/b/**'], inherit: ['shared'] },
+  ];
+  const mergedOrdered = mergeFlatWhitelistedKeys(
+    JSON.stringify({
+      CLAUDE_MEM_PROVIDER: 'gemini',
+      CLAUDE_MEM_PROJECT_ENVIRONMENTS: JSON.stringify([bizEntry]),
+    }),
+    templateObj,
+    managedKeys,
+    { filePath: '/tmp/settings.json', requiredProjectEnvironments: multiOrdered },
+  );
+  assert.equal(mergedOrdered.changed, true);
+  assert.deepEqual(
+    JSON.parse(JSON.parse(mergedOrdered.content).CLAUDE_MEM_PROJECT_ENVIRONMENTS),
+    [bizEntry, ...multiOrdered],
+  );
+  assert.equal(
+    mergeFlatWhitelistedKeys(mergedOrdered.content, templateObj, managedKeys, {
+      filePath: '/tmp/settings.json',
+      requiredProjectEnvironments: multiOrdered,
+    }).changed,
+    false,
+  );
+
+  const sameNameStacked = [
+    { name: 'general', patterns: ['~/p1/**'], inherit: ['personal'] },
+    { name: 'general', patterns: ['~/p2/**'], inherit: ['team'] },
+  ];
+  const mergedStacked = mergeFlatWhitelistedKeys(undefined, templateObj, managedKeys, {
+    filePath: '/tmp/settings.json',
+    requiredProjectEnvironments: sameNameStacked,
+  });
+  assert.equal(mergedStacked.changed, true);
+  assert.deepEqual(JSON.parse(JSON.parse(mergedStacked.content).CLAUDE_MEM_PROJECT_ENVIRONMENTS), [
+    { name: 'general', patterns: ['~/p1/**', '~/p2/**'], inherit: ['personal', 'team'] },
+  ]);
+  assert.equal(
+    mergeFlatWhitelistedKeys(mergedStacked.content, templateObj, managedKeys, {
+      filePath: '/tmp/settings.json',
+      requiredProjectEnvironments: sameNameStacked,
+    }).changed,
+    false,
+  );
+});
+
+test('mergeFlatWhitelistedKeys 拦截非法 CLAUDE_MEM_PROJECT_ENVIRONMENTS 且不回显原始值或密钥', () => {
+  const templateObj = { CLAUDE_MEM_PROVIDER: 'gemini' };
+  const managedKeys = ['CLAUDE_MEM_PROVIDER'];
+  const requiredProjectEnvironments = [
+    {
+      name: 'general',
+      patterns: ['~/.claude-mem/workspaces/general/**'],
+      inherit: ['personal'],
+    },
+  ];
+
+  const invalidValues = [
+    '[broken "secret-repo-token"',
+    '{"projA":{"token":"secret-repo-token"}}',
+    '123',
+    'null',
+    '"secret-repo-token"',
+    { projA: { token: 'secret-repo-token' } },
+    42,
+    true,
+    null,
+    JSON.stringify([null]),
+    JSON.stringify(['secret-repo-token']),
+    JSON.stringify([123]),
+    JSON.stringify([['secret-repo-token']]),
+    JSON.stringify([
+      { name: 'projA', patterns: ['**/secret-repo-token/**'], inherit: ['personal'] },
+      { name: 'general', patterns: ['~/.claude-mem/workspaces/general/**'], inherit: ['personal'] },
+      { name: 'general', patterns: ['~/dup/**'], inherit: ['secret-repo-token'] },
+    ]),
+    JSON.stringify([{ name: 'general', patterns: 'secret-repo-token', inherit: ['personal'] }]),
+    JSON.stringify([{ name: 'general', patterns: null, inherit: ['personal'] }]),
+    JSON.stringify([{ name: 'general', patterns: {}, inherit: ['personal'] }]),
+    JSON.stringify([{ name: 'general', patterns: ['~/.claude-mem/workspaces/general/**'], inherit: 'secret-repo-token' }]),
+    JSON.stringify([{ name: 'general', patterns: ['~/.claude-mem/workspaces/general/**'], inherit: null }]),
+    JSON.stringify([{ name: 'general', patterns: ['~/.claude-mem/workspaces/general/**'], inherit: 123 }]),
+    JSON.stringify([{ name: 'general', inherit: 'secret-repo-token' }]),
+  ];
+
+  for (const invalidEnv of invalidValues) {
+    assert.throws(
+      () =>
+        mergeFlatWhitelistedKeys(
+          JSON.stringify({
+            CLAUDE_MEM_PROVIDER: 'gemini',
+            CLAUDE_MEM_GEMINI_API_KEY: 'super-secret-api-key',
+            CLAUDE_MEM_PROJECT_ENVIRONMENTS: invalidEnv,
+          }),
+          templateObj,
+          managedKeys,
+          { filePath: '/tmp/settings.json', requiredProjectEnvironments },
+        ),
+      (err) => {
+        assert.equal(err instanceof ConfigMergeError, true);
+        assert.equal(err.exitCode, 3);
+        assert.match(err.message, /\/tmp\/settings\.json/);
+        assert.doesNotMatch(err.message, /secret-repo-token|super-secret-api-key|projA/);
+        return true;
+      },
+    );
+  }
+
+  for (const badRequired of [
+    'not-array',
+    [null],
+    ['str'],
+    [123],
+    [[]],
+    [{ name: '' }],
+    [{ name: '   \t\n ' }],
+    [{ name: 'general', patterns: 'not-array' }],
+    [{ name: 'general', inherit: 'not-array' }],
+  ]) {
+    assert.throws(
+      () =>
+        mergeFlatWhitelistedKeys('{}', templateObj, managedKeys, {
+          filePath: '/tmp/settings.json',
+          requiredProjectEnvironments: badRequired,
+        }),
+      (err) => err instanceof ConfigMergeError && err.exitCode === 3,
+    );
+  }
+
+  // managedKeys 与 requiredProjectEnvironments 键冲突拦截（且不泄密）
+  assert.throws(
+    () =>
+      mergeFlatWhitelistedKeys(
+        JSON.stringify({ CLAUDE_MEM_GEMINI_API_KEY: 'super-secret-api-key' }),
+        { ...templateObj, CLAUDE_MEM_PROJECT_ENVIRONMENTS: '[]' },
+        [...managedKeys, 'CLAUDE_MEM_PROJECT_ENVIRONMENTS'],
+        { filePath: '/tmp/settings.json', requiredProjectEnvironments },
+      ),
+    (err) => {
+      assert.equal(err instanceof ConfigMergeError, true);
+      assert.equal(err.exitCode, 3);
+      assert.doesNotMatch(err.message, /super-secret-api-key/);
+      return true;
+    },
+  );
+});
+
+test('diagnoseWhitelistedDrift 按 includeRequiredProjectEnvironments 区分双口径并拦截异常而不泄密', () => {
+  const templateObj = { CLAUDE_MEM_PROVIDER: 'gemini' };
+  const requiredProjectEnvironments = Object.freeze([
+    Object.freeze({
+      name: 'general',
+      patterns: Object.freeze(['~/.claude-mem/workspaces/general/**']),
+      inherit: Object.freeze(['personal']),
+    }),
+  ]);
+  const spec = {
+    mode: 'flat',
+    managedKeys: ['CLAUDE_MEM_PROVIDER'],
+    excludedKeys: ['CLAUDE_MEM_GEMINI_API_KEY', 'CLAUDE_MEM_CLOUD_SYNC_DEVICE_ID', 'CLAUDE_MEM_PROJECT_ENVIRONMENTS'],
+    requiredProjectEnvironments,
+  };
+
+  // 默认与显式 false：不报告缺失 general，也不检视该键中的遗留/非法结构
+  for (const rawSettings of [
+    { CLAUDE_MEM_PROVIDER: 'gemini' },
+    { CLAUDE_MEM_PROVIDER: 'gemini', CLAUDE_MEM_PROJECT_ENVIRONMENTS: '[{"name":"projA"}]' },
+    { CLAUDE_MEM_PROVIDER: 'gemini', CLAUDE_MEM_PROJECT_ENVIRONMENTS: { projA: { token: 'secret-val' } } },
+    { CLAUDE_MEM_PROVIDER: 'gemini', CLAUDE_MEM_PROJECT_ENVIRONMENTS: '[broken-json' },
+  ]) {
+    const defaultDrift = diagnoseWhitelistedDrift(JSON.stringify(rawSettings), templateObj, spec, {
+      filePath: '/tmp/settings.json',
+    });
+    assert.deepEqual(defaultDrift, { differs: false, changedKeys: [], unknownKeys: [] });
+
+    const falseDrift = diagnoseWhitelistedDrift(JSON.stringify(rawSettings), templateObj, spec, {
+      filePath: '/tmp/settings.json',
+      includeRequiredProjectEnvironments: false,
+    });
+    assert.deepEqual(falseDrift, { differs: false, changedKeys: [], unknownKeys: [] });
+  }
+
+  // includeRequiredProjectEnvironments: true -> 缺失 general / 缺少必需项 / 原值为 JS 数组时仅记入键名
+  const driftCases = [
+    { CLAUDE_MEM_PROVIDER: 'gemini' },
+    {
+      CLAUDE_MEM_PROVIDER: 'gemini',
+      CLAUDE_MEM_PROJECT_ENVIRONMENTS: JSON.stringify([
+        { name: 'projA', patterns: ['**/secret-projA/**'], inherit: ['personal'] },
+      ]),
+    },
+    {
+      CLAUDE_MEM_PROVIDER: 'gemini',
+      CLAUDE_MEM_PROJECT_ENVIRONMENTS: JSON.stringify([{ name: 'general', patterns: ['~/secret-custom/**'] }]),
+    },
+    {
+      CLAUDE_MEM_PROVIDER: 'gemini',
+      CLAUDE_MEM_PROJECT_ENVIRONMENTS: JSON.stringify([
+        { name: 'general', patterns: ['~/.claude-mem/workspaces/general/**'] },
+      ]),
+    },
+    {
+      CLAUDE_MEM_PROVIDER: 'gemini',
+      CLAUDE_MEM_PROJECT_ENVIRONMENTS: [
+        { name: 'projA', patterns: ['**/secret-projA/**'], inherit: ['personal'] },
+        { name: 'general', patterns: ['~/.claude-mem/workspaces/general/**'], inherit: ['personal'] },
+      ],
+    },
+  ];
+  for (const settingsObj of driftCases) {
+    const drift = diagnoseWhitelistedDrift(JSON.stringify(settingsObj), templateObj, spec, {
+      filePath: '/tmp/settings.json',
+      includeRequiredProjectEnvironments: true,
+    });
+    assert.deepEqual(drift, {
+      differs: true,
+      changedKeys: ['CLAUDE_MEM_PROJECT_ENVIRONMENTS'],
+      unknownKeys: [],
+    });
+    assert.doesNotMatch(JSON.stringify(drift), /secret-projA|secret-custom|projA/);
+  }
+
+  // 就位合法 JSON 字符串时（含自定义格式与额外业务项目）返回 differs: false
+  const ready = diagnoseWhitelistedDrift(
+    JSON.stringify({
+      CLAUDE_MEM_PROVIDER: 'gemini',
+      CLAUDE_MEM_GEMINI_API_KEY: 'super-secret-api-key',
+      CLAUDE_MEM_PROJECT_ENVIRONMENTS: '[\n  {"name":"projA"},\n  {"name":"general","patterns":["~/.claude-mem/workspaces/general/**"],"inherit":["personal"]}\n]',
+    }),
+    templateObj,
+    spec,
+    { filePath: '/tmp/settings.json', includeRequiredProjectEnvironments: true },
+  );
+  assert.deepEqual(ready, { differs: false, changedKeys: [], unknownKeys: [] });
+
+  // includeRequiredProjectEnvironments: true 下遇非法值抛出 ConfigMergeError 且不泄密
+  for (const invalidEnv of [
+    '[broken "secret-val"',
+    { projA: { token: 'secret-val' } },
+    JSON.stringify([{ name: 'general' }, { name: 'general' }]),
+    JSON.stringify([{ name: 'general', patterns: 'secret-val' }]),
+  ]) {
+    assert.throws(
+      () =>
+        diagnoseWhitelistedDrift(
+          JSON.stringify({
+            CLAUDE_MEM_PROVIDER: 'gemini',
+            CLAUDE_MEM_GEMINI_API_KEY: 'super-secret-api-key',
+            CLAUDE_MEM_PROJECT_ENVIRONMENTS: invalidEnv,
+          }),
+          templateObj,
+          spec,
+          { filePath: '/tmp/settings.json', includeRequiredProjectEnvironments: true },
+        ),
+      (err) => {
+        assert.equal(err instanceof ConfigMergeError, true);
+        assert.equal(err.exitCode, 3);
+        assert.doesNotMatch(err.message, /secret-val|super-secret-api-key|projA/);
+        return true;
+      },
+    );
+  }
+
+  const invalidSpec = { ...spec, requiredProjectEnvironments: 'bad-spec' };
+  assert.deepEqual(
+    diagnoseWhitelistedDrift(JSON.stringify({ CLAUDE_MEM_PROVIDER: 'gemini' }), templateObj, invalidSpec, {
+      filePath: '/tmp/settings.json',
+      includeRequiredProjectEnvironments: false,
+    }),
+    { differs: false, changedKeys: [], unknownKeys: [] },
+  );
+  assert.throws(
+    () =>
+      diagnoseWhitelistedDrift(JSON.stringify({ CLAUDE_MEM_PROVIDER: 'gemini' }), templateObj, invalidSpec, {
+        filePath: '/tmp/settings.json',
+        includeRequiredProjectEnvironments: true,
+      }),
+    (err) => err instanceof ConfigMergeError && err.exitCode === 3,
+  );
+
+  // spec.managedKeys 与 requiredProjectEnvironments 冲突校验：true 拦截，false 不触发冲突校验
+  const conflictSpec = {
+    ...spec,
+    managedKeys: ['CLAUDE_MEM_PROVIDER', 'CLAUDE_MEM_PROJECT_ENVIRONMENTS'],
+  };
+  const conflictTemplate = { ...templateObj, CLAUDE_MEM_PROJECT_ENVIRONMENTS: '[]' };
+  assert.throws(
+    () =>
+      diagnoseWhitelistedDrift(
+        JSON.stringify({
+          CLAUDE_MEM_PROVIDER: 'gemini',
+          CLAUDE_MEM_GEMINI_API_KEY: 'super-secret-api-key',
+          CLAUDE_MEM_PROJECT_ENVIRONMENTS: '[]',
+        }),
+        conflictTemplate,
+        conflictSpec,
+        { filePath: '/tmp/settings.json', includeRequiredProjectEnvironments: true },
+      ),
+    (err) => {
+      assert.equal(err instanceof ConfigMergeError, true);
+      assert.equal(err.exitCode, 3);
+      assert.doesNotMatch(err.message, /super-secret-api-key/);
+      return true;
+    },
+  );
+  assert.deepEqual(
+    diagnoseWhitelistedDrift(
+      JSON.stringify({ CLAUDE_MEM_PROVIDER: 'gemini', CLAUDE_MEM_PROJECT_ENVIRONMENTS: '[]' }),
+      conflictTemplate,
+      conflictSpec,
+      { filePath: '/tmp/settings.json', includeRequiredProjectEnvironments: false },
+    ),
+    { differs: false, changedKeys: [], unknownKeys: [] },
+  );
+});

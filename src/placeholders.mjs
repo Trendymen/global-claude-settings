@@ -1,8 +1,11 @@
 import path from 'node:path';
 
+import { ConfigMergeError } from './errors.mjs';
+
 export const HOME_TEXT_EXTENSIONS = new Set(['.md', '.toml', '.yaml', '.yml', '.json', '.txt']);
 
 const WORKER_SCRIPT_SUFFIX = '/.claude/plugins/marketplaces/thedotmack/plugin/scripts/worker-service.cjs';
+const WRAPPER_SCRIPT_SUFFIX = '/.claude-mem/scripts/antigravity-hook-wrapper.mjs';
 const DISTILL_SCRIPT_SUFFIX = '/.claude-mem/scripts/collect-personal-distill.mjs';
 const PATH_RIGHT_BOUNDARY = `[\\\\/"'\\s),;>\`\\]}），。、；：】》”’！？]|$`;
 const TOKEN_RIGHT_BOUNDARY = `["'\\s),;>\`\\]}），。、；：】》”’！？]|$`;
@@ -195,24 +198,35 @@ export function renderAntigravityMcpEntry(templateEntry, { homeDir, nodeBin, pla
   return clone;
 }
 
+function buildFullHomePathRegex(homeDir, platform) {
+  const homePattern = buildFlexiblePathPattern(homeDir);
+  return new RegExp(`^(${homePattern})(?=[\\\\/]|$)`, platform === 'win32' ? 'i' : '');
+}
+
+function desanitizeHomePathOrText(
+  value,
+  { homeDir, platform, fullPathRegex = homeDir ? buildFullHomePathRegex(homeDir, platform) : null },
+) {
+  if (typeof value !== 'string' || !value || !homeDir || !fullPathRegex) return value;
+  const fullMatch = value.match(fullPathRegex);
+  if (fullMatch) {
+    const tail = value.slice(fullMatch[0].length).replaceAll('\\', '/');
+    return `{{HOME}}${tail}`;
+  }
+  return desanitizeHomeText(value, { homeDir, platform });
+}
+
 export function desanitizeAntigravityMcpEntry(homeEntry, { homeDir, platform }) {
   const clone = structuredClone(homeEntry);
-  const homePattern = buildFlexiblePathPattern(homeDir);
-  const fullPathRegex = new RegExp(`^(${homePattern})(?=[\\\\/]|$)`, platform === 'win32' ? 'i' : '');
+  const fullPathRegex = homeDir ? buildFullHomePathRegex(homeDir, platform) : null;
 
   if (typeof clone.command === 'string') {
     clone.command = '{{NODE_BIN}}';
   }
   if (Array.isArray(clone.args)) {
-    clone.args = clone.args.map((arg) => {
-      if (typeof arg !== 'string') return arg;
-      const fullMatch = arg.match(fullPathRegex);
-      if (fullMatch) {
-        const tail = arg.slice(fullMatch[0].length).replaceAll('\\', '/');
-        return `{{HOME}}${tail}`;
-      }
-      return desanitizeHomeText(arg, { homeDir, platform });
-    });
+    clone.args = clone.args.map((arg) =>
+      desanitizeHomePathOrText(arg, { homeDir, platform, fullPathRegex }),
+    );
   }
   return clone;
 }
@@ -238,16 +252,31 @@ function mapHookCommands(entryObj, transformCommand) {
   return clone;
 }
 
-function renderHookCommand(command, { homeDir, bunBin, platform }) {
-  const posixHome = stripTrailingSeparators(toPosixPath(homeDir));
-  const posixBun = stripTrailingSeparators(toPosixPath(bunBin));
+function requirePlaceholderValue(value, placeholder, label) {
+  if (typeof value !== 'string' || value.trim().length === 0) {
+    throw new ConfigMergeError(`渲染 ${placeholder} 缺少非空 ${label}`);
+  }
+  return stripTrailingSeparators(toPosixPath(value));
+}
 
-  return command.replace(/"([^"]+)"|(\{\{BUN_BIN\}\}|\{\{HOME\}\}[^\s"']*)/g, (full, quoted, bare) => {
+function renderHookCommand(command, { homeDir, nodeBin, bunBin, platform } = {}) {
+  const posixHome = command.includes('{{HOME}}')
+    ? requirePlaceholderValue(homeDir, '{{HOME}}', 'homeDir')
+    : '';
+  const posixNode = command.includes('{{NODE_BIN}}')
+    ? requirePlaceholderValue(nodeBin, '{{NODE_BIN}}', 'nodeBin')
+    : '';
+  const posixBun = command.includes('{{BUN_BIN}}')
+    ? requirePlaceholderValue(bunBin, '{{BUN_BIN}}', 'bunBin')
+    : '';
+
+  return command.replace(/"([^"]+)"|(\{\{NODE_BIN\}\}|\{\{BUN_BIN\}\}|\{\{HOME\}\}[^\s"']*)/g, (full, quoted, bare) => {
     const inner = quoted ?? bare;
-    if (!inner.includes('{{BUN_BIN}}') && !inner.includes('{{HOME}}')) {
+    if (!inner.includes('{{NODE_BIN}}') && !inner.includes('{{BUN_BIN}}') && !inner.includes('{{HOME}}')) {
       return full;
     }
-    let replaced = replaceLiteral(inner, '{{BUN_BIN}}', posixBun);
+    let replaced = replaceLiteral(inner, '{{NODE_BIN}}', posixNode);
+    replaced = replaceLiteral(replaced, '{{BUN_BIN}}', posixBun);
     replaced = replaceLiteral(replaced, '{{HOME}}', posixHome);
     const normalized = normalizePlatformPath(platform, replaced);
     return `"${normalized}"`;
@@ -256,11 +285,22 @@ function renderHookCommand(command, { homeDir, bunBin, platform }) {
 
 function desanitizeHookCommand(command, { homeDir, platform }) {
   const homePattern = buildFlexiblePathPattern(homeDir);
-  const suffixPattern = buildFlexiblePathPattern(WORKER_SCRIPT_SUFFIX);
+  const wrapperSuffixPattern = buildFlexiblePathPattern(WRAPPER_SCRIPT_SUFFIX);
+  const workerSuffixPattern = buildFlexiblePathPattern(WORKER_SCRIPT_SUFFIX);
   const flags = platform === 'win32' ? 'i' : '';
 
+  const wrapperRegex = new RegExp(
+    `^\\s*(.+?)\\s+("?${homePattern}${wrapperSuffixPattern}"?)\\s+(.+?)\\s+("?${homePattern}${workerSuffixPattern}"?)(\\s+.*)?$`,
+    flags,
+  );
+  const wrapperMatch = command.match(wrapperRegex);
+  if (wrapperMatch) {
+    const rest = wrapperMatch[5] ? desanitizeHomeText(wrapperMatch[5], { homeDir, platform }) : '';
+    return `"{{NODE_BIN}}" "{{HOME}}${WRAPPER_SCRIPT_SUFFIX}" "{{BUN_BIN}}" "{{HOME}}${WORKER_SCRIPT_SUFFIX}"${rest}`;
+  }
+
   const anchoredRegex = new RegExp(
-    `^\\s*(.+?)\\s+("?${homePattern}${suffixPattern}"?)(\\s+.*)?$`,
+    `^\\s*(.+?)\\s+("?${homePattern}${workerSuffixPattern}"?)(\\s+.*)?$`,
     flags,
   );
   const anchoredMatch = command.match(anchoredRegex);
@@ -285,9 +325,9 @@ function desanitizeHookCommand(command, { homeDir, platform }) {
   return desanitizeHomeText(command, { homeDir, platform });
 }
 
-export function renderAntigravityHooksEntry(templateEntry, { homeDir, bunBin, platform }) {
+export function renderAntigravityHooksEntry(templateEntry, { homeDir, nodeBin, bunBin, platform } = {}) {
   return mapHookCommands(templateEntry, (command) =>
-    renderHookCommand(command, { homeDir, bunBin, platform }),
+    renderHookCommand(command, { homeDir, nodeBin, bunBin, platform }),
   );
 }
 
@@ -377,6 +417,57 @@ function addSidecarCandidate(rawCandidate, pathCandidates, bareCandidates) {
   }
 }
 
+function normalizeComparableCommand(value, platform) {
+  if (typeof value !== 'string') return '';
+  const cleaned = stripOuterQuotes(value).trim();
+  if (!cleaned) return '';
+  const normalized = stripTrailingSeparators(toPosixPath(cleaned));
+  return platform === 'win32' ? normalized.toLowerCase() : normalized;
+}
+
+function isSidecarNodeCommand(rawCommand, { nodeBin, platform } = {}) {
+  if (typeof rawCommand !== 'string') return false;
+  const cmd = stripOuterQuotes(rawCommand).trim();
+  if (!cmd) return false;
+  if (isBareNodeCommand(cmd) || isNodeExecutableName(cmd)) return true;
+  const normalizedCmd = normalizeComparableCommand(cmd, platform);
+  const normalizedNodeBin = normalizeComparableCommand(nodeBin, platform);
+  return Boolean(normalizedNodeBin) && normalizedCmd === normalizedNodeBin;
+}
+
+function buildSidecarLineScriptRegex(homeDir, platform) {
+  const suffixPattern = buildFlexiblePathPattern(DISTILL_SCRIPT_SUFFIX);
+  const homePattern = buildFlexiblePathPattern(homeDir);
+  const flags = platform === 'win32' ? 'i' : '';
+  return new RegExp(
+    `^(.*?)\\s+("?${homePattern}${suffixPattern}"?)(?:[\\s\`"'),;>]|$)`,
+    flags,
+  );
+}
+
+function collectSidecarTextLineCandidates(text, lineScriptRegex, pathCandidates, bareCandidates) {
+  if (typeof text !== 'string' || !text) return;
+  for (const line of text.split(/\r?\n/)) {
+    const match = line.match(lineScriptRegex);
+    if (!match) continue;
+    const candidate = extractTrailingExecutableCandidate(match[1]);
+    if (candidate) {
+      addSidecarCandidate(candidate, pathCandidates, bareCandidates);
+    }
+  }
+}
+
+function finalizeSidecarCandidates(pathCandidates, bareCandidates, nodeBin) {
+  if (typeof nodeBin === 'string' && nodeBin.trim()) {
+    addSidecarCandidate(nodeBin.trim(), pathCandidates, bareCandidates);
+  }
+
+  return {
+    pathCandidates: [...pathCandidates].sort((a, b) => b.length - a.length),
+    bareCandidates: [...bareCandidates].sort((a, b) => b.length - a.length),
+  };
+}
+
 function collectSidecarNodeCandidates(homeObj, { homeDir, nodeBin, platform }) {
   const pathCandidates = new Set();
   const bareCandidates = new Set();
@@ -388,10 +479,11 @@ function collectSidecarNodeCandidates(homeObj, { homeDir, nodeBin, platform }) {
     `^command\\((.+?)\\s+("?${homePattern}${suffixPattern}"?)\\)$`,
     flags,
   );
-  const lineScriptRegex = new RegExp(
-    `^(.*?)\\s+("?${homePattern}${suffixPattern}"?)(?:[\\s\`"'),;>]|$)`,
-    flags,
-  );
+  const lineScriptRegex = buildSidecarLineScriptRegex(homeDir, platform);
+
+  if (typeof homeObj?.command === 'string' && isSidecarNodeCommand(homeObj.command, { nodeBin, platform })) {
+    addSidecarCandidate(homeObj.command, pathCandidates, bareCandidates);
+  }
 
   const grants = homeObj?.agent_permissions?.access_grants;
   if (Array.isArray(grants)) {
@@ -406,26 +498,11 @@ function collectSidecarNodeCandidates(homeObj, { homeDir, nodeBin, platform }) {
 
   if (Array.isArray(homeObj?.args)) {
     for (const arg of homeObj.args) {
-      if (typeof arg !== 'string') continue;
-      for (const line of arg.split(/\r?\n/)) {
-        const match = line.match(lineScriptRegex);
-        if (!match) continue;
-        const candidate = extractTrailingExecutableCandidate(match[1]);
-        if (candidate) {
-          addSidecarCandidate(candidate, pathCandidates, bareCandidates);
-        }
-      }
+      collectSidecarTextLineCandidates(arg, lineScriptRegex, pathCandidates, bareCandidates);
     }
   }
 
-  if (typeof nodeBin === 'string' && nodeBin.trim()) {
-    addSidecarCandidate(nodeBin.trim(), pathCandidates, bareCandidates);
-  }
-
-  return {
-    pathCandidates: [...pathCandidates].sort((a, b) => b.length - a.length),
-    bareCandidates: [...bareCandidates].sort((a, b) => b.length - a.length),
-  };
+  return finalizeSidecarCandidates(pathCandidates, bareCandidates, nodeBin);
 }
 
 function desanitizeSidecarText(value, { pathCandidates, bareCandidates, homeDir, platform, isArgText }) {
@@ -470,10 +547,18 @@ function desanitizeSidecarText(value, { pathCandidates, bareCandidates, homeDir,
 }
 
 export function renderSidecarConfig(templateObj, { homeDir, nodeBin, platform }) {
-  void platform;
   const clone = structuredClone(templateObj);
   const posixHome = stripTrailingSeparators(toPosixPath(homeDir));
   const posixNode = stripTrailingSeparators(toPosixPath(nodeBin));
+
+  if (
+    typeof clone.command === 'string' &&
+    (clone.command.includes('{{NODE_BIN}}') || clone.command.includes('{{HOME}}'))
+  ) {
+    let replaced = replaceLiteral(clone.command, '{{NODE_BIN}}', posixNode);
+    replaced = replaceLiteral(replaced, '{{HOME}}', posixHome);
+    clone.command = normalizePlatformPath(platform, replaced);
+  }
 
   if (Array.isArray(clone.args)) {
     clone.args = clone.args.map((arg) =>
@@ -501,6 +586,14 @@ export function desanitizeSidecarConfig(homeObj, { homeDir, nodeBin, platform })
     platform,
   });
 
+  if (typeof clone.command === 'string') {
+    if (isSidecarNodeCommand(clone.command, { nodeBin, platform })) {
+      clone.command = '{{NODE_BIN}}';
+    } else {
+      clone.command = desanitizeHomePathOrText(clone.command, { homeDir, platform });
+    }
+  }
+
   if (Array.isArray(clone.args)) {
     clone.args = clone.args.map((arg) =>
       typeof arg === 'string'
@@ -518,4 +611,32 @@ export function desanitizeSidecarConfig(homeObj, { homeDir, nodeBin, platform })
   }
 
   return clone;
+}
+
+export function renderSidecarPrompt(templateText, { homeDir, nodeBin, platform }) {
+  if (typeof templateText !== 'string' || !templateText) return templateText;
+  void platform;
+  const posixHome = stripTrailingSeparators(toPosixPath(homeDir));
+  const posixNode = stripTrailingSeparators(toPosixPath(nodeBin));
+  return renderSidecarArgString(templateText, { posixHome, posixNode });
+}
+
+export function desanitizeSidecarPrompt(homeText, { homeDir, nodeBin, platform }) {
+  if (typeof homeText !== 'string' || !homeText || !homeDir) return homeText;
+  const pathCandidates = new Set();
+  const bareCandidates = new Set();
+  const lineScriptRegex = buildSidecarLineScriptRegex(homeDir, platform);
+  collectSidecarTextLineCandidates(homeText, lineScriptRegex, pathCandidates, bareCandidates);
+  const { pathCandidates: sortedPaths, bareCandidates: sortedBares } = finalizeSidecarCandidates(
+    pathCandidates,
+    bareCandidates,
+    nodeBin,
+  );
+  return desanitizeSidecarText(homeText, {
+    pathCandidates: sortedPaths,
+    bareCandidates: sortedBares,
+    homeDir,
+    platform,
+    isArgText: true,
+  });
 }

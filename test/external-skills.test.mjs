@@ -28,6 +28,7 @@ import {
   CLAUDE_MEM_MANAGED_KEYS,
   CODEX_MIGRATED_SUBENTRIES,
   MANAGED_ANTIGRAVITY_CONFIG_PATHS,
+  REQUIRED_CLAUDE_MEM_PROJECT_ENVIRONMENTS,
   buildAntigravityDiagnosticEntries,
   buildAntigravityEntries,
   getAntigravityLegacySkillsDir,
@@ -619,14 +620,27 @@ test('Target Adapter 模板白名单与声明精确对齐且不含敏感/设备 
     repoRoot: '/opt/repo',
     mode: 'restore',
   });
-  assert.equal(agRestore.length, 15);
+  assert.equal(agRestore.length, 22);
+  const promptEntry = agRestore.find((e) => e.id === 'antigravity:sidecars/claude-mem-personal-distill/prompt.md');
+  assert.equal(promptEntry?.placeholderMode, 'sidecar-prompt');
+  for (const noneId of [
+    'antigravity:sidecars/claude-mem-personal-distill/scheduler-lib.mjs',
+    'antigravity:sidecars/claude-mem-personal-distill/scheduler.mjs',
+    'antigravity:sidecars/claude-mem-personal-distill/scheduler.test.mjs',
+    'antigravity:claude-mem/scripts/antigravity-hook-wrapper.mjs',
+    'antigravity:claude-mem/scripts/antigravity-hook-wrapper.test.mjs',
+    'antigravity:claude-mem/workspaces/general/.claude-mem-project',
+  ]) {
+    const found = agRestore.find((e) => e.id === noneId);
+    assert.equal(found?.placeholderMode, 'none', `预期 placeholderMode 为 none: ${noneId}`);
+  }
   const agPull = buildAntigravityEntries({
     platform: 'darwin',
     homeDir: '/opt/home',
     repoRoot: '/opt/repo',
     mode: 'pull',
   });
-  assert.equal(agPull.length, 12);
+  assert.equal(agPull.length, 19);
   assert.equal(agPull.some((e) => e.id === 'antigravity:config.json'), false);
   assert.equal(agPull.some((e) => e.id === 'antigravity:skills.json'), false);
   assert.equal(agPull.some((e) => e.id === 'antigravity:claude-mem/settings.json'), false);
@@ -647,6 +661,7 @@ test('Target Adapter 模板白名单与声明精确对齐且不含敏感/设备 
   const settingsDiagEntry = agDiag.find((e) => e.id === 'antigravity:claude-mem/settings.json');
   assert.equal(configDiagEntry.mergeSpec.mode, 'paths');
   assert.equal(settingsDiagEntry.mergeSpec.mode, 'flat');
+  assert.deepEqual(settingsDiagEntry.mergeSpec.requiredProjectEnvironments, REQUIRED_CLAUDE_MEM_PROJECT_ENVIRONMENTS);
 
   const configDrift = diagnoseWhitelistedDrift(
     JSON.stringify(configTemplate),
@@ -664,6 +679,18 @@ test('Target Adapter 模板白名单与声明精确对齐且不含敏感/设备 
   );
   assert.equal(settingsDrift.differs, false);
 
+  const settingsStatusDrift = diagnoseWhitelistedDrift(
+    JSON.stringify({ ...settingsTemplate, CLAUDE_MEM_GEMINI_API_KEY: 'secret-placeholder' }),
+    settingsTemplate,
+    settingsDiagEntry.mergeSpec,
+    { filePath: settingsDiagEntry.homePath, includeRequiredProjectEnvironments: true },
+  );
+  assert.deepEqual(settingsStatusDrift, {
+    differs: true,
+    changedKeys: ['CLAUDE_MEM_PROJECT_ENVIRONMENTS'],
+    unknownKeys: [],
+  });
+
   const mergedConfig = mergeWhitelistedPaths(undefined, configTemplate, configDiagEntry.mergeSpec.managedPaths, {
     filePath: configDiagEntry.homePath,
   });
@@ -673,7 +700,10 @@ test('Target Adapter 模板白名单与声明精确对齐且不含敏感/设备 
     undefined,
     settingsTemplate,
     settingsDiagEntry.mergeSpec.managedKeys,
-    { filePath: settingsDiagEntry.homePath },
+    {
+      filePath: settingsDiagEntry.homePath,
+      requiredProjectEnvironments: settingsDiagEntry.mergeSpec.requiredProjectEnvironments,
+    },
   );
   assert.equal(mergedSettings.changed, true);
 
@@ -734,7 +764,7 @@ test('Target Adapter 模板白名单与声明精确对齐且不含敏感/设备 
     repoRoot: '/opt/repo',
     mode: 'status',
   });
-  assert.equal(agStatus.length, 15);
+  assert.equal(agStatus.length, 22);
   assert.equal(agPull[0].source, '/opt/home/.gemini/GEMINI.md');
   assert.equal(agPull[0].target, '/opt/repo/antigravity/GEMINI.md');
 

@@ -103,7 +103,7 @@ function install(context, argv = []) {
   });
 }
 
-test('包脚本提供稳定的检查、快捷同步与全部 14 个测试入口', () => {
+test('包脚本提供稳定的检查、快捷同步与全部 16 个测试入口', () => {
   const pkg = JSON.parse(fs.readFileSync(PACKAGE_JSON_PATH, 'utf8'));
 
   const expectedTests = [
@@ -113,6 +113,8 @@ test('包脚本提供稳定的检查、快捷同步与全部 14 个测试入口'
     'test/install.test.mjs',
     'test/antigravity.test.mjs',
     'test/verify-restore.test.mjs',
+    'antigravity/claude-mem/scripts/antigravity-hook-wrapper.test.mjs',
+    'antigravity/sidecars/claude-mem-personal-distill/scheduler.test.mjs',
     'codex/hooks/creatorframework-agents-reminder.test.mjs',
     'codex/hooks/superpowers-document-review-reminder.test.mjs',
     'codex/hooks/superpowers-reminder.test.mjs',
@@ -132,6 +134,10 @@ test('包脚本提供稳定的检查、快捷同步与全部 14 个测试入口'
   assert.equal(pkg.scripts.status, 'node install.mjs --status');
   assert.equal(pkg.scripts['skills:install'], 'node scripts/install-external-skills.mjs');
   assert.match(pkg.scripts.check, /node --check/);
+  assert.match(pkg.scripts.check, /src\/errors\.mjs/);
+  assert.match(pkg.scripts.check, /antigravity-hook-wrapper\.mjs/);
+  assert.match(pkg.scripts.check, /scheduler-lib\.mjs/);
+  assert.match(pkg.scripts.check, /scheduler\.mjs/);
   assert.match(pkg.scripts.check, /npm test/);
   assert.match(pkg.scripts.check, /verify-restore\.mjs/);
   assert.match(pkg.scripts.check, /install-external-skills\.mjs/);
@@ -837,6 +843,9 @@ test('可移植 config 不含机器绑定集成且全仓库静态载荷零本机
     ['engram-memory', /engram-memory/i],
   ];
   const winDrivePathRe = /(?<![A-Za-z0-9_])[A-Za-z]:\\/;
+  const winUsersPathRe = /[A-Za-z]:[\\/]Users[\\/]/i;
+  const uuidV4Re = /[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}/i;
+  const hardcodedFallbackIdRe = /FALLBACK_CONVERSATION_ID\s*=\s*['"][^'"]+['"]/;
 
   const walk = (dir) => {
     const out = [];
@@ -860,6 +869,15 @@ test('可移植 config 不含机器绑定集成且全仓库静态载荷零本机
       }
       if (!rel.endsWith('.test.mjs')) {
         assert.equal(winDrivePathRe.test(content), false, `${rel} 不得包含 Windows 盘符绝对路径`);
+        assert.equal(winUsersPathRe.test(content), false, `${rel} 不得包含 Windows Users 目录路径`);
+        if (rel.startsWith('antigravity/sidecars/') || rel.startsWith('antigravity/claude-mem/')) {
+          assert.equal(uuidV4Re.test(content), false, `${rel} 不得硬编码 UUID v4 字面量`);
+          assert.equal(
+            hardcodedFallbackIdRe.test(content),
+            false,
+            `${rel} 不得硬编码非空 FALLBACK_CONVERSATION_ID`,
+          );
+        }
       }
     }
   }

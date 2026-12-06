@@ -220,6 +220,46 @@ test('detectRuntimeBins 按优先级解析 nodeBin 与 bunBin', () => {
   assert.equal(winRes.bunBin, 'C:\\Tools\\bun.exe');
   assert.equal(winRes.bunDetected, true);
 
+  // Windows: PATH 命中 bun.cmd 且同级 node_modules\bun\bin\bun.exe 存在时解引用为 bun.exe
+  const winCmdExisting = new Set([
+    'C:\\npm\\bun.cmd',
+    'C:\\npm\\node_modules\\bun\\bin\\bun.exe',
+    'C:\\npm-fallback\\bun.cmd',
+  ]);
+  const winCmdRes = detectRuntimeBins({
+    platform: 'win32',
+    homeDir: 'C:\\Users\\Alice',
+    env: { PATH: 'C:\\Windows;C:\\npm' },
+    execPath: 'C:\\Program Files\\nodejs\\node.exe',
+    fs: { existsSync: (p) => winCmdExisting.has(p) },
+  });
+  assert.equal(winCmdRes.bunBin, 'C:\\npm\\node_modules\\bun\\bin\\bun.exe');
+  assert.equal(winCmdRes.bunDetected, true);
+  assert.equal(winCmdRes.bunSource, 'path');
+
+  // 支持直接注入 existsSync，且无同级 bun.exe 时回退 bun.cmd
+  const winCmdFallback = detectRuntimeBins({
+    platform: 'win32',
+    homeDir: 'C:\\Users\\Alice',
+    env: { PATH: 'C:\\npm-fallback' },
+    execPath: 'C:\\Program Files\\nodejs\\node.exe',
+    existsSync: (p) => winCmdExisting.has(p),
+  });
+  assert.equal(winCmdFallback.bunBin, 'C:\\npm-fallback\\bun.cmd');
+  assert.equal(winCmdFallback.bunDetected, true);
+
+  // 显式指定 --bun-bin 时不擅自改写 bun.cmd
+  const winCmdOverride = detectRuntimeBins({
+    platform: 'win32',
+    homeDir: 'C:\\Users\\Alice',
+    env: { PATH: 'C:\\npm' },
+    execPath: 'C:\\Program Files\\nodejs\\node.exe',
+    fs: { existsSync: (p) => winCmdExisting.has(p) },
+    overrides: { bunBin: 'C:\\npm\\bun.cmd' },
+  });
+  assert.equal(winCmdOverride.bunBin, 'C:\\npm\\bun.cmd');
+  assert.equal(winCmdOverride.bunSource, 'flag');
+
   // 缺失 bun 时回退约定路径并标记 bunDetected: false
   const fallbackRes = detectRuntimeBins({
     platform: 'darwin',
@@ -389,10 +429,23 @@ test('端到端：全量恢复 → --status 全项 in-sync → --pull-from-home 
       fs,
       now: FIXED_NOW,
     });
-    assert.ok(statusReport.items.length >= 22);
+    assert.equal(statusReport.items.length, 29);
     for (const item of statusReport.items) {
       assert.equal(item.state, 'in-sync', `预期 in-sync，实际 ${item.state}: ${item.id}`);
     }
+    const restoredHooks = JSON.parse(
+      fs.readFileSync(path.join(fakeHome, '.gemini', 'config', 'hooks.json'), 'utf8'),
+    );
+    assert.match(restoredHooks['claude-mem'].SessionStart[0].command, /antigravity-hook-wrapper\.mjs/);
+    assert.equal(
+      fs.existsSync(path.join(fakeHome, '.claude-mem', 'workspaces', 'general', '.claude-mem-project')),
+      true,
+    );
+    const restoredPrompt = fs.readFileSync(
+      path.join(fakeHome, '.gemini', 'config', 'sidecars', 'claude-mem-personal-distill', 'prompt.md'),
+      'utf8',
+    );
+    assert.equal(/\{\{(?:HOME|NODE_BIN|BUN_BIN|CODEX_HOME)\}\}/.test(restoredPrompt), false);
 
     // 确认 --pull-from-home 与恢复前逐字节零 diff
     const pullIo = makeIo();
@@ -484,13 +537,14 @@ test('老机保留配置升级：保护本机态、清理遗留 12 条软链、�
 
     // 预置本机 ~/.claude-mem/settings.json（含敏感密钥、设备 UUID、项目映射与旧受管键）
     const fakeSecret = 'FAKE_TEST_API_KEY_SECRET_999';
+    const existingProjectEnvs = [{ name: 'projA', patterns: ['**/projA/**'], inherit: ['personal'] }];
     fs.writeFileSync(
       path.join(claudeMemDir, 'settings.json'),
       JSON.stringify(
         {
           CLAUDE_MEM_GEMINI_API_KEY: fakeSecret,
           CLAUDE_MEM_CLOUD_SYNC_DEVICE_ID: 'device-uuid-0001',
-          CLAUDE_MEM_PROJECT_ENVIRONMENTS: { projA: '/opt/projA' },
+          CLAUDE_MEM_PROJECT_ENVIRONMENTS: JSON.stringify(existingProjectEnvs),
           CLAUDE_MEM_MODE: 'old-mode',
         },
         null,
@@ -538,6 +592,7 @@ test('老机保留配置升级：保护本机态、清理遗留 12 条软链、�
     });
     assert.equal(code, 0, io.errors.join('\n'));
     assert.equal(io.lines.join('\n').includes(fakeSecret), false, '日志绝不得泄露 API Key');
+    assert.equal(io.lines.join('\n').includes('projA'), false, '日志绝不得泄露业务项目映射');
 
     // 验证本机态完整保留且受管键已更新
     const mergedConfig = JSON.parse(fs.readFileSync(path.join(agConfigDir, 'config.json'), 'utf8'));
@@ -560,7 +615,15 @@ test('老机保留配置升级：保护本机态、清理遗留 12 条软链、�
     const mergedSettings = JSON.parse(fs.readFileSync(path.join(claudeMemDir, 'settings.json'), 'utf8'));
     assert.equal(mergedSettings.CLAUDE_MEM_GEMINI_API_KEY, fakeSecret);
     assert.equal(mergedSettings.CLAUDE_MEM_CLOUD_SYNC_DEVICE_ID, 'device-uuid-0001');
-    assert.deepEqual(mergedSettings.CLAUDE_MEM_PROJECT_ENVIRONMENTS, { projA: '/opt/projA' });
+    assert.equal(typeof mergedSettings.CLAUDE_MEM_PROJECT_ENVIRONMENTS, 'string');
+    assert.deepEqual(JSON.parse(mergedSettings.CLAUDE_MEM_PROJECT_ENVIRONMENTS), [
+      ...existingProjectEnvs,
+      {
+        name: 'general',
+        patterns: ['~/.claude-mem/workspaces/general/**'],
+        inherit: ['personal'],
+      },
+    ]);
     assert.equal(mergedSettings.CLAUDE_MEM_MODE, 'code--zh');
 
     // 验证遗留软链已清理且 ~/.agents/skills/ 与 agent-tools/keep.txt 均完好
@@ -751,6 +814,9 @@ test('pull 侧 5 份 JSON 损坏拦截（退出码 3 零写入）、缺键跳过
       const settingsTplObj = JSON.parse(origSettingsTpl);
       settingsTplObj.CLAUDE_MEM_MODE = 'code--en';
       settingsTplObj.CLAUDE_MEM_GEMINI_API_KEY = 'SUPER_SECRET_KEY_12345';
+      settingsTplObj.CLAUDE_MEM_PROJECT_ENVIRONMENTS = JSON.stringify([
+        { name: 'projSecretName', patterns: ['**/projSecretName/**'], inherit: ['personal'] },
+      ]);
       fs.writeFileSync(path.join(claudeMemDir, 'settings.json'), JSON.stringify(settingsTplObj, null, 2));
 
       const io = makeIo();
@@ -780,8 +846,27 @@ test('pull 侧 5 份 JSON 损坏拦截（退出码 3 零写入）、缺键跳过
       assert.match(output, /userSettings\.themeMode/);
       assert.match(output, /userSettings\.unclassifiedNewKey/);
       assert.match(output, /CLAUDE_MEM_MODE/);
+      assert.equal(output.includes('CLAUDE_MEM_PROJECT_ENVIRONMENTS'), false);
+      assert.equal(output.includes('projSecretName'), false);
       assert.equal(output.includes('SUPER_SECRET_KEY_12345'), false);
       assert.equal(output.includes('CLAUDE_MEM_GEMINI_API_KEY'), false);
+
+      // 对照：同一缺 general 的 settings.json 在 --status 下应准确检出 CLAUDE_MEM_PROJECT_ENVIRONMENTS 差异且零泄密
+      const statusIo = makeIo();
+      const statusReport = runInstall({
+        argv: ['--status', '--target', 'antigravity', '--node-bin', SAMPLE_NODE_BIN, '--bun-bin', SAMPLE_BUN_BIN],
+        platform: HOST,
+        homeDir: fakeHome,
+        repoRoot: fakeRepo,
+        io: statusIo,
+        fs,
+        now: FIXED_NOW,
+      });
+      const settingsStatus = statusReport.items.find((i) => i.id === 'antigravity:claude-mem/settings.json');
+      assert.equal(settingsStatus.state, 'diff');
+      assert.deepEqual(settingsStatus.changedKeys.sort(), ['CLAUDE_MEM_MODE', 'CLAUDE_MEM_PROJECT_ENVIRONMENTS']);
+      assert.equal(statusIo.lines.join('\n').includes('projSecretName'), false);
+      assert.equal(statusIo.lines.join('\n').includes('SUPER_SECRET_KEY_12345'), false);
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
     }

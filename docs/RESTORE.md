@@ -14,7 +14,7 @@ node scripts/install-external-skills.mjs [--only <a,b>] [--force] [--dry-run]
 
 - `--target`：`all`（默认）、`codex` 或 `antigravity`。`shared/` 层（3 个共用 skills 与可选 `creatorframework.json`）在三种目标下均生效。
 - `--creatorframework-path <abs>`：校验并规范化为目标平台绝对路径（macOS POSIX 路径；Windows 盘符或 UNC 路径），统一写入 `~/.agents/creatorframework.json`，不再写入 `~/.codex/creatorframework.json`。省略时不创建、不修改、不删除已有文件。两端 hook 按 `CREATOR_FRAMEWORK_ROOT` > `~/.agents/creatorframework.json` > `~/.codex/creatorframework.json` > 空串三级回退读取。
-- `--node-bin <abs>` / `--bun-bin <abs>`：显式覆盖渲染 `mcp_config.json`、`hooks.json`、`sidecar.json` 时使用的可执行文件绝对路径；与 `--pull-from-home`、`--target codex` 互斥。
+- `--node-bin <abs>` / `--bun-bin <abs>`：显式覆盖渲染 `mcp_config.json`、`hooks.json`、`sidecar.json`、`prompt.md` 时使用的可执行文件绝对路径；与 `--pull-from-home`、`--target codex` 互斥。
 - `--dry-run`：仅输出计划，不备份、不写入。
 - `--no-overwrite`：跳过所有已存在目标（受控 JSON 合并目标也不读取、不改写；遗留 `codex-migrated/skills/` 同样跳过并打印重复加载提示）。
 - `--status`：只读差异诊断，零写入、零备份、零网络；与 `--pull-from-home`、`--dry-run`、`--no-overwrite`、`--creatorframework-path` 互斥。
@@ -31,18 +31,18 @@ node scripts/install-external-skills.mjs [--only <a,b>] [--force] [--dry-run]
 | 占位符 | 作用域 | `restore` 正向渲染 | `--pull-from-home` 反向脱敏 |
 | --- | --- | --- | --- |
 | `{{CODEX_HOME}}` | `codex/config.toml` | `<homeDir>/.codex`（正斜杠） | 不适用（`config.toml` 手工同步） |
-| `{{HOME}}` | 文本规则/代理/skills、`skills.json`、`hooks.json`、`mcp_config.json`、`sidecar.json` | 文本/`skills.json`/`sidecar.json` 用正斜杠绝对路径；`hooks.json` 与 `mcp_config.json` 按目标平台规范化（Windows 纯反斜杠，macOS 纯正斜杠） | 匹配正/反斜杠 `homeDir`（Windows 忽略大小写）还原为 `{{HOME}}` 并统一为 `/`，保留原文中的字面 `~` |
-| `{{NODE_BIN}}` | `antigravity/mcp_config.json`、`sidecar.json` | 优先级：`--node-bin` > 稳定 Volta shim（`~/.volta/bin/node` 或 `VOLTA_HOME/bin/node.exe` / `AppData/Local/Volta/bin/node.exe`）> `process.execPath` | 严格先脱敏 `{{NODE_BIN}}` 再脱敏 `{{HOME}}` |
-| `{{BUN_BIN}}` | `antigravity/hooks.json` | 优先级：`--bun-bin` > `~/.bun/bin/bun(.exe)` > `PATH` 探测 > 约定默认路径并打印未检测到提示 | 严格先脱敏 `{{BUN_BIN}}` 再脱敏 `{{HOME}}`，同时将旧版无引号命令规范化为双引号 Windows 安全格式 |
+| `{{HOME}}` | 文本规则/代理/skills、`skills.json`、`hooks.json`、`mcp_config.json`、`sidecar.json`、`prompt.md` | 文本/`skills.json`/`sidecar.json`/`prompt.md` 用正斜杠绝对路径（`prompt.md` 命令在路径含空格时加双引号）；`hooks.json` 与 `mcp_config.json` 按目标平台规范化（Windows 纯反斜杠，macOS 纯正斜杠） | 匹配正/反斜杠 `homeDir`（Windows 忽略大小写）还原为 `{{HOME}}` 并统一为 `/`，保留原文中的字面 `~` |
+| `{{NODE_BIN}}` | `antigravity/hooks.json`、`antigravity/mcp_config.json`、`sidecar.json`、`prompt.md` | 优先级：`--node-bin` > 稳定 Volta shim（`~/.volta/bin/node` 或 `VOLTA_HOME/bin/node.exe` / `AppData/Local/Volta/bin/node.exe`）> `process.execPath` | 严格先脱敏 `{{NODE_BIN}}` 再脱敏 `{{HOME}}`（覆盖 `hooks.json` wrapper、`mcp_config.json`、`sidecar.json` 与 `prompt.md`） |
+| `{{BUN_BIN}}` | `antigravity/hooks.json` | 优先级：`--bun-bin` > `~/.bun/bin/bun(.exe)` > `PATH` 探测（Windows 命中 `bun.cmd` 时若同级 `node_modules\bun\bin\bun.exe` 存在则直指 `bun.exe`）> 约定默认路径并打印未检测到提示 | 严格先脱敏 `{{BUN_BIN}}` 再脱敏 `{{HOME}}`，同时兼容 wrapper 与直连 `worker-service.cjs` 形态并规范化引号 |
 
 ## 受控 JSON 合并、备份与回滚
 
 以下 5 个文件不整份覆写，而是按受管边界做 JSON 合并；若所有受管键与模板已一致则 `skip (unchanged)`，不产生冗余备份；若本机 JSON 损坏或存在结构类型冲突，直接以退出码 `3` 中止且零写入：
 
 1. `~/.gemini/config/config.json`：仅覆盖 15 个白名单叶路径（`plugins.codex-migrated.enabled`、`plugins.swarm.enabled` 与 13 个 `userSettings.*`）。完整保留 `plugins.gdrive`、`plugins.superpowers`、`plugins.engram-memory`、`sidecars`（含 `projectId` 与 `resolvedPermissions`）、`remoteControlEnabled`、`remoteControlHostname` 及其他未知键。
-2. `~/.claude-mem/settings.json`：仅覆盖 30 个纯行为键。完整保留 `CLAUDE_MEM_GEMINI_API_KEY`、`CLAUDE_MEM_CLOUD_SYNC_DEVICE_ID`、`CLAUDE_MEM_PROJECT_ENVIRONMENTS` 及任何未知键。
+2. `~/.claude-mem/settings.json`：仅覆盖 30 个纯行为键，并对 `CLAUDE_MEM_PROJECT_ENVIRONMENTS` 按项幂等确保内置 `general` 条目（`patterns: ["~/.claude-mem/workspaces/general/**"]`，`inherit: ["personal"]`）存在且序列化为 JSON 字符串。完整保留 `CLAUDE_MEM_GEMINI_API_KEY`、`CLAUDE_MEM_CLOUD_SYNC_DEVICE_ID`、全部本机业务项目映射条目及任何未知键；若 `CLAUDE_MEM_PROJECT_ENVIRONMENTS` 非合法 JSON 数组或存在重复 `general` 条目，以退出码 `3` 中止。
 3. `~/.gemini/config/mcp_config.json`：仅管理 `mcpServers["claude-mem"]`，完整保留 `peekaboo` 等本机 MCP。
-4. `~/.gemini/config/hooks.json`：仅管理顶层 `"claude-mem"`，完整保留其他用户自定义 hook 组。
+4. `~/.gemini/config/hooks.json`：仅管理顶层 `"claude-mem"`（通过 `antigravity-hook-wrapper.mjs` 转发到 `worker-service.cjs`），完整保留其他用户自定义 hook 组。
 5. `~/.gemini/config/skills.json`：幂等确保 `entries` 含渲染后的 `<homeDir>/.agents/skills`。保留其他条目、`inherits` 与单条上的 `exclude`/`include_only`；多条等价项若过滤规则互异则以退出码 `3` 交人工合并。
 
 ### 备份位置与回滚
@@ -88,14 +88,14 @@ Windows 下自动使用 `npx.cmd`（`shell: true`），所有 `source`、`skill`
    - 按 `claude-mem` 官方步骤将插件源码安装到 `~/.claude/plugins/marketplaces/thedotmack`。
    - 注意：`thedotmack` 上游安装器或更新流程可能会再次写入 `~/.gemini/antigravity/mcp_config.json`。本仓库只维护 `~/.gemini/config/mcp_config.json`，若发现 `claude-mem` MCP 重复注册，请检查并清理 `~/.gemini/antigravity/mcp_config.json`。
 3. **补全本机私有配置（`~/.claude-mem/settings.json`）**：
-   手工填入本机密钥与项目映射（切勿提交到 Git；`CLAUDE_MEM_PROJECT_ENVIRONMENTS` 为 JSON 编码字符串）：
+   `restore` 已自动补全内置 `general` 环境映射并保留已有业务条目。新机只需手工填入本机密钥，并按需向 `CLAUDE_MEM_PROJECT_ENVIRONMENTS` JSON 数组字符串追加业务项目映射（切勿提交到 Git）：
    ```json
    {
      "CLAUDE_MEM_GEMINI_API_KEY": "<你的 Gemini API Key>",
-     "CLAUDE_MEM_PROJECT_ENVIRONMENTS": "[{\"name\":\"example-repo\",\"patterns\":[\"**/example-repo/**\"],\"inherit\":[\"personal\"]}]"
+     "CLAUDE_MEM_PROJECT_ENVIRONMENTS": "[{\"name\":\"general\",\"patterns\":[\"~/.claude-mem/workspaces/general/**\"],\"inherit\":[\"personal\"]},{\"name\":\"example-repo\",\"patterns\":[\"**/example-repo/**\"],\"inherit\":[\"personal\"]}]"
    }
    ```
-4. **Sidecar 首次授权**：重启 Antigravity 后，按需确认 `claude-mem-personal-distill` sidecar 的执行权限（状态由 Antigravity 写入 `config.json` 的 `sidecars`，后续恢复会自动保留）。
+4. **Sidecar 首次授权**：恢复已包含 `claude-mem-personal-distill` 套件（`sidecar.json`、`prompt.md`、`scheduler-lib.mjs`、`scheduler.mjs`、`scheduler.test.mjs`）。重启 Antigravity 后，按需确认该 sidecar 的执行权限（状态由 Antigravity 写入 `config.json` 的 `sidecars`，后续恢复会自动保留）；新机首次触发且尚无 `scheduler-state.json` 时，`scheduler.mjs` 会自动调用 `agentapi new-conversation` 创建会话并落盘。
 
 ## 差异检查与双向同步
 
@@ -105,17 +105,17 @@ Windows 下自动使用 `npx.cmd`（`shell: true`），所有 `source`、`skill`
 node install.mjs --status
 ```
 
-`--status` 会逐项列出 `in-sync` / `repo-only` / `home-only` / `diff`（5 份受控 JSON 仅比对受管键投影，不误报本机密钥或 `peekaboo`），并附带仓库侧时间（优先 `git:` 提交时间，非 Git 目录或尚无 Git 提交记录的文件降级为 `file:` mtime）与本机 `file:` mtime，以及遗留软链、11 个外部 skills 和前置依赖状态。
+`--status` 会逐项列出 `in-sync` / `repo-only` / `home-only` / `diff`（5 份受控 JSON 仅比对受管状态：其中 `settings.json` 核对 30 个行为键与内置 `general` 环境条目，不回显、不比对业务项目映射、密钥或 `peekaboo`），并附带仓库侧时间（优先 `git:` 提交时间，非 Git 目录或尚无 Git 提交记录的文件降级为 `file:` mtime）与本机 `file:` mtime，以及遗留软链、11 个外部 skills 和前置依赖状态。
 
 确认方向后再执行同步：
 - 本机较新且属于可自动回拉项：`node install.mjs --pull-from-home`（或 `npm run pull:codex` / `npm run pull:antigravity`）。`--pull-from-home` 自动将路径还原为 `{{HOME}}` / `{{NODE_BIN}}` / `{{BUN_BIN}}`，且只提取 `hooks.json` 的 `"claude-mem"` 与 `mcp_config.json` 的 `mcpServers["claude-mem"]`。
 - 仓库较新：`node install.mjs`（可先加 `--dry-run` 预演）。
-- **手工维护模板**：`codex/config.toml`、`antigravity/config.template.json` 与 `antigravity/claude-mem/settings.template.json` 刻意不由 `--pull-from-home` 覆写。执行 `--pull-from-home` 时会对 `config.json` 与 `settings.json` 输出只读键名漂移提示（绝不打印敏感值）；具体人工判定边界见 [AGENTS.md](../AGENTS.md)。
+- **手工维护模板**：`codex/config.toml`、`antigravity/config.template.json` 与 `antigravity/claude-mem/settings.template.json` 刻意不由 `--pull-from-home` 覆写。执行 `--pull-from-home` 时会对 `config.json` 与 `settings.json` 输出只读键名漂移提示（仅检查模板 30 个受管键与未归类键，不把 `CLAUDE_MEM_PROJECT_ENVIRONMENTS` 报为漂移，绝不打印敏感值）；具体人工判定边界见 [AGENTS.md](../AGENTS.md)。
 
 ## 恢复后校验
 
 ```bash
-# 1. 仓库语法、全部 14 个测试文件与静态可移植性门禁
+# 1. 仓库语法（31 个脚本）、全部 16 个测试文件与静态可移植性门禁
 npm run check
 
 # 2. 独立校验脚本（零内部依赖）
@@ -134,8 +134,8 @@ codex mcp list
 1. **Codex**：实机恢复、独立登录并重启 Codex、执行 `codex mcp list`，以及在已配置 CreatorFramework worktree 中触发全部 CreatorFramework 专属 hooks。
 2. **Antigravity**：
    - `~/.gemini/config/skills.json` 正常加载 `~/.agents/skills/` 全部 14 个共用 skills 且无重复；
-   - `~/.gemini/config/hooks.json` 经 `cmd /c` 正常调用 `bun.exe` 执行 `worker-service.cjs`；
+   - `~/.gemini/config/hooks.json` 经 Antigravity 宿主外层引号语义（勿用裸 verbatim `cmd /c`）调用 `node.exe`、`antigravity-hook-wrapper.mjs` 与 `bun.exe` 执行 `worker-service.cjs`，空项目会话转发正常且无 `invalid_cwd`；
    - `~/.gemini/config/mcp_config.json` 正常启动 `claude-mem` MCP；
-   - 含空格 `node.exe` 路径（如 `C:\Program Files\nodejs\node.exe`）下，`sidecar.json` 的 `agent_permissions.access_grants` 权限匹配语义实测通过；
+   - 含空格 `node.exe` 路径（如 `C:\Program Files\nodejs\node.exe`）下，`sidecar.json` 的 `command` / `agent_permissions.access_grants` 与 `prompt.md` 命令渲染、权限匹配及 `scheduler.mjs` 启动实测通过；
    - `npm run skills:install` 通过 `npx.cmd` 正常安装外部 skill；
    - `plugins/codex-migrated/hooks/` 在 CreatorFramework worktree 下正常触发提醒。

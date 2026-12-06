@@ -1,24 +1,12 @@
 import path from 'node:path';
 
+import { ConfigMergeError, LegacyMigrationError } from './errors.mjs';
 import { toPosixPath } from './placeholders.mjs';
 
+export { ConfigMergeError, LegacyMigrationError };
+
 const UNSAFE_KEYS = new Set(['__proto__', 'prototype', 'constructor']);
-
-export class ConfigMergeError extends Error {
-  constructor(message) {
-    super(message);
-    this.name = 'ConfigMergeError';
-    this.exitCode = 3;
-  }
-}
-
-export class LegacyMigrationError extends Error {
-  constructor(message) {
-    super(message);
-    this.name = 'LegacyMigrationError';
-    this.exitCode = 3;
-  }
-}
+const PROJECT_ENVIRONMENTS_KEY = 'CLAUDE_MEM_PROJECT_ENVIRONMENTS';
 
 function isPlainObject(value) {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
@@ -105,6 +93,122 @@ function extractRestProps(entry) {
   return rest;
 }
 
+function parseProjectEnvironments(raw, hasKey, filePath) {
+  if (!hasKey || raw === undefined || (typeof raw === 'string' && raw.trim() === '')) {
+    return { entries: [], needsRewrite: true };
+  }
+
+  let entries;
+  let needsRewrite = false;
+  if (typeof raw === 'string') {
+    let parsed;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      throw new ConfigMergeError(`${PROJECT_ENVIRONMENTS_KEY} 不是合法 JSON: ${filePath}`);
+    }
+    if (!Array.isArray(parsed)) {
+      throw new ConfigMergeError(`${PROJECT_ENVIRONMENTS_KEY} 必须是 JSON 数组: ${filePath}`);
+    }
+    entries = parsed;
+  } else if (Array.isArray(raw)) {
+    entries = structuredClone(raw);
+    needsRewrite = true;
+  } else {
+    throw new ConfigMergeError(
+      `${PROJECT_ENVIRONMENTS_KEY} 类型无效，预期 JSON 数组字符串或数组: ${filePath}`,
+    );
+  }
+
+  for (let idx = 0; idx < entries.length; idx += 1) {
+    if (!isPlainObject(entries[idx])) {
+      throw new ConfigMergeError(`${PROJECT_ENVIRONMENTS_KEY}[${idx}] 必须是对象: ${filePath}`);
+    }
+  }
+
+  return { entries, needsRewrite };
+}
+
+function ensureRequiredListItems(targetItem, fieldName, requiredList, filePath) {
+  if (requiredList === undefined) return false;
+
+  const existing = Object.hasOwn(targetItem, fieldName) ? targetItem[fieldName] : undefined;
+  if (existing !== undefined && !Array.isArray(existing)) {
+    throw new ConfigMergeError(
+      `${PROJECT_ENVIRONMENTS_KEY} 条目的 ${fieldName} 必须是数组: ${filePath}`,
+    );
+  }
+
+  let modified = false;
+  let list = existing;
+  if (list === undefined) {
+    list = [];
+    targetItem[fieldName] = list;
+    modified = true;
+  }
+
+  for (const requiredItem of requiredList) {
+    if (!list.some((item) => deepEqual(item, requiredItem))) {
+      list.push(structuredClone(requiredItem));
+      modified = true;
+    }
+  }
+  return modified;
+}
+
+// 纯函数：仅基于 targetObj 计算变更并生成序列化串，不原地修改 targetObj 或 requiredEnvs
+function evaluateRequiredProjectEnvironments(targetObj, requiredEnvs, filePath) {
+  const hasKey = Object.hasOwn(targetObj, PROJECT_ENVIRONMENTS_KEY);
+  const raw = hasKey ? targetObj[PROJECT_ENVIRONMENTS_KEY] : undefined;
+  const { entries, needsRewrite: initialNeedsRewrite } = parseProjectEnvironments(raw, hasKey, filePath);
+  let needsRewrite = initialNeedsRewrite;
+
+  for (const required of requiredEnvs) {
+    if (
+      !isPlainObject(required) ||
+      typeof required.name !== 'string' ||
+      required.name.trim().length === 0 ||
+      (required.patterns !== undefined && !Array.isArray(required.patterns)) ||
+      (required.inherit !== undefined && !Array.isArray(required.inherit))
+    ) {
+      throw new ConfigMergeError(`必需项目环境条目定义无效: ${filePath}`);
+    }
+
+    const matchingIndices = [];
+    for (let idx = 0; idx < entries.length; idx += 1) {
+      const item = entries[idx];
+      if (Object.hasOwn(item, 'name') && item.name === required.name) {
+        matchingIndices.push(idx);
+      }
+    }
+
+    if (matchingIndices.length === 0) {
+      entries.push(structuredClone(required));
+      needsRewrite = true;
+      continue;
+    }
+
+    if (matchingIndices.length >= 2) {
+      throw new ConfigMergeError(
+        `${PROJECT_ENVIRONMENTS_KEY} 存在重复条目 (${required.name})，请人工合并: ${filePath}`,
+      );
+    }
+
+    const matchedItem = entries[matchingIndices[0]];
+    // 分别执行两个字段的合并，避免 || 短路漏检第二个字段的非法类型
+    if (ensureRequiredListItems(matchedItem, 'patterns', required.patterns, filePath)) {
+      needsRewrite = true;
+    }
+    if (ensureRequiredListItems(matchedItem, 'inherit', required.inherit, filePath)) {
+      needsRewrite = true;
+    }
+  }
+
+  return needsRewrite
+    ? { changed: true, serialized: JSON.stringify(entries) }
+    : { changed: false, serialized: raw };
+}
+
 export function parseJsonObject(rawText, filePath) {
   if (typeof rawText !== 'string' || rawText.trim().length === 0) {
     throw new ConfigMergeError(`JSON 文件为空或不可解析: ${filePath}`);
@@ -170,12 +274,26 @@ export function mergeWhitelistedPaths(existingRaw, templateObj, managedPaths, { 
   };
 }
 
-export function mergeFlatWhitelistedKeys(existingRaw, templateObj, managedKeys, { filePath }) {
+export function mergeFlatWhitelistedKeys(
+  existingRaw,
+  templateObj,
+  managedKeys,
+  { filePath, requiredProjectEnvironments },
+) {
   if (!isPlainObject(templateObj)) {
     throw new ConfigMergeError(`模板必须是对象: ${filePath}`);
   }
   if (!Array.isArray(managedKeys)) {
     throw new ConfigMergeError(`受管键列表必须是数组: ${filePath}`);
+  }
+  if (requiredProjectEnvironments !== undefined && !Array.isArray(requiredProjectEnvironments)) {
+    throw new ConfigMergeError(`必需项目环境列表必须是数组: ${filePath}`);
+  }
+  const hasRequiredEnvs = Array.isArray(requiredProjectEnvironments) && requiredProjectEnvironments.length > 0;
+  if (hasRequiredEnvs && managedKeys.includes(PROJECT_ENVIRONMENTS_KEY)) {
+    throw new ConfigMergeError(
+      `${PROJECT_ENVIRONMENTS_KEY} 不能同时出现在受管键列表中: ${filePath}`,
+    );
   }
 
   const target = existingRaw === undefined ? {} : parseJsonObject(existingRaw, filePath);
@@ -190,6 +308,18 @@ export function mergeFlatWhitelistedKeys(existingRaw, templateObj, managedKeys, 
     if (!Object.hasOwn(target, key) || !deepEqual(target[key], templateValue)) {
       target[key] = templateValue;
       changedKeys.push(key);
+    }
+  }
+
+  if (hasRequiredEnvs) {
+    const { changed, serialized } = evaluateRequiredProjectEnvironments(
+      target,
+      requiredProjectEnvironments,
+      filePath,
+    );
+    if (changed) {
+      target[PROJECT_ENVIRONMENTS_KEY] = serialized;
+      changedKeys.push(PROJECT_ENVIRONMENTS_KEY);
     }
   }
 
@@ -319,7 +449,12 @@ export function mergeSkillsJson(existingRaw, { homeDir, platform, filePath }) {
   };
 }
 
-export function diagnoseWhitelistedDrift(existingRaw, templateObj, spec, { filePath }) {
+export function diagnoseWhitelistedDrift(
+  existingRaw,
+  templateObj,
+  spec,
+  { filePath, includeRequiredProjectEnvironments = false },
+) {
   if (!isPlainObject(templateObj)) {
     throw new ConfigMergeError(`模板必须是对象: ${filePath}`);
   }
@@ -393,6 +528,19 @@ export function diagnoseWhitelistedDrift(existingRaw, templateObj, spec, { fileP
     if (!Array.isArray(spec.managedKeys)) {
       throw new ConfigMergeError(`受管键列表必须是数组: ${filePath}`);
     }
+    if (includeRequiredProjectEnvironments === true && spec.requiredProjectEnvironments !== undefined) {
+      if (!Array.isArray(spec.requiredProjectEnvironments)) {
+        throw new ConfigMergeError(`必需项目环境列表必须是数组: ${filePath}`);
+      }
+      if (
+        spec.requiredProjectEnvironments.length > 0 &&
+        spec.managedKeys.includes(PROJECT_ENVIRONMENTS_KEY)
+      ) {
+        throw new ConfigMergeError(
+          `${PROJECT_ENVIRONMENTS_KEY} 不能同时出现在受管键列表中: ${filePath}`,
+        );
+      }
+    }
     const managedSet = new Set(spec.managedKeys);
     const excludedSet = new Set(spec.excludedKeys ?? []);
 
@@ -403,6 +551,21 @@ export function diagnoseWhitelistedDrift(existingRaw, templateObj, spec, { fileP
       }
       if (!Object.hasOwn(existing, key) || !deepEqual(existing[key], templateObj[key])) {
         changedKeys.push(key);
+      }
+    }
+
+    if (
+      includeRequiredProjectEnvironments === true &&
+      Array.isArray(spec.requiredProjectEnvironments) &&
+      spec.requiredProjectEnvironments.length > 0
+    ) {
+      const { changed } = evaluateRequiredProjectEnvironments(
+        existing,
+        spec.requiredProjectEnvironments,
+        filePath,
+      );
+      if (changed) {
+        changedKeys.push(PROJECT_ENVIRONMENTS_KEY);
       }
     }
 

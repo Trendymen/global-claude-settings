@@ -345,14 +345,24 @@ function verifyAntigravity(cfg) {
   const liveSkills = readJsonFile(path.join(antigravityHome, 'skills.json'), 'skills.json');
   const liveHooks = readJsonFile(path.join(antigravityHome, 'hooks.json'), 'hooks.json');
   const liveMcp = readJsonFile(path.join(antigravityHome, 'mcp_config.json'), 'mcp_config.json');
-  readJsonFile(
-    path.join(antigravityHome, 'sidecars', 'claude-mem-personal-distill', 'sidecar.json'),
-    'sidecar.json',
-  );
+  const sidecarDir = path.join(antigravityHome, 'sidecars', 'claude-mem-personal-distill');
+  readJsonFile(path.join(sidecarDir, 'sidecar.json'), 'sidecar.json');
+  const sidecarPrompt = path.join(sidecarDir, 'prompt.md');
+  const schedulerLib = path.join(sidecarDir, 'scheduler-lib.mjs');
+  const schedulerScript = path.join(sidecarDir, 'scheduler.mjs');
+  assert.equal(fs.existsSync(sidecarPrompt), true, `缺少 ${sidecarPrompt}`);
+  assertNoPlaceholdersInFile(sidecarPrompt, 'sidecar prompt.md');
+  assert.equal(fs.existsSync(schedulerLib), true, `缺少 ${schedulerLib}`);
+  assert.equal(fs.existsSync(schedulerScript), true, `缺少 ${schedulerScript}`);
+
   const liveSettings = readJsonFile(path.join(claudeMemHome, 'settings.json'), 'claude-mem/settings.json');
 
   const distillScript = path.join(claudeMemHome, 'scripts', 'collect-personal-distill.mjs');
+  const hookWrapperScript = path.join(claudeMemHome, 'scripts', 'antigravity-hook-wrapper.mjs');
+  const generalWorkspaceAnchor = path.join(claudeMemHome, 'workspaces', 'general', '.claude-mem-project');
   assert.equal(fs.existsSync(distillScript), true, `缺少 ${distillScript}`);
+  assert.equal(fs.existsSync(hookWrapperScript), true, `缺少 ${hookWrapperScript}`);
+  assert.equal(fs.existsSync(generalWorkspaceAnchor), true, `缺少 ${generalWorkspaceAnchor}`);
 
   // 4. 校验 config.json 全部 15 个白名单受管叶路径
   const configLeaves = collectLeafEntries(configTemplate);
@@ -371,6 +381,50 @@ function verifyAntigravity(cfg) {
     assert.deepEqual(liveSettings[key], expectedVal, `claude-mem/settings.json 受管键 ${key} 与模板不符`);
   }
 
+  // 5b. 校验 ~/.claude-mem/settings.json 的 CLAUDE_MEM_PROJECT_ENVIRONMENTS（绝不回显原始值或业务项目名）
+  const rawProjectEnvs = liveSettings.CLAUDE_MEM_PROJECT_ENVIRONMENTS;
+  assert.equal(
+    typeof rawProjectEnvs === 'string' && rawProjectEnvs.trim().length > 0,
+    true,
+    'claude-mem/settings.json 的 CLAUDE_MEM_PROJECT_ENVIRONMENTS 必须是非空 JSON 字符串',
+  );
+  let parsedProjectEnvs;
+  try {
+    parsedProjectEnvs = JSON.parse(rawProjectEnvs);
+  } catch {
+    assert.fail('claude-mem/settings.json 的 CLAUDE_MEM_PROJECT_ENVIRONMENTS 不是合法 JSON');
+  }
+  assert.equal(
+    Array.isArray(parsedProjectEnvs),
+    true,
+    'claude-mem/settings.json 的 CLAUDE_MEM_PROJECT_ENVIRONMENTS 必须解析为 JSON 数组',
+  );
+  for (let idx = 0; idx < parsedProjectEnvs.length; idx += 1) {
+    assert.equal(
+      isPlainObject(parsedProjectEnvs[idx]),
+      true,
+      `claude-mem/settings.json 的 CLAUDE_MEM_PROJECT_ENVIRONMENTS[${idx}] 必须是对象`,
+    );
+  }
+  const generalEntries = parsedProjectEnvs.filter((item) => item.name === 'general');
+  assert.equal(
+    generalEntries.length,
+    1,
+    'claude-mem/settings.json 的 CLAUDE_MEM_PROJECT_ENVIRONMENTS 必须包含且仅包含 1 条 general 条目',
+  );
+  const generalEntry = generalEntries[0];
+  assert.equal(
+    Array.isArray(generalEntry.patterns) &&
+      generalEntry.patterns.includes('~/.claude-mem/workspaces/general/**'),
+    true,
+    'claude-mem/settings.json 的 general 条目 patterns 必须包含 ~/.claude-mem/workspaces/general/**',
+  );
+  assert.equal(
+    Array.isArray(generalEntry.inherit) && generalEntry.inherit.includes('personal'),
+    true,
+    'claude-mem/settings.json 的 general 条目 inherit 必须包含 personal',
+  );
+
   // 6. 校验 skills.json、hooks.json、mcp_config.json 受管结构
   const posixHome = toPosixNoTrailingSlash(verifyHome);
   const expectedSkillsPath = posixHome.endsWith('/') ? `${posixHome}.agents/skills` : `${posixHome}/.agents/skills`;
@@ -381,6 +435,26 @@ function verifyAntigravity(cfg) {
     `skills.json.entries 应包含 ${expectedSkillsPath}`,
   );
   assert.equal(isPlainObject(liveHooks['claude-mem']), true, 'hooks.json 缺少 claude-mem 对象');
+  const claudeMemHookCommands = [];
+  const collectClaudeMemHookCommands = (node) => {
+    if (Array.isArray(node)) {
+      for (const item of node) collectClaudeMemHookCommands(item);
+    } else if (isPlainObject(node)) {
+      if (typeof node.command === 'string') {
+        claudeMemHookCommands.push(node.command);
+      }
+      for (const value of Object.values(node)) collectClaudeMemHookCommands(value);
+    }
+  };
+  collectClaudeMemHookCommands(liveHooks['claude-mem']);
+  assert.equal(claudeMemHookCommands.length > 0, true, 'hooks.json["claude-mem"] 至少应包含一条钩子命令');
+  for (const cmd of claudeMemHookCommands) {
+    assert.equal(
+      cmd.includes('antigravity-hook-wrapper.mjs'),
+      true,
+      'hooks.json["claude-mem"] 钩子命令必须包含 antigravity-hook-wrapper.mjs',
+    );
+  }
   assert.equal(
     isPlainObject(liveMcp.mcpServers) && isPlainObject(liveMcp.mcpServers['claude-mem']),
     true,
@@ -406,14 +480,12 @@ function verifyAntigravity(cfg) {
       typeof liveSettings.CLAUDE_MEM_CLOUD_SYNC_DEVICE_ID === 'string' && liveSettings.CLAUDE_MEM_CLOUD_SYNC_DEVICE_ID.trim().length > 0,
       '预期保留 ~/.claude-mem/settings.json 中的 CLAUDE_MEM_CLOUD_SYNC_DEVICE_ID',
     );
-    const projectEnvs = liveSettings.CLAUDE_MEM_PROJECT_ENVIRONMENTS;
-    const hasProjectEnvs =
-      (typeof projectEnvs === 'string' && projectEnvs.trim().length > 0) ||
-      (isPlainObject(projectEnvs) && Object.keys(projectEnvs).length > 0) ||
-      (Array.isArray(projectEnvs) && projectEnvs.length > 0);
-    assert.ok(
-      hasProjectEnvs,
-      '预期保留 ~/.claude-mem/settings.json 中的 CLAUDE_MEM_PROJECT_ENVIRONMENTS',
+    assert.equal(
+      parsedProjectEnvs.some(
+        (item) => isPlainObject(item) && typeof item.name === 'string' && item.name.trim() !== '' && item.name !== 'general',
+      ),
+      true,
+      '预期保留 ~/.claude-mem/settings.json 中的业务 CLAUDE_MEM_PROJECT_ENVIRONMENTS 条目',
     );
   }
 

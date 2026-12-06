@@ -2,11 +2,20 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import {
+  ConfigMergeError as ErrorsConfigMergeError,
+  LegacyMigrationError as ErrorsLegacyMigrationError,
+} from '../src/errors.mjs';
+import {
+  ConfigMergeError as JsonMergeConfigMergeError,
+  LegacyMigrationError as JsonMergeLegacyMigrationError,
+} from '../src/json-merge.mjs';
+import {
   HOME_TEXT_EXTENSIONS,
   desanitizeAntigravityHooksEntry,
   desanitizeAntigravityMcpEntry,
   desanitizeHomeText,
   desanitizeSidecarConfig,
+  desanitizeSidecarPrompt,
   isHomeTextFile,
   normalizePlatformPath,
   renderAntigravityHooksEntry,
@@ -14,6 +23,7 @@ import {
   renderCodexConfig,
   renderHomeText,
   renderSidecarConfig,
+  renderSidecarPrompt,
   toPosixPath,
 } from '../src/placeholders.mjs';
 
@@ -570,5 +580,429 @@ test('desanitizeSidecarConfig 在 macOS 与 Windows 下同行多路径说明、�
   assert.deepEqual(
     desanitizeSidecarConfig(renderedMacDoc, { homeDir: macCtx.homeDir, platform: 'darwin' }),
     macDocOnly,
+  );
+});
+
+test('src/errors.mjs 独立导出错误类并与 src/json-merge.mjs 保持同引用', () => {
+  assert.equal(ErrorsConfigMergeError, JsonMergeConfigMergeError);
+  assert.equal(ErrorsLegacyMigrationError, JsonMergeLegacyMigrationError);
+
+  const mergeErr = new ErrorsConfigMergeError('bad placeholder');
+  assert.equal(mergeErr instanceof Error, true);
+  assert.equal(mergeErr.name, 'ConfigMergeError');
+  assert.equal(mergeErr.exitCode, 3);
+
+  const legacyErr = new ErrorsLegacyMigrationError('legacy conflict');
+  assert.equal(legacyErr instanceof Error, true);
+  assert.equal(legacyErr.name, 'LegacyMigrationError');
+  assert.equal(legacyErr.exitCode, 3);
+});
+
+test('hooks.json 新 wrapper 形态跨平台往返、裸 node 升级、缺参 fail-fast 与旧模板兼容', () => {
+  const wrapperTemplate = {
+    SessionStart: [
+      {
+        type: 'command',
+        command:
+          '"{{NODE_BIN}}" "{{HOME}}/.claude-mem/scripts/antigravity-hook-wrapper.mjs" "{{BUN_BIN}}" "{{HOME}}/.claude/plugins/marketplaces/thedotmack/plugin/scripts/worker-service.cjs" context',
+        timeout: 30,
+      },
+    ],
+    PreInvocation: [
+      {
+        type: 'command',
+        command:
+          '"{{NODE_BIN}}" "{{HOME}}/.claude-mem/scripts/antigravity-hook-wrapper.mjs" "{{BUN_BIN}}" "{{HOME}}/.claude/plugins/marketplaces/thedotmack/plugin/scripts/worker-service.cjs" session-init',
+        timeout: 30,
+      },
+    ],
+    PostToolUse: [
+      {
+        matcher: '*',
+        hooks: [
+          {
+            type: 'command',
+            command:
+              '"{{NODE_BIN}}" "{{HOME}}/.claude-mem/scripts/antigravity-hook-wrapper.mjs" "{{BUN_BIN}}" "{{HOME}}/.claude/plugins/marketplaces/thedotmack/plugin/scripts/worker-service.cjs" observation',
+            timeout: 30,
+          },
+        ],
+      },
+    ],
+    PostInvocation: [
+      {
+        type: 'command',
+        command:
+          '"{{NODE_BIN}}" "{{HOME}}/.claude-mem/scripts/antigravity-hook-wrapper.mjs" "{{BUN_BIN}}" "{{HOME}}/.claude/plugins/marketplaces/thedotmack/plugin/scripts/worker-service.cjs" observation',
+        timeout: 30,
+      },
+    ],
+    Stop: [
+      {
+        type: 'command',
+        command:
+          '"{{NODE_BIN}}" "{{HOME}}/.claude-mem/scripts/antigravity-hook-wrapper.mjs" "{{BUN_BIN}}" "{{HOME}}/.claude/plugins/marketplaces/thedotmack/plugin/scripts/worker-service.cjs" summarize',
+        timeout: 30,
+      },
+    ],
+  };
+
+  // win32 含空格 nodeBin / bunBin / homeDir：纯反斜杠、四段双引号
+  const winCtx = {
+    homeDir: 'C:\\Users\\Alice Smith',
+    nodeBin: 'C:\\Program Files\\nodejs\\node.exe',
+    bunBin: 'C:\\Program Files\\bun\\bun.exe',
+    platform: 'win32',
+  };
+  const renderedWin = renderAntigravityHooksEntry(wrapperTemplate, winCtx);
+  assert.equal(
+    renderedWin.SessionStart[0].command,
+    '"C:\\Program Files\\nodejs\\node.exe" "C:\\Users\\Alice Smith\\.claude-mem\\scripts\\antigravity-hook-wrapper.mjs" "C:\\Program Files\\bun\\bun.exe" "C:\\Users\\Alice Smith\\.claude\\plugins\\marketplaces\\thedotmack\\plugin\\scripts\\worker-service.cjs" context',
+  );
+  assert.equal(
+    renderedWin.PostToolUse[0].hooks[0].command,
+    '"C:\\Program Files\\nodejs\\node.exe" "C:\\Users\\Alice Smith\\.claude-mem\\scripts\\antigravity-hook-wrapper.mjs" "C:\\Program Files\\bun\\bun.exe" "C:\\Users\\Alice Smith\\.claude\\plugins\\marketplaces\\thedotmack\\plugin\\scripts\\worker-service.cjs" observation',
+  );
+  assert.doesNotMatch(renderedWin.SessionStart[0].command, /\//);
+  assert.deepEqual(desanitizeAntigravityHooksEntry(renderedWin, winCtx), wrapperTemplate);
+
+  // darwin Volta（nodeBin 位于 homeDir 内部）
+  const macCtx = {
+    homeDir: '/Users/alice',
+    nodeBin: '/Users/alice/.volta/bin/node',
+    bunBin: '/Users/alice/.bun/bin/bun',
+    platform: 'darwin',
+  };
+  const renderedMac = renderAntigravityHooksEntry(wrapperTemplate, macCtx);
+  assert.equal(
+    renderedMac.PreInvocation[0].command,
+    '"/Users/alice/.volta/bin/node" "/Users/alice/.claude-mem/scripts/antigravity-hook-wrapper.mjs" "/Users/alice/.bun/bin/bun" "/Users/alice/.claude/plugins/marketplaces/thedotmack/plugin/scripts/worker-service.cjs" session-init',
+  );
+  assert.deepEqual(desanitizeAntigravityHooksEntry(renderedMac, macCtx), wrapperTemplate);
+
+  // 裸 node / node.exe 命令脱敏升级为标准占位符形态
+  const bareWrapperHome = {
+    SessionStart: [
+      {
+        type: 'command',
+        command:
+          'node /Users/alice/.claude-mem/scripts/antigravity-hook-wrapper.mjs /Users/alice/.bun/bin/bun /Users/alice/.claude/plugins/marketplaces/thedotmack/plugin/scripts/worker-service.cjs context',
+        timeout: 30,
+      },
+    ],
+    Stop: [
+      {
+        type: 'command',
+        command:
+          'node /Users/alice/.claude-mem/scripts/antigravity-hook-wrapper.mjs /Users/alice/.bun/bin/bun /Users/alice/.claude/plugins/marketplaces/thedotmack/plugin/scripts/worker-service.cjs summarize --dir /Users/alice/.claude-mem',
+        timeout: 30,
+      },
+    ],
+  };
+  assert.deepEqual(
+    desanitizeAntigravityHooksEntry(bareWrapperHome, { homeDir: '/Users/alice', platform: 'darwin' }),
+    {
+      SessionStart: wrapperTemplate.SessionStart,
+      Stop: [
+        {
+          type: 'command',
+          command:
+            '"{{NODE_BIN}}" "{{HOME}}/.claude-mem/scripts/antigravity-hook-wrapper.mjs" "{{BUN_BIN}}" "{{HOME}}/.claude/plugins/marketplaces/thedotmack/plugin/scripts/worker-service.cjs" summarize --dir {{HOME}}/.claude-mem',
+          timeout: 30,
+        },
+      ],
+    },
+  );
+
+  const bareWinWrapperHome = {
+    SessionStart: [
+      {
+        type: 'command',
+        command:
+          'NODE.EXE c:\\users\\alice smith\\.claude-mem\\scripts\\antigravity-hook-wrapper.mjs C:/Users/Alice Smith/.bun/bin/bun.exe C:\\Users\\Alice Smith\\.claude\\plugins\\marketplaces\\thedotmack\\plugin\\scripts\\worker-service.cjs context --dir c:\\users\\alice smith\\.claude-mem',
+        timeout: 30,
+      },
+    ],
+  };
+  assert.deepEqual(
+    desanitizeAntigravityHooksEntry(bareWinWrapperHome, { homeDir: winCtx.homeDir, platform: 'win32' }),
+    {
+      SessionStart: [
+        {
+          type: 'command',
+          command:
+            '"{{NODE_BIN}}" "{{HOME}}/.claude-mem/scripts/antigravity-hook-wrapper.mjs" "{{BUN_BIN}}" "{{HOME}}/.claude/plugins/marketplaces/thedotmack/plugin/scripts/worker-service.cjs" context --dir {{HOME}}/.claude-mem',
+          timeout: 30,
+        },
+      ],
+    },
+  );
+
+  // 无引号裸占位符模板经 renderAntigravityHooksEntry 渲染后同样生成双引号规范化路径
+  const unquotedWrapperTemplate = {
+    SessionStart: [
+      {
+        type: 'command',
+        command:
+          '{{NODE_BIN}} {{HOME}}/.claude-mem/scripts/antigravity-hook-wrapper.mjs {{BUN_BIN}} {{HOME}}/.claude/plugins/marketplaces/thedotmack/plugin/scripts/worker-service.cjs context',
+        timeout: 30,
+      },
+    ],
+  };
+  assert.equal(
+    renderAntigravityHooksEntry(unquotedWrapperTemplate, winCtx).SessionStart[0].command,
+    renderedWin.SessionStart[0].command,
+  );
+  assert.equal(
+    renderAntigravityHooksEntry(unquotedWrapperTemplate, macCtx).SessionStart[0].command,
+    '"/Users/alice/.volta/bin/node" "/Users/alice/.claude-mem/scripts/antigravity-hook-wrapper.mjs" "/Users/alice/.bun/bin/bun" "/Users/alice/.claude/plugins/marketplaces/thedotmack/plugin/scripts/worker-service.cjs" context',
+  );
+
+  // 缺/空白入参 fail-fast 校验
+  for (const badNode of [undefined, null, '', '   ', 123]) {
+    assert.throws(
+      () =>
+        renderAntigravityHooksEntry(wrapperTemplate, {
+          homeDir: '/Users/alice',
+          nodeBin: badNode,
+          bunBin: '/Users/alice/.bun/bin/bun',
+          platform: 'darwin',
+        }),
+      (err) => err instanceof ErrorsConfigMergeError && err.exitCode === 3,
+    );
+  }
+  for (const badBun of [undefined, null, '', '   ']) {
+    assert.throws(
+      () =>
+        renderAntigravityHooksEntry(wrapperTemplate, {
+          homeDir: '/Users/alice',
+          nodeBin: '/Users/alice/.volta/bin/node',
+          bunBin: badBun,
+          platform: 'darwin',
+        }),
+      (err) => err instanceof ErrorsConfigMergeError && err.exitCode === 3,
+    );
+  }
+  for (const badHome of [undefined, null, '', '   ']) {
+    assert.throws(
+      () =>
+        renderAntigravityHooksEntry(wrapperTemplate, {
+          homeDir: badHome,
+          nodeBin: '/Users/alice/.volta/bin/node',
+          bunBin: '/Users/alice/.bun/bin/bun',
+          platform: 'darwin',
+        }),
+      (err) => err instanceof ErrorsConfigMergeError && err.exitCode === 3,
+    );
+  }
+
+  // 向后兼容：旧模板不含 {{NODE_BIN}} 且不传 nodeBin 时正常工作
+  const legacyDirect = {
+    SessionStart: [
+      {
+        type: 'command',
+        command: '"{{BUN_BIN}}" "{{HOME}}/.claude/plugins/marketplaces/thedotmack/plugin/scripts/worker-service.cjs" context',
+        timeout: 30,
+      },
+    ],
+  };
+  const renderedLegacy = renderAntigravityHooksEntry(legacyDirect, {
+    homeDir: '/Users/alice',
+    bunBin: '/Users/alice/.bun/bin/bun',
+    platform: 'darwin',
+  });
+  assert.equal(
+    renderedLegacy.SessionStart[0].command,
+    '"/Users/alice/.bun/bin/bun" "/Users/alice/.claude/plugins/marketplaces/thedotmack/plugin/scripts/worker-service.cjs" context',
+  );
+});
+
+test('sidecar.json command 双向渲染/脱敏及非 node 命令保护', () => {
+  const sidecarTemplate = {
+    display_name: 'claude-mem personal 提炼',
+    command: '{{NODE_BIN}}',
+    args: ['scheduler.mjs'],
+    env: {
+      DISTILL_MODEL: 'gemini-4-neon-xhigh',
+    },
+    restart_policy: 'always',
+    agent_permissions: {
+      access_grants: [
+        'command({{NODE_BIN}} {{HOME}}/.claude-mem/scripts/collect-personal-distill.mjs)',
+        'read_file({{HOME}}/.claude-mem/state/personal-distill-batch.json)',
+      ],
+    },
+  };
+
+  // win32 正向渲染纯反斜杠且往返零 diff
+  const winCtx = {
+    homeDir: 'C:\\Users\\Alice Smith',
+    nodeBin: 'C:\\Program Files\\nodejs\\node.exe',
+    platform: 'win32',
+  };
+  const renderedWin = renderSidecarConfig(sidecarTemplate, winCtx);
+  assert.equal(renderedWin.command, 'C:\\Program Files\\nodejs\\node.exe');
+  assert.doesNotMatch(renderedWin.command, /\//);
+  assert.deepEqual(renderedWin.args, ['scheduler.mjs']);
+  assert.equal(
+    renderedWin.agent_permissions.access_grants[0],
+    'command(C:/Program Files/nodejs/node.exe C:/Users/Alice Smith/.claude-mem/scripts/collect-personal-distill.mjs)',
+  );
+  assert.deepEqual(
+    desanitizeSidecarConfig(renderedWin, { homeDir: winCtx.homeDir, platform: 'win32' }),
+    sidecarTemplate,
+  );
+
+  // darwin Volta 正向渲染纯正斜杠且往返零 diff
+  const macCtx = {
+    homeDir: '/Users/alice',
+    nodeBin: '/Users/alice/.volta/bin/node',
+    platform: 'darwin',
+  };
+  const renderedMac = renderSidecarConfig(sidecarTemplate, macCtx);
+  assert.equal(renderedMac.command, '/Users/alice/.volta/bin/node');
+  assert.deepEqual(
+    desanitizeSidecarConfig(renderedMac, { homeDir: macCtx.homeDir, platform: 'darwin' }),
+    sidecarTemplate,
+  );
+
+  // 裸 node / node.exe、任意绝对路径与 nodeBin 规范化等价均可脱敏为 {{NODE_BIN}}
+  for (const variant of [
+    { command: 'node', ctx: { homeDir: '/Users/alice', platform: 'darwin' } },
+    { command: 'node.exe', ctx: { homeDir: 'C:\\Users\\Alice Smith', platform: 'win32' } },
+    { command: '/opt/node-22/bin/node', ctx: { homeDir: '/Users/alice', platform: 'darwin' } },
+    {
+      command: '"C:/Custom/Wrapper/"',
+      ctx: { homeDir: 'C:\\Users\\Alice Smith', nodeBin: 'C:\\custom\\wrapper', platform: 'win32' },
+    },
+  ]) {
+    const out = desanitizeSidecarConfig({ command: variant.command, args: ['scheduler.mjs'] }, variant.ctx);
+    assert.equal(out.command, '{{NODE_BIN}}', `应当还原为 {{NODE_BIN}}: ${variant.command}`);
+  }
+
+  // 非 node 命令保护：不替换为 {{NODE_BIN}}，且不污染 args / access_grants 中的同路径文本
+  const nonNodeHome = {
+    command: '/Users/alice/bin/custom-runner',
+    args: [
+      'scheduler.mjs',
+      '执行 /Users/alice/bin/custom-runner 处理任务',
+    ],
+    agent_permissions: {
+      access_grants: [
+        'read_file(/Users/alice/bin/custom-runner)',
+        'command(/Users/alice/bin/custom-runner --check)',
+      ],
+    },
+  };
+  assert.deepEqual(
+    desanitizeSidecarConfig(nonNodeHome, {
+      homeDir: '/Users/alice',
+      nodeBin: '/Users/alice/.volta/bin/node',
+      platform: 'darwin',
+    }),
+    {
+      command: '{{HOME}}/bin/custom-runner',
+      args: [
+        'scheduler.mjs',
+        '执行 {{HOME}}/bin/custom-runner 处理任务',
+      ],
+      agent_permissions: {
+        access_grants: [
+          'read_file({{HOME}}/bin/custom-runner)',
+          'command({{HOME}}/bin/custom-runner --check)',
+        ],
+      },
+    },
+  );
+
+  // Windows 含空格子目录中的非 node command 双向往返零 diff，不残留反斜杠
+  const winNonNodeTemplate = {
+    command: '{{HOME}}/My Tools/custom-runner.exe',
+    args: ['scheduler.mjs'],
+  };
+  const renderedWinNonNode = renderSidecarConfig(winNonNodeTemplate, winCtx);
+  assert.equal(renderedWinNonNode.command, 'C:\\Users\\Alice Smith\\My Tools\\custom-runner.exe');
+  assert.deepEqual(
+    desanitizeSidecarConfig(renderedWinNonNode, { homeDir: winCtx.homeDir, platform: 'win32' }),
+    winNonNodeTemplate,
+  );
+  assert.deepEqual(
+    desanitizeSidecarConfig(
+      { command: 'c:/users/alice smith/My Tools\\custom-runner.exe', args: ['scheduler.mjs'] },
+      { homeDir: winCtx.homeDir, platform: 'win32' },
+    ),
+    winNonNodeTemplate,
+  );
+});
+
+test('renderSidecarPrompt 与 desanitizeSidecarPrompt 在 darwin Volta 与 win32 含空格路径往返零 diff', () => {
+  const promptTemplate = [
+    '# 个人经验每日提炼任务',
+    '',
+    '1. 执行前置收集：',
+    '   {{NODE_BIN}} {{HOME}}/.claude-mem/scripts/collect-personal-distill.mjs --stage',
+    '2. 读取待处理批次：{{HOME}}/.claude-mem/state/personal-distill-batch.json',
+    '3. 提交写入：',
+    '   {{NODE_BIN}} {{HOME}}/.claude-mem/scripts/collect-personal-distill.mjs --commit',
+  ].join('\n');
+
+  // darwin Volta（nodeBin 位于 homeDir 内）
+  const macCtx = {
+    homeDir: '/Users/alice',
+    nodeBin: '/Users/alice/.volta/bin/node',
+    platform: 'darwin',
+  };
+  const renderedMac = renderSidecarPrompt(promptTemplate, macCtx);
+  assert.equal(
+    renderedMac,
+    [
+      '# 个人经验每日提炼任务',
+      '',
+      '1. 执行前置收集：',
+      '   /Users/alice/.volta/bin/node /Users/alice/.claude-mem/scripts/collect-personal-distill.mjs --stage',
+      '2. 读取待处理批次：/Users/alice/.claude-mem/state/personal-distill-batch.json',
+      '3. 提交写入：',
+      '   /Users/alice/.volta/bin/node /Users/alice/.claude-mem/scripts/collect-personal-distill.mjs --commit',
+    ].join('\n'),
+  );
+  assert.equal(
+    desanitizeSidecarPrompt(renderedMac, { homeDir: macCtx.homeDir, platform: 'darwin' }),
+    promptTemplate,
+  );
+
+  // win32 含空格 node.exe + 含空格 homeDir
+  const winCtx = {
+    homeDir: 'C:\\Users\\Alice Smith',
+    nodeBin: 'C:\\Program Files\\nodejs\\node.exe',
+    platform: 'win32',
+  };
+  const renderedWin = renderSidecarPrompt(promptTemplate, winCtx);
+  assert.equal(
+    renderedWin,
+    [
+      '# 个人经验每日提炼任务',
+      '',
+      '1. 执行前置收集：',
+      '   "C:/Program Files/nodejs/node.exe" "C:/Users/Alice Smith/.claude-mem/scripts/collect-personal-distill.mjs" --stage',
+      '2. 读取待处理批次：C:/Users/Alice Smith/.claude-mem/state/personal-distill-batch.json',
+      '3. 提交写入：',
+      '   "C:/Program Files/nodejs/node.exe" "C:/Users/Alice Smith/.claude-mem/scripts/collect-personal-distill.mjs" --commit',
+    ].join('\n'),
+  );
+  assert.equal(
+    desanitizeSidecarPrompt(renderedWin, { homeDir: winCtx.homeDir, platform: 'win32' }),
+    promptTemplate,
+  );
+
+  // win32 Volta（nodeBin 位于含空格 homeDir 内）
+  const winVoltaCtx = {
+    homeDir: 'C:\\Users\\Alice Smith',
+    nodeBin: 'C:\\Users\\Alice Smith\\AppData\\Local\\Volta\\bin\\node.exe',
+    platform: 'win32',
+  };
+  const renderedWinVolta = renderSidecarPrompt(promptTemplate, winVoltaCtx);
+  assert.equal(
+    desanitizeSidecarPrompt(renderedWinVolta, { homeDir: winVoltaCtx.homeDir, platform: 'win32' }),
+    promptTemplate,
   );
 });

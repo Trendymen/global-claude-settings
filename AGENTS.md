@@ -21,12 +21,15 @@
 | `codex/config.toml` | **刻意不覆盖** | 渲染 `{{CODEX_HOME}}` | 人工/AI 逐段判定 |
 | `antigravity/GEMINI.md`、`antigravity/agents-rules/claude-mem-context.md` | 自动回拉并脱敏 `{{HOME}}` | 渲染 `{{HOME}}` | 脚本自动 |
 | `antigravity/plugins/codex-migrated/` 6 子项 | 自动回拉并脱敏 `{{HOME}}`（仅 `rules/`、`agents/`） | 仅写入 6 个白名单子项，保留 `agent-tools/` | 脚本自动 |
-| `antigravity/hooks.json`、`antigravity/mcp_config.json` | 仅提取 `"claude-mem"` / `mcpServers["claude-mem"]` 并脱敏 | 仅合并对应子键，保留本机其他组与 `peekaboo` | 脚本自动 |
+| `antigravity/hooks.json`、`antigravity/mcp_config.json` | 仅提取 `"claude-mem"` / `mcpServers["claude-mem"]` 并脱敏（`hooks.json` 先 `{{NODE_BIN}}` / `{{BUN_BIN}}` 后 `{{HOME}}`） | 仅合并对应子键并渲染占位符，保留本机其他组与 `peekaboo` | 脚本自动 |
 | `antigravity/sidecars/claude-mem-personal-distill/sidecar.json` | 自动回拉并按先 `{{NODE_BIN}}` 后 `{{HOME}}` 脱敏 | 渲染 `{{NODE_BIN}}` 与 `{{HOME}}` | 脚本自动 |
-| `antigravity/claude-mem/scripts/collect-personal-distill.mjs` | 自动回拉 | 原样恢复 | 脚本自动 |
+| `antigravity/sidecars/claude-mem-personal-distill/prompt.md` | 自动回拉并按先 `{{NODE_BIN}}` 后 `{{HOME}}` 脱敏 | 渲染 `{{NODE_BIN}}` 与 `{{HOME}}` | 脚本自动 |
+| `antigravity/sidecars/claude-mem-personal-distill/{scheduler-lib.mjs,scheduler.mjs,scheduler.test.mjs}` | 自动回拉 | 原样恢复 | 脚本自动 |
+| `antigravity/claude-mem/scripts/{collect-personal-distill.mjs,antigravity-hook-wrapper.mjs,antigravity-hook-wrapper.test.mjs}` | 自动回拉 | 原样恢复 | 脚本自动 |
+| `antigravity/claude-mem/workspaces/general/.claude-mem-project` | 自动回拉 | 原样恢复 | 脚本自动 |
 | `antigravity/skills.json` | **刻意不覆盖** | 幂等确保 `entries` 含 `<homeDir>/.agents/skills` | 模板固定，非必要不动 |
 | `antigravity/config.template.json` | **刻意不覆盖**，仅输出只读漂移键名 | 仅合并 15 个白名单叶路径 | 人工/AI 逐键判定 |
-| `antigravity/claude-mem/settings.template.json` | **刻意不覆盖**，仅输出只读漂移键名 | 仅合并 30 个白名单行为键 | 人工/AI 逐键判定 |
+| `antigravity/claude-mem/settings.template.json` | **刻意不覆盖**，仅输出只读漂移键名（不回拉也不误报 `CLAUDE_MEM_PROJECT_ENVIRONMENTS`） | 仅合并 30 个白名单行为键，并对 `CLAUDE_MEM_PROJECT_ENVIRONMENTS` 按项幂等补全内置 `general` 条目 | 人工/AI 逐键判定 |
 
 ## 手工审阅模板的判定边界
 
@@ -41,7 +44,7 @@
 
 ### 3. `antigravity/claude-mem/settings.template.json`
 - **应同步**：纯行为开关、模型名、端口、过滤工具列表（`CLAUDE_MEM_SKIP_TOOLS`）等跨机通用键。增减受管键时必须同步更新 `src/targets/antigravity.mjs` 的 `CLAUDE_MEM_MANAGED_KEYS`。
-- **不同步（严禁入库）**：任何含 `KEY`、`TOKEN`、`SECRET`、`PASSWORD`、`DEVICE_ID`、`PROJECT_ENVIRONMENTS` 的键。
+- **不同步（严禁入库）**：任何含 `KEY`、`TOKEN`、`SECRET`、`PASSWORD`、`DEVICE_ID`、`PROJECT_ENVIRONMENTS` 的键。其中 `CLAUDE_MEM_PROJECT_ENVIRONMENTS` 仅在 `restore` 时按项幂等确保内置 `general`（`patterns: ["~/.claude-mem/workspaces/general/**"]`，`inherit: ["personal"]`）存在并保留本机全部业务映射，`--pull-from-home` 绝不回拉该键也不将其报为模板漂移。
 
 ### 4. `shared/external-skills.json`
 - 新增或移除第三方开源 skill 时更新该清单，保持与 `shared/skills/` 零交集，且所有 `source` 与 `name` 均满足 `^[A-Za-z0-9._/@-]+$` 白名单。
@@ -49,6 +52,6 @@
 ## 同步后的必做验证
 
 1. **格式解析检查**：确认改动过的 TOML（`codex/config.toml`）与全部 JSON 模板解析无误。
-2. **全量自动化门禁**：运行 `npm run check`，确认 27 个脚本语法检查、全部 14 个测试文件及全仓库静态可移植性门禁全绿。
+2. **全量自动化门禁**：运行 `npm run check`，确认 31 个脚本语法检查、全部 16 个测试文件及全仓库静态可移植性门禁全绿。
 3. **状态与端到端核对**：运行 `node install.mjs --status` 核对双边状态；若修改了恢复逻辑或模板，在临时目录执行一次端到端恢复并用 `scripts/verify-restore.mjs` 校验。
 4. **双平台 CI 确认**：推送后确认 GitHub Actions `restore-macos` 与 `restore-windows` 全绿。

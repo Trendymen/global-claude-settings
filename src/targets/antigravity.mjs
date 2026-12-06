@@ -73,6 +73,14 @@ export const CLAUDE_MEM_EXCLUDED_KEYS = Object.freeze([
   'CLAUDE_MEM_PROJECT_ENVIRONMENTS',
 ]);
 
+export const REQUIRED_CLAUDE_MEM_PROJECT_ENVIRONMENTS = Object.freeze([
+  Object.freeze({
+    name: 'general',
+    patterns: Object.freeze(['~/.claude-mem/workspaces/general/**']),
+    inherit: Object.freeze(['personal']),
+  }),
+]);
+
 export const CODEX_MIGRATED_SUBENTRIES = Object.freeze([
   Object.freeze({ name: 'plugin.json', kind: 'file', placeholderMode: 'none' }),
   Object.freeze({ name: 'mcp_config.json', kind: 'file', placeholderMode: 'none' }),
@@ -95,6 +103,7 @@ const CLAUDE_MEM_SETTINGS_MERGE_SPEC = Object.freeze({
   mode: 'flat',
   managedKeys: CLAUDE_MEM_MANAGED_KEYS,
   excludedKeys: CLAUDE_MEM_EXCLUDED_KEYS,
+  requiredProjectEnvironments: REQUIRED_CLAUDE_MEM_PROJECT_ENVIRONMENTS,
 });
 
 function assertPlatform(platform) {
@@ -236,6 +245,34 @@ export function buildAntigravityEntries({ platform, homeDir, repoRoot, mode }) {
       placeholderMode: 'sidecar-json',
     }),
     makeEntry({
+      id: 'antigravity:sidecars/claude-mem-personal-distill/prompt.md',
+      kind: 'file',
+      repoSegments: ['antigravity', 'sidecars', 'claude-mem-personal-distill', 'prompt.md'],
+      homeSegments: ['.gemini', 'config', 'sidecars', 'claude-mem-personal-distill', 'prompt.md'],
+      placeholderMode: 'sidecar-prompt',
+    }),
+    makeEntry({
+      id: 'antigravity:sidecars/claude-mem-personal-distill/scheduler-lib.mjs',
+      kind: 'file',
+      repoSegments: ['antigravity', 'sidecars', 'claude-mem-personal-distill', 'scheduler-lib.mjs'],
+      homeSegments: ['.gemini', 'config', 'sidecars', 'claude-mem-personal-distill', 'scheduler-lib.mjs'],
+      placeholderMode: 'none',
+    }),
+    makeEntry({
+      id: 'antigravity:sidecars/claude-mem-personal-distill/scheduler.mjs',
+      kind: 'file',
+      repoSegments: ['antigravity', 'sidecars', 'claude-mem-personal-distill', 'scheduler.mjs'],
+      homeSegments: ['.gemini', 'config', 'sidecars', 'claude-mem-personal-distill', 'scheduler.mjs'],
+      placeholderMode: 'none',
+    }),
+    makeEntry({
+      id: 'antigravity:sidecars/claude-mem-personal-distill/scheduler.test.mjs',
+      kind: 'file',
+      repoSegments: ['antigravity', 'sidecars', 'claude-mem-personal-distill', 'scheduler.test.mjs'],
+      homeSegments: ['.gemini', 'config', 'sidecars', 'claude-mem-personal-distill', 'scheduler.test.mjs'],
+      placeholderMode: 'none',
+    }),
+    makeEntry({
       id: 'antigravity:claude-mem/settings.json',
       kind: 'file',
       repoSegments: ['antigravity', 'claude-mem', 'settings.template.json'],
@@ -249,6 +286,27 @@ export function buildAntigravityEntries({ platform, homeDir, repoRoot, mode }) {
       kind: 'file',
       repoSegments: ['antigravity', 'claude-mem', 'scripts', 'collect-personal-distill.mjs'],
       homeSegments: ['.claude-mem', 'scripts', 'collect-personal-distill.mjs'],
+      placeholderMode: 'none',
+    }),
+    makeEntry({
+      id: 'antigravity:claude-mem/scripts/antigravity-hook-wrapper.mjs',
+      kind: 'file',
+      repoSegments: ['antigravity', 'claude-mem', 'scripts', 'antigravity-hook-wrapper.mjs'],
+      homeSegments: ['.claude-mem', 'scripts', 'antigravity-hook-wrapper.mjs'],
+      placeholderMode: 'none',
+    }),
+    makeEntry({
+      id: 'antigravity:claude-mem/scripts/antigravity-hook-wrapper.test.mjs',
+      kind: 'file',
+      repoSegments: ['antigravity', 'claude-mem', 'scripts', 'antigravity-hook-wrapper.test.mjs'],
+      homeSegments: ['.claude-mem', 'scripts', 'antigravity-hook-wrapper.test.mjs'],
+      placeholderMode: 'none',
+    }),
+    makeEntry({
+      id: 'antigravity:claude-mem/workspaces/general/.claude-mem-project',
+      kind: 'file',
+      repoSegments: ['antigravity', 'claude-mem', 'workspaces', 'general', '.claude-mem-project'],
+      homeSegments: ['.claude-mem', 'workspaces', 'general', '.claude-mem-project'],
       placeholderMode: 'none',
     }),
     ...CODEX_MIGRATED_SUBENTRIES.map((sub) =>

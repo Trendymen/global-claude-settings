@@ -3,14 +3,14 @@
     "SessionStart": [
       {
         "type": "command",
-        "command": "\"{{BUN_BIN}}\" \"{{HOME}}/.claude/plugins/marketplaces/thedotmack/plugin/scripts/worker-service.cjs\" hook antigravity-cli context",
+        "command": "\"{{NODE_BIN}}\" \"{{HOME}}/.claude-mem/scripts/antigravity-hook-wrapper.mjs\" \"{{BUN_BIN}}\" \"{{HOME}}/.claude/plugins/marketplaces/thedotmack/plugin/scripts/worker-service.cjs\" context",
         "timeout": 30
       }
     ],
     "PreInvocation": [
       {
         "type": "command",
-        "command": "\"{{BUN_BIN}}\" \"{{HOME}}/.claude/plugins/marketplaces/thedotmack/plugin/scripts/worker-service.cjs\" hook antigravity-cli session-init",
+        "command": "\"{{NODE_BIN}}\" \"{{HOME}}/.claude-mem/scripts/antigravity-hook-wrapper.mjs\" \"{{BUN_BIN}}\" \"{{HOME}}/.claude/plugins/marketplaces/thedotmack/plugin/scripts/worker-service.cjs\" session-init",
         "timeout": 30
       }
     ],
@@ -20,7 +20,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "\"{{BUN_BIN}}\" \"{{HOME}}/.claude/plugins/marketplaces/thedotmack/plugin/scripts/worker-service.cjs\" hook antigravity-cli observation",
+            "command": "\"{{NODE_BIN}}\" \"{{HOME}}/.claude-mem/scripts/antigravity-hook-wrapper.mjs\" \"{{BUN_BIN}}\" \"{{HOME}}/.claude/plugins/marketplaces/thedotmack/plugin/scripts/worker-service.cjs\" observation",
             "timeout": 30
           }
         ]
@@ -29,14 +29,14 @@
     "PostInvocation": [
       {
         "type": "command",
-        "command": "\"{{BUN_BIN}}\" \"{{HOME}}/.claude/plugins/marketplaces/thedotmack/plugin/scripts/worker-service.cjs\" hook antigravity-cli observation",
+        "command": "\"{{NODE_BIN}}\" \"{{HOME}}/.claude-mem/scripts/antigravity-hook-wrapper.mjs\" \"{{BUN_BIN}}\" \"{{HOME}}/.claude/plugins/marketplaces/thedotmack/plugin/scripts/worker-service.cjs\" observation",
         "timeout": 30
       }
     ],
     "Stop": [
       {
         "type": "command",
-        "command": "\"{{BUN_BIN}}\" \"{{HOME}}/.claude/plugins/marketplaces/thedotmack/plugin/scripts/worker-service.cjs\" hook antigravity-cli summarize",
+        "command": "\"{{NODE_BIN}}\" \"{{HOME}}/.claude-mem/scripts/antigravity-hook-wrapper.mjs\" \"{{BUN_BIN}}\" \"{{HOME}}/.claude/plugins/marketplaces/thedotmack/plugin/scripts/worker-service.cjs\" summarize",
         "timeout": 30
       }
     ]

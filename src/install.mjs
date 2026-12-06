@@ -48,7 +48,7 @@ function cleanGitEnv(baseEnv = process.env) {
   return env;
 }
 
-function probeExecutableInPath(candidates, env, platform, fs) {
+function probeExecutableInPath(candidates, env, platform, checkExists) {
   const pathKey = Object.keys(env ?? {}).find((k) => k.toLowerCase() === 'path');
   const rawPath = pathKey ? env[pathKey] : '';
   if (typeof rawPath !== 'string' || !rawPath) return null;
@@ -60,7 +60,7 @@ function probeExecutableInPath(candidates, env, platform, fs) {
     if (!trimmed) continue;
     for (const name of candidates) {
       const candidate = pathApi.join(trimmed, name);
-      if (fs.existsSync(candidate)) return candidate;
+      if (checkExists(candidate)) return candidate;
     }
   }
   return null;
@@ -72,9 +72,11 @@ export function detectRuntimeBins({
   env = process.env,
   execPath = process.execPath,
   fs = defaultFs,
+  existsSync,
   overrides = {},
 } = {}) {
   const pathApi = platform === 'win32' ? path.win32 : path.posix;
+  const checkExists = typeof existsSync === 'function' ? existsSync : (target) => fs.existsSync(target);
 
   let nodeBin;
   let nodeSource;
@@ -88,7 +90,7 @@ export function detectRuntimeBins({
           ? pathApi.join(env.VOLTA_HOME, 'bin', 'node.exe')
           : pathApi.join(homeDir, 'AppData', 'Local', 'Volta', 'bin', 'node.exe')
         : pathApi.join(homeDir, '.volta', 'bin', 'node');
-    if (fs.existsSync(voltaShim)) {
+    if (checkExists(voltaShim)) {
       nodeBin = voltaShim;
       nodeSource = 'volta';
     } else {
@@ -107,9 +109,9 @@ export function detectRuntimeBins({
 
   if (overrides.bunBin) {
     bunBin = overrides.bunBin;
-    bunDetected = fs.existsSync(overrides.bunBin);
+    bunDetected = checkExists(overrides.bunBin);
     bunSource = 'flag';
-  } else if (fs.existsSync(defaultBun)) {
+  } else if (checkExists(defaultBun)) {
     bunBin = defaultBun;
     bunDetected = true;
     bunSource = 'home';
@@ -118,10 +120,15 @@ export function detectRuntimeBins({
       platform === 'win32' ? ['bun.exe', 'bun.cmd'] : ['bun'],
       env,
       platform,
-      fs,
+      checkExists,
     );
     if (found) {
-      bunBin = found;
+      if (platform === 'win32' && pathApi.basename(found).toLowerCase() === 'bun.cmd') {
+        const directExe = pathApi.join(pathApi.dirname(found), 'node_modules', 'bun', 'bin', 'bun.exe');
+        bunBin = checkExists(directExe) ? directExe : found;
+      } else {
+        bunBin = found;
+      }
       bunDetected = true;
       bunSource = 'path';
     } else {
