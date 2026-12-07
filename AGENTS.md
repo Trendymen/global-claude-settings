@@ -9,7 +9,7 @@
    - **仅本机有较新改动**：自动项执行 `--pull-from-home`（按需加 `--target`），手工模板项按下方边界人工审阅合入仓库。
    - **仅仓库有较新改动**：执行 `node install.mjs`（先 `--dry-run` 确认计划）同步到本机。
    - **双边均有独立改动**：先在内存中或人工逐项做语义合并，向用户核对 diff 后，再同步到仓库与本机，确保双方一致且不丢失任一侧改动。
-3. **敏感信息零入库、零回显**：严禁把 `CLAUDE_MEM_GEMINI_API_KEY`、OAuth Token、设备 UUID、本机用户名路径（`/Users/<name>`、`C:\Users\<name>`）或 `CLAUDE_MEM_PROJECT_ENVIRONMENTS` 写入仓库或打印到日志。
+3. **敏感信息零入库、零回显**：严禁把 `CLAUDE_MEM_OPENAI_COMPAT_API_KEY`、`CLAUDE_MEM_GEMINI_API_KEY`、OAuth Token、设备 UUID、本机用户名路径（`/Users/<name>`、`C:\Users\<name>`）或 `CLAUDE_MEM_PROJECT_ENVIRONMENTS` 写入仓库或打印到日志。
 
 ## 三层同步矩阵：脚本自动 vs 人工/AI 审阅
 
@@ -29,7 +29,7 @@
 | `antigravity/claude-mem/workspaces/general/.claude-mem-project` | 自动回拉 | 原样恢复 | 脚本自动 |
 | `antigravity/skills.json` | **刻意不覆盖** | 幂等确保 `entries` 含 `<homeDir>/.agents/skills` | 模板固定，非必要不动 |
 | `antigravity/config.template.json` | **刻意不覆盖**，仅输出只读漂移键名 | 仅合并 15 个白名单叶路径 | 人工/AI 逐键判定 |
-| `antigravity/claude-mem/settings.template.json` | **刻意不覆盖**，仅输出只读漂移键名（不回拉也不误报 `CLAUDE_MEM_PROJECT_ENVIRONMENTS`） | 仅合并 30 个白名单行为键，并对 `CLAUDE_MEM_PROJECT_ENVIRONMENTS` 按项幂等补全内置 `general` 条目 | 人工/AI 逐键判定 |
+| `antigravity/claude-mem/settings.template.json` | **刻意不覆盖**，仅输出只读漂移键名（不回拉也不误报 `CLAUDE_MEM_PROJECT_ENVIRONMENTS`） | 仅合并 35 个白名单行为键，并对 `CLAUDE_MEM_PROJECT_ENVIRONMENTS` 按项幂等补全内置 `general` 条目 | 人工/AI 逐键判定 |
 
 ## 手工审阅模板的判定边界
 

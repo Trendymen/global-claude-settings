@@ -25,6 +25,7 @@ import {
 import { SHARED_SKILLS, buildSharedEntries } from '../src/targets/shared.mjs';
 import { buildCodexEntries } from '../src/targets/codex.mjs';
 import {
+  CLAUDE_MEM_EXCLUDED_KEYS,
   CLAUDE_MEM_MANAGED_KEYS,
   CODEX_MIGRATED_SUBENTRIES,
   MANAGED_ANTIGRAVITY_CONFIG_PATHS,
@@ -559,12 +560,25 @@ test('Target Adapter 模板白名单与声明精确对齐且不含敏感/设备 
   assert.equal(MANAGED_ANTIGRAVITY_CONFIG_PATHS.length, 15);
   assert.deepEqual(templatePaths, declaredPaths);
 
-  // 2. settings.template.json ↔ CLAUDE_MEM_MANAGED_KEYS (30 项)，零敏感/UUID/项目映射键
+  // 2. settings.template.json ↔ CLAUDE_MEM_MANAGED_KEYS (35 项)，零敏感/UUID/项目映射键
   const settingsTemplate = loadJson('antigravity/claude-mem/settings.template.json');
   const templateKeys = Object.keys(settingsTemplate).sort();
   const declaredKeys = [...CLAUDE_MEM_MANAGED_KEYS].sort();
-  assert.equal(CLAUDE_MEM_MANAGED_KEYS.length, 30);
+  assert.equal(CLAUDE_MEM_MANAGED_KEYS.length, 35);
   assert.deepEqual(templateKeys, declaredKeys);
+  assert.equal(settingsTemplate.CLAUDE_MEM_PROVIDER, 'openai-compatible');
+  assert.equal(settingsTemplate.CLAUDE_MEM_OPENAI_COMPAT_PRESET, 'custom');
+  assert.equal(
+    settingsTemplate.CLAUDE_MEM_OPENAI_COMPAT_BASE_URL,
+    'https://generativelanguage.googleapis.com/v1beta/openai',
+  );
+  assert.equal(settingsTemplate.CLAUDE_MEM_OPENAI_COMPAT_MODEL, 'gemini-4-hydrogen');
+  assert.equal(settingsTemplate.CLAUDE_MEM_OPENAI_COMPAT_REASONING_EFFORT, 'low');
+  assert.equal(settingsTemplate.CLAUDE_MEM_OPENAI_COMPAT_OBSERVATION_BATCH_SIZE, '5');
+  assert.equal(settingsTemplate.CLAUDE_MEM_GEMINI_MODEL, 'gemini-flash-latest');
+  assert.equal(settingsTemplate.CLAUDE_MEM_GEMINI_RATE_LIMITING_ENABLED, 'true');
+  assert.equal(CLAUDE_MEM_EXCLUDED_KEYS.includes('CLAUDE_MEM_OPENAI_COMPAT_API_KEY'), true);
+  assert.equal(CLAUDE_MEM_EXCLUDED_KEYS.includes('CLAUDE_MEM_GEMINI_API_KEY'), true);
 
   const forbiddenKeyRe = /(KEY|TOKEN|SECRET|PASSWORD|DEVICE_ID|PROJECT_ENVIRONMENTS)/i;
   for (const key of templateKeys) {
@@ -672,7 +686,11 @@ test('Target Adapter 模板白名单与声明精确对齐且不含敏感/设备 
   assert.equal(configDrift.differs, false);
 
   const settingsDrift = diagnoseWhitelistedDrift(
-    JSON.stringify({ ...settingsTemplate, CLAUDE_MEM_GEMINI_API_KEY: 'secret-placeholder' }),
+    JSON.stringify({
+      ...settingsTemplate,
+      CLAUDE_MEM_OPENAI_COMPAT_API_KEY: 'openai-compat-secret-placeholder',
+      CLAUDE_MEM_GEMINI_API_KEY: 'secret-placeholder',
+    }),
     settingsTemplate,
     settingsDiagEntry.mergeSpec,
     { filePath: settingsDiagEntry.homePath },
@@ -680,7 +698,11 @@ test('Target Adapter 模板白名单与声明精确对齐且不含敏感/设备 
   assert.equal(settingsDrift.differs, false);
 
   const settingsStatusDrift = diagnoseWhitelistedDrift(
-    JSON.stringify({ ...settingsTemplate, CLAUDE_MEM_GEMINI_API_KEY: 'secret-placeholder' }),
+    JSON.stringify({
+      ...settingsTemplate,
+      CLAUDE_MEM_OPENAI_COMPAT_API_KEY: 'openai-compat-secret-placeholder',
+      CLAUDE_MEM_GEMINI_API_KEY: 'secret-placeholder',
+    }),
     settingsTemplate,
     settingsDiagEntry.mergeSpec,
     { filePath: settingsDiagEntry.homePath, includeRequiredProjectEnvironments: true },

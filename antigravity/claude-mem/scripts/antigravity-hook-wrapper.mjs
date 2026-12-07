@@ -26,6 +26,227 @@ const SELF_NOISE_HEAD_RE = new RegExp(
 );
 const TRANSCRIPT_WINDOW_BYTES = 65536;
 const DEFAULT_CHILD_TIMEOUT_MS = 28000;
+const DISABLED_ENV_VALUES = new Set(['false', '0', 'off']);
+const SUBAGENT_HOOK_EVENTS = new Set(['observation', 'summarize', 'session-init']);
+const SUBAGENT_DISPATCH_RE =
+  /^(?:The following is a <SYSTEM_MESSAGE>[\s\S]{0,240}?<SYSTEM_MESSAGE>\s*\n)?\s*\[Message\]\s+timestamp=\S+\s+sender=\S+/;
+const NON_ZERO_EXIT_RE = /\b(?:Command\s+)?exited\s+with\s+code\s+-?[1-9]\d*\b/i;
+const CLAUDE_MEM_MCP_PREFIX = 'mcp__claude-mem__';
+
+const NOISE_META_TOOLS = new Set([
+  'antigravityprovider',
+  'update_focus',
+  'update_steps',
+  'ask_question',
+  'manage_task',
+  'schedule',
+  'invoke_subagent',
+  'define_subagent',
+  'manage_subagents',
+  'send_message',
+  'list_resources',
+  'read_resource',
+  'list_plugin_accounts',
+  'search_marketplace',
+  'listmcpresourcestool',
+  'slashcommand',
+  'skill',
+  'todowrite',
+  'askuserquestion',
+]);
+
+const CLAUDE_MEM_READONLY_MCP_TOOLS = new Set([
+  'search',
+  'dumb_search',
+  'timeline',
+  'get_observations',
+  'get_tool_uses',
+  'session_start_context',
+  'work_state_read',
+  'list_corpora',
+  'get_review_stack',
+]);
+
+const NOISE_READ_PATH_PATTERNS = [
+  /(?:^|\/)\.(?:agents|gemini|claude|codex)\/(?:[^/]+\/)*skills\//i,
+  /(?:^|\/)SKILL\.md$/i,
+  /(?:^|\/)(?:AGENTS(?:\.local|\.override)?|GEMINI(?:\.local)?|CLAUDE(?:\.local)?)\.md$/i,
+  /(?:^|\/)\.(?:agents|gemini|claude)\/(?:[^/]+\/)*rules\//i,
+  /(?:^|\/)\.gemini\/antigravity\/mcp\/.+\.json$/i,
+  /(?:^|\/)\.gemini\/antigravity\/brain\/[^/]+\/\.system_generated\//i,
+  /(?:^|\/)\.claude-mem\/logs\//i,
+];
+
+const READONLY_SHELL_COMMANDS = new Set([
+  'ls',
+  'pwd',
+  'which',
+  'type',
+  'wc',
+  'stat',
+  'file',
+  'du',
+  'df',
+  'dirname',
+  'basename',
+  'readlink',
+  'realpath',
+  'id',
+  'whoami',
+  'uname',
+  'date',
+  'true',
+  'echo',
+  'printf',
+  'cat',
+  'head',
+  'tail',
+  'grep',
+  'egrep',
+  'fgrep',
+  'cut',
+  'tr',
+  'ps',
+  'printenv',
+  'lsof',
+]);
+
+const SED_SAFE_SCRIPT_RE = /^\d+(?:,(?:\d+|\$))?p$/;
+const ENV_READONLY_FLAGS = new Set(['-0', '--null']);
+const UNIQ_VALUE_LONG_FLAGS = new Set(['--skip-fields', '--skip-chars', '--check-chars']);
+const UNIQ_VALUE_SHORT_CHARS = new Set(['f', 's', 'w']);
+
+const FIND_UNSAFE_FLAGS = new Set([
+  '-delete',
+  '-exec',
+  '-execdir',
+  '-ok',
+  '-okdir',
+  '-fprint',
+  '-fprint0',
+  '-fprintf',
+  '-fls',
+]);
+
+const GIT_GLOBAL_VALUE_FLAGS = new Set([
+  '-C',
+  '--git-dir',
+  '--work-tree',
+  '--namespace',
+  '--super-prefix',
+  '--exec-path',
+]);
+
+const GIT_GLOBAL_NOARG_FLAGS = new Set([
+  '--no-pager',
+  '-p',
+  '--paginate',
+  '--bare',
+  '--no-replace-objects',
+  '--literal-pathspecs',
+  '--glob-pathspecs',
+  '--noglob-pathspecs',
+  '--icase-pathspecs',
+  '--no-optional-locks',
+  '--no-lazy-fetch',
+]);
+
+const GIT_BRANCH_FORBIDDEN_FLAGS = new Set([
+  '-d',
+  '-D',
+  '-m',
+  '-M',
+  '-c',
+  '-C',
+  '--delete',
+  '--move',
+  '--copy',
+  '--edit-description',
+  '--set-upstream-to',
+  '--unset-upstream',
+  '-u',
+  '-f',
+  '--force',
+  '-t',
+  '--track',
+  '--no-track',
+  '--create-reflog',
+]);
+
+const GIT_BRANCH_READONLY_FLAGS = new Set([
+  '-a',
+  '--all',
+  '-r',
+  '--remotes',
+  '-v',
+  '-vv',
+  '--verbose',
+  '--show-current',
+  '-l',
+  '--list',
+  '-q',
+  '--quiet',
+  '--no-abbrev',
+  '--color',
+  '--no-color',
+]);
+
+const GIT_BRANCH_OPTIONAL_VALUE_FLAGS = new Set([
+  '--merged',
+  '--no-merged',
+  '--contains',
+  '--no-contains',
+  '--points-at',
+]);
+
+const GIT_BRANCH_VALUE_FLAGS = new Set(['--sort', '--format']);
+
+const GIT_TAG_READONLY_FLAGS = new Set([
+  '-l',
+  '--list',
+  '-i',
+  '--ignore-case',
+  '--column',
+  '--no-column',
+  '--color',
+  '--no-color',
+]);
+
+const GIT_TAG_OPTIONAL_VALUE_FLAGS = new Set([
+  '--merged',
+  '--no-merged',
+  '--contains',
+  '--no-contains',
+  '--points-at',
+]);
+
+const GIT_TAG_VALUE_FLAGS = new Set(['--sort', '--format']);
+
+const GIT_DIFF_FORBIDDEN_FLAGS = new Set([
+  '-p',
+  '--patch',
+  '-u',
+  '--patch-with-stat',
+  '--patch-with-raw',
+  '--raw',
+  '--ext-diff',
+  '--unified',
+  '--word-diff',
+  '--color-words',
+  '--output',
+]);
+
+const GIT_DIFF_STAT_FLAGS = new Set([
+  '--stat',
+  '--numstat',
+  '--shortstat',
+  '--name-only',
+  '--name-status',
+]);
+
+function isPlainObject(value) {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
 
 function nonEmptyString(value) {
   return typeof value === 'string' && value.trim().length > 0 ? value.trim() : '';
@@ -33,6 +254,18 @@ function nonEmptyString(value) {
 
 function stripBom(text) {
   return typeof text === 'string' ? text.replace(/^\uFEFF/, '') : '';
+}
+
+function isEnvFlagEnabled(env, key, defaultValue = true) {
+  const raw = nonEmptyString(env?.[key]);
+  if (!raw) return defaultValue;
+  return !DISABLED_ENV_VALUES.has(raw.toLowerCase());
+}
+
+function resolveWindowBytes(optionsOrBytes) {
+  const raw =
+    typeof optionsOrBytes === 'number' ? optionsOrBytes : optionsOrBytes?.windowBytes;
+  return Number.isFinite(raw) && raw >= 1 ? Math.floor(raw) : TRANSCRIPT_WINDOW_BYTES;
 }
 
 function extractTextContent(content) {
@@ -58,49 +291,56 @@ export function isSelfNoiseUserContent(text) {
   return SELF_NOISE_HEAD_RE.test(normalized);
 }
 
-function parseUserInputsFromChunk(chunk, { dropFirstLine = false, dropLastLine = false } = {}) {
+function parseJsonLines(chunk, { dropFirstLine = false, dropLastLine = false } = {}) {
   if (!chunk) return [];
-  const lines = chunk.split(/\r?\n/);
+  const lines = stripBom(chunk).split(/\r?\n/);
   if (dropFirstLine && lines.length > 0) lines.shift();
   if (dropLastLine && lines.length > 0) lines.pop();
 
-  const inputs = [];
+  const records = [];
   for (const line of lines) {
     const trimmed = line.trim();
     if (!trimmed) continue;
     try {
       const record = JSON.parse(trimmed);
-      if (record && typeof record === 'object' && record.type === 'USER_INPUT') {
-        inputs.push(extractTextContent(record.content));
+      if (isPlainObject(record)) {
+        records.push(record);
       }
     } catch {
       // 忽略损坏或被窗口截断的单行
     }
   }
-  return inputs;
+  return records;
+}
+
+function parseUserInputsFromChunk(chunk, options) {
+  return parseJsonLines(chunk, options)
+    .filter((record) => record.type === 'USER_INPUT')
+    .map((record) => extractTextContent(record.content));
 }
 
 function readLatestTranscriptUserInput(transcriptPath, windowBytes = TRANSCRIPT_WINDOW_BYTES) {
   const normalizedPath = nonEmptyString(transcriptPath);
   if (!normalizedPath) return '';
 
+  const effectiveWindowBytes = resolveWindowBytes(windowBytes);
   let fd;
   try {
     fd = fs.openSync(normalizedPath, 'r');
-    const { size } = fs.fstatSync(fd);
-    if (size <= 0) return '';
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile() || stat.size <= 0) return '';
 
-    if (size <= windowBytes) {
-      const buf = Buffer.alloc(size);
-      const bytesRead = fs.readSync(fd, buf, 0, size, 0);
+    if (stat.size <= effectiveWindowBytes) {
+      const buf = Buffer.alloc(stat.size);
+      const bytesRead = fs.readSync(fd, buf, 0, stat.size, 0);
       const inputs = parseUserInputsFromChunk(buf.toString('utf8', 0, bytesRead));
       return inputs.length > 0 ? inputs[inputs.length - 1] : '';
     }
 
     // 大文件优先读尾部窗口定位最近一条 USER_INPUT，未命中时再扫描头部窗口
-    const tailOffset = size - windowBytes;
-    const tailBuf = Buffer.alloc(windowBytes);
-    const tailRead = fs.readSync(fd, tailBuf, 0, windowBytes, tailOffset);
+    const tailOffset = stat.size - effectiveWindowBytes;
+    const tailBuf = Buffer.alloc(effectiveWindowBytes);
+    const tailRead = fs.readSync(fd, tailBuf, 0, effectiveWindowBytes, tailOffset);
     const tailInputs = parseUserInputsFromChunk(tailBuf.toString('utf8', 0, tailRead), {
       dropFirstLine: true,
     });
@@ -108,8 +348,8 @@ function readLatestTranscriptUserInput(transcriptPath, windowBytes = TRANSCRIPT_
       return tailInputs[tailInputs.length - 1];
     }
 
-    const headBuf = Buffer.alloc(windowBytes);
-    const headRead = fs.readSync(fd, headBuf, 0, windowBytes, 0);
+    const headBuf = Buffer.alloc(effectiveWindowBytes);
+    const headRead = fs.readSync(fd, headBuf, 0, effectiveWindowBytes, 0);
     const headInputs = parseUserInputsFromChunk(headBuf.toString('utf8', 0, headRead), {
       dropLastLine: true,
     });
@@ -127,8 +367,621 @@ function readLatestTranscriptUserInput(transcriptPath, windowBytes = TRANSCRIPT_
   }
 }
 
+export function isSubagentTranscript(transcriptPath, options = {}) {
+  const normalizedPath = nonEmptyString(transcriptPath);
+  if (!normalizedPath) return false;
+
+  const windowBytes = resolveWindowBytes(options);
+  let fd;
+  try {
+    fd = fs.openSync(normalizedPath, 'r');
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile() || stat.size <= 0) return false;
+
+    const truncated = stat.size > windowBytes;
+    const readSize = truncated ? windowBytes : stat.size;
+    const buf = Buffer.alloc(readSize);
+    const bytesRead = fs.readSync(fd, buf, 0, readSize, 0);
+    const records = parseJsonLines(buf.toString('utf8', 0, bytesRead), {
+      dropLastLine: truncated,
+    });
+    if (records.length === 0) return false;
+
+    let hasSubagentSignal = false;
+    for (const record of records) {
+      if (record.type === 'USER_INPUT') return false;
+      if (
+        record.type === 'PLANNER_RESPONSE' ||
+        (record.type === 'SYSTEM_MESSAGE' &&
+          SUBAGENT_DISPATCH_RE.test(extractTextContent(record.content)))
+      ) {
+        hasSubagentSignal = true;
+      }
+    }
+    return hasSubagentSignal;
+  } catch {
+    return false;
+  } finally {
+    if (fd !== undefined) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // 忽略关闭句柄异常
+      }
+    }
+  }
+}
+
+function hasExplicitSubagentFields(payload) {
+  if (payload.isSubagent === true || payload.is_subagent === true) return true;
+  if (
+    nonEmptyString(payload.parentConversationId) ||
+    nonEmptyString(payload.parent_conversation_id) ||
+    nonEmptyString(payload.parentSessionId) ||
+    nonEmptyString(payload.parent_session_id)
+  ) {
+    return true;
+  }
+  const hasAgentId = Boolean(nonEmptyString(payload.agentId) || nonEmptyString(payload.agent_id));
+  const hasAgentType = Boolean(
+    nonEmptyString(payload.agentType) ||
+      nonEmptyString(payload.agent_type) ||
+      nonEmptyString(payload.subagentType) ||
+      nonEmptyString(payload.subagent_type),
+  );
+  return hasAgentId && hasAgentType;
+}
+
+export function shouldSkipSubagent(
+  payload,
+  { hookEvent, env = process.env, windowBytes = TRANSCRIPT_WINDOW_BYTES } = {},
+) {
+  if (!isEnvFlagEnabled(env, 'CLAUDE_MEM_WRAPPER_SKIP_SUBAGENT', true)) return false;
+  if (!SUBAGENT_HOOK_EVENTS.has(nonEmptyString(hookEvent))) return false;
+  if (!isPlainObject(payload)) return false;
+
+  if (hasExplicitSubagentFields(payload)) return true;
+
+  const directUserText =
+    nonEmptyString(extractTextContent(payload.lastUserInput)) ||
+    nonEmptyString(extractTextContent(payload.prompt));
+  if (directUserText) return false;
+
+  const transcriptPath =
+    nonEmptyString(payload.transcriptPath) || nonEmptyString(payload.transcript_path);
+  if (!transcriptPath) return false;
+  return isSubagentTranscript(transcriptPath, { windowBytes });
+}
+
+function parseToolArgs(rawArgs) {
+  if (isPlainObject(rawArgs)) return rawArgs;
+  if (typeof rawArgs === 'string') {
+    const trimmed = stripBom(rawArgs).trim();
+    if (!trimmed) return {};
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (isPlainObject(parsed)) return parsed;
+    } catch {
+      // 参数解析失败时按空对象处理，保持 fail-open
+    }
+  }
+  return {};
+}
+
+export function isNoiseReadFilePath(filePath) {
+  const raw = nonEmptyString(filePath);
+  if (!raw) return false;
+  const normalized = raw.replace(/\\/g, '/');
+  return NOISE_READ_PATH_PATTERNS.some((pattern) => pattern.test(normalized));
+}
+
+function collectResponseText(resp) {
+  if (typeof resp === 'string' || Array.isArray(resp)) {
+    return extractTextContent(resp);
+  }
+  if (!isPlainObject(resp)) return '';
+  return [resp.output, resp.stdout, resp.stderr, resp.content, resp.text]
+    .map(extractTextContent)
+    .filter(Boolean)
+    .join('\n');
+}
+
+function isErrorIndicator(value) {
+  if (value === true) return true;
+  if (nonEmptyString(value)) return true;
+  return isPlainObject(value) && Object.keys(value).length > 0;
+}
+
+export function isCommandFailure(payload) {
+  if (!isPlainObject(payload)) return false;
+  if (isErrorIndicator(payload.error)) return true;
+
+  const resp = payload.tool_response ?? payload.toolResponse ?? payload.result;
+  if (isPlainObject(resp)) {
+    if (
+      resp.is_error === true ||
+      resp.isError === true ||
+      resp.success === false ||
+      isErrorIndicator(resp.error) ||
+      Boolean(nonEmptyString(resp.signal)) ||
+      (Number.isFinite(resp.exitCode) && resp.exitCode !== 0) ||
+      (Number.isFinite(resp.exit_code) && resp.exit_code !== 0)
+    ) {
+      return true;
+    }
+  }
+
+  const respText = collectResponseText(resp);
+  return Boolean(respText && NON_ZERO_EXIT_RE.test(respText));
+}
+
+// 按顶层 shell 连接符拆分管线；命中复合、重定向或替换语法时直接返回 null 触发放行
+function splitShellPipeline(commandLine) {
+  if (typeof commandLine !== 'string' || !commandLine.trim()) return null;
+  if (/[\r\n\0]/.test(commandLine)) return null;
+
+  const segments = [];
+  let currentTokens = [];
+  let currentToken = '';
+  let hasToken = false;
+  let quote = null;
+
+  const flushToken = () => {
+    if (hasToken) {
+      currentTokens.push(currentToken);
+      currentToken = '';
+      hasToken = false;
+    }
+  };
+
+  const flushSegment = () => {
+    flushToken();
+    if (currentTokens.length === 0) return false;
+    segments.push(currentTokens);
+    currentTokens = [];
+    return true;
+  };
+
+  for (let i = 0; i < commandLine.length; i++) {
+    const ch = commandLine[i];
+    const next = commandLine[i + 1];
+
+    if (quote === "'") {
+      if (ch === "'") {
+        quote = null;
+      } else {
+        currentToken += ch;
+      }
+      hasToken = true;
+      continue;
+    }
+
+    if (quote === '"') {
+      if (ch === '\\' && i + 1 < commandLine.length) {
+        currentToken += next;
+        i++;
+        hasToken = true;
+        continue;
+      }
+      if (ch === '"') {
+        quote = null;
+        hasToken = true;
+        continue;
+      }
+      if (ch === '`' || (ch === '$' && next === '(')) return null;
+      currentToken += ch;
+      hasToken = true;
+      continue;
+    }
+
+    if (ch === '#' && !hasToken) break;
+    if (ch === '$' && next === "'") return null;
+
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      hasToken = true;
+      continue;
+    }
+
+    if (ch === '\\') {
+      if (i + 1 >= commandLine.length) return null;
+      currentToken += next;
+      i++;
+      hasToken = true;
+      continue;
+    }
+
+    if (ch === '`' || (ch === '$' && next === '(')) return null;
+    if (ch === '<' && (next === '(' || next === '<')) return null;
+    if (ch === '>' || ch === '(' || ch === ')') return null;
+
+    if (ch === ';') {
+      if (!flushSegment()) return null;
+      continue;
+    }
+
+    if (ch === '|') {
+      if (!flushSegment()) return null;
+      if (next === '|') i++;
+      continue;
+    }
+
+    if (ch === '&') {
+      if (next !== '&') return null;
+      if (!flushSegment()) return null;
+      i++;
+      continue;
+    }
+
+    if (/\s/.test(ch)) {
+      flushToken();
+      continue;
+    }
+
+    currentToken += ch;
+    hasToken = true;
+  }
+
+  if (quote !== null) return null;
+  if (!flushSegment()) return null;
+  return segments;
+}
+
+function isReadOnlySed(args) {
+  let hasQuiet = false;
+  const scripts = [];
+  const positionals = [];
+  let stopFlags = false;
+
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (stopFlags || arg === '-' || !arg.startsWith('-')) {
+      positionals.push(arg);
+      continue;
+    }
+    if (arg === '--') {
+      stopFlags = true;
+      continue;
+    }
+    if (arg === '--in-place' || arg.startsWith('--in-place=')) return false;
+    if (arg === '--file' || arg.startsWith('--file=')) return false;
+    if (arg === '--quiet' || arg === '--silent') {
+      hasQuiet = true;
+      continue;
+    }
+    if (arg === '--expression') {
+      if (i + 1 >= args.length) return false;
+      scripts.push(args[++i]);
+      continue;
+    }
+    if (arg.startsWith('--expression=')) {
+      scripts.push(arg.slice('--expression='.length));
+      continue;
+    }
+    if (arg.startsWith('--')) {
+      if (arg === '--regexp-extended' || arg === '--posix') continue;
+      return false;
+    }
+    if (arg.startsWith('-i')) return false;
+    for (let j = 1; j < arg.length; j++) {
+      const flag = arg[j];
+      if (flag === 'i' || flag === 'f') return false;
+      if (flag === 'n') {
+        hasQuiet = true;
+        continue;
+      }
+      if (flag === 'e') {
+        if (j + 1 < arg.length) {
+          scripts.push(arg.slice(j + 1));
+        } else {
+          if (i + 1 >= args.length) return false;
+          scripts.push(args[++i]);
+        }
+        break;
+      }
+      if (flag === 'E' || flag === 'r' || flag === 'u') continue;
+      return false;
+    }
+  }
+
+  if (!hasQuiet) return false;
+  if (scripts.length === 0) {
+    if (positionals.length === 0) return false;
+    scripts.push(positionals.shift());
+  }
+  return scripts.every((script) => SED_SAFE_SCRIPT_RE.test(script.trim()));
+}
+
+function isReadOnlyUniq(args) {
+  let positionalCount = 0;
+  let stopFlags = false;
+
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (!stopFlags && arg === '--') {
+      stopFlags = true;
+      continue;
+    }
+    if (stopFlags || arg === '-' || !arg.startsWith('-')) {
+      positionalCount++;
+      if (positionalCount > 1) return false;
+      continue;
+    }
+    if (UNIQ_VALUE_LONG_FLAGS.has(arg)) {
+      i++;
+      continue;
+    }
+    if (!arg.startsWith('--')) {
+      for (let j = 1; j < arg.length; j++) {
+        if (UNIQ_VALUE_SHORT_CHARS.has(arg[j])) {
+          if (j === arg.length - 1) i++;
+          break;
+        }
+      }
+    }
+  }
+
+  return positionalCount <= 1;
+}
+
+function isReadOnlySort(args) {
+  for (const arg of args) {
+    if (arg === '--') break;
+    if (arg === '--output' || arg.startsWith('--output=')) return false;
+    if (!arg.startsWith('--') && arg.startsWith('-') && arg.length > 1) {
+      if (arg.slice(1).includes('o')) return false;
+    }
+  }
+  return true;
+}
+
+function isReadOnlyFd(args) {
+  for (const arg of args) {
+    if (arg === '--') break;
+    if (
+      arg === '--exec' ||
+      arg.startsWith('--exec=') ||
+      arg === '--exec-batch' ||
+      arg.startsWith('--exec-batch=')
+    ) {
+      return false;
+    }
+    if (!arg.startsWith('--') && arg.startsWith('-') && arg.length > 1) {
+      const flags = arg.slice(1);
+      if (flags.includes('x') || flags.includes('X')) return false;
+    }
+  }
+  return true;
+}
+
+function isReadOnlyGitBranch(subArgs) {
+  let hasList = false;
+  let hasPositional = false;
+
+  for (let i = 0; i < subArgs.length; i++) {
+    const arg = subArgs[i];
+    if (arg === '--') {
+      if (i + 1 < subArgs.length) hasPositional = true;
+      break;
+    }
+    if (!arg.startsWith('-')) {
+      hasPositional = true;
+      continue;
+    }
+    if (GIT_BRANCH_FORBIDDEN_FLAGS.has(arg) || arg.startsWith('--set-upstream-to=')) {
+      return false;
+    }
+    if (GIT_BRANCH_READONLY_FLAGS.has(arg)) {
+      if (arg === '-l' || arg === '--list') hasList = true;
+      continue;
+    }
+    if (GIT_BRANCH_OPTIONAL_VALUE_FLAGS.has(arg)) {
+      if (i + 1 < subArgs.length && !subArgs[i + 1].startsWith('-')) i++;
+      continue;
+    }
+    if (GIT_BRANCH_VALUE_FLAGS.has(arg)) {
+      if (
+        i + 1 >= subArgs.length ||
+        subArgs[i + 1].startsWith('--') ||
+        GIT_BRANCH_FORBIDDEN_FLAGS.has(subArgs[i + 1])
+      ) {
+        return false;
+      }
+      i++;
+      continue;
+    }
+    if (/^--(?:sort|format|contains|no-contains|points-at|merged|no-merged|color|abbrev)=/.test(arg)) {
+      continue;
+    }
+    return false;
+  }
+
+  return !hasPositional || hasList;
+}
+
+function isReadOnlyGitRemote(subArgs) {
+  const rest = subArgs.filter((arg) => arg !== '-v' && arg !== '--verbose');
+  return rest.length === 0 || rest[0] === 'show' || rest[0] === 'get-url';
+}
+
+function isReadOnlyGitTag(subArgs) {
+  if (subArgs.length === 0) return true;
+  let hasList = false;
+  let hasPositional = false;
+
+  for (let i = 0; i < subArgs.length; i++) {
+    const arg = subArgs[i];
+    if (arg === '--') {
+      if (i + 1 < subArgs.length) hasPositional = true;
+      break;
+    }
+    if (!arg.startsWith('-')) {
+      hasPositional = true;
+      continue;
+    }
+    if (GIT_TAG_READONLY_FLAGS.has(arg)) {
+      if (arg === '-l' || arg === '--list') hasList = true;
+      continue;
+    }
+    if (GIT_TAG_OPTIONAL_VALUE_FLAGS.has(arg)) {
+      if (i + 1 < subArgs.length && !subArgs[i + 1].startsWith('-')) i++;
+      continue;
+    }
+    if (GIT_TAG_VALUE_FLAGS.has(arg)) {
+      if (i + 1 >= subArgs.length || subArgs[i + 1].startsWith('--')) return false;
+      i++;
+      continue;
+    }
+    if (/^--(?:sort|format|merged|no-merged|contains|no-contains|points-at|color|column)=/.test(arg)) {
+      continue;
+    }
+    if (arg === '-n') {
+      if (i + 1 < subArgs.length && /^\d+$/.test(subArgs[i + 1])) i++;
+      continue;
+    }
+    if (/^-n\d+$/.test(arg)) continue;
+    return false;
+  }
+
+  return !hasPositional || hasList;
+}
+
+function isReadOnlyGitDiff(subArgs) {
+  let hasStatFlag = false;
+  for (const arg of subArgs) {
+    if (arg === '--') break;
+    if (
+      GIT_DIFF_FORBIDDEN_FLAGS.has(arg) ||
+      arg.startsWith('--output=') ||
+      arg.startsWith('--unified=') ||
+      arg.startsWith('--word-diff=') ||
+      arg.startsWith('--color-words=') ||
+      arg.startsWith('-U')
+    ) {
+      return false;
+    }
+    if (arg.startsWith('-') && !arg.startsWith('--') && arg.length > 1) {
+      const flags = arg.slice(1);
+      if (flags.includes('p') || flags.includes('u')) return false;
+    }
+    if (GIT_DIFF_STAT_FLAGS.has(arg) || arg.startsWith('--stat=')) {
+      hasStatFlag = true;
+    }
+  }
+  return hasStatFlag;
+}
+
+function isReadOnlyGit(args) {
+  let idx = 0;
+  while (idx < args.length) {
+    const arg = args[idx];
+    if (!arg.startsWith('-')) break;
+    if (GIT_GLOBAL_VALUE_FLAGS.has(arg)) {
+      idx += 2;
+      continue;
+    }
+    if (
+      GIT_GLOBAL_NOARG_FLAGS.has(arg) ||
+      arg.startsWith('-C') ||
+      /^--(?:git-dir|work-tree|exec-path|namespace)=/.test(arg)
+    ) {
+      idx++;
+      continue;
+    }
+    return false;
+  }
+
+  if (idx >= args.length) return false;
+  const subcmd = args[idx];
+  const subArgs = args.slice(idx + 1);
+
+  if (subcmd === 'status' || subcmd === 'rev-parse' || subcmd === 'ls-files') return true;
+  if (subcmd === 'branch') return isReadOnlyGitBranch(subArgs);
+  if (subcmd === 'remote') return isReadOnlyGitRemote(subArgs);
+  if (subcmd === 'tag') return isReadOnlyGitTag(subArgs);
+  if (subcmd === 'worktree') return subArgs[0] === 'list';
+  if (subcmd === 'diff') return isReadOnlyGitDiff(subArgs);
+  return false;
+}
+
+function isReadOnlySegment(rawTokens) {
+  const tokens = [...rawTokens];
+  while (tokens.length > 0 && /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[0])) {
+    tokens.shift();
+  }
+  if (tokens.length === 0) return false;
+
+  const [cmd, ...args] = tokens;
+  if (cmd === 'cd') return true;
+  if (cmd === 'env') return args.every((arg) => ENV_READONLY_FLAGS.has(arg));
+  if (cmd === 'fd') return isReadOnlyFd(args);
+  if (cmd === 'sort') return isReadOnlySort(args);
+  if (cmd === 'uniq') return isReadOnlyUniq(args);
+  if (cmd === 'rg') {
+    return !args.some((arg) => arg === '--pre' || arg.startsWith('--pre='));
+  }
+  if (READONLY_SHELL_COMMANDS.has(cmd)) return true;
+  if (cmd === 'find') return !args.some((arg) => FIND_UNSAFE_FLAGS.has(arg));
+  if (cmd === 'sed') return isReadOnlySed(args);
+  if (cmd === 'git') return isReadOnlyGit(args);
+  return false;
+}
+
+export function isReadOnlyProbeCommand(commandLine) {
+  const segments = splitShellPipeline(commandLine);
+  if (!segments || segments.length === 0) return false;
+  return segments.every(isReadOnlySegment);
+}
+
+export function shouldSkipNoiseObservation(payload, { hookEvent, env = process.env } = {}) {
+  if (!isEnvFlagEnabled(env, 'CLAUDE_MEM_WRAPPER_SKIP_NOISE_TOOLS', true)) return false;
+  if (nonEmptyString(hookEvent) !== 'observation') return false;
+  if (!isPlainObject(payload)) return false;
+
+  // PostInvocation 通知无具体工具调用，直接跳过
+  if ('invocationNum' in payload && !payload.toolCall && !nonEmptyString(payload.tool_name)) {
+    return true;
+  }
+
+  const toolName = nonEmptyString(payload.toolCall?.name) || nonEmptyString(payload.tool_name);
+  if (!toolName) return false;
+
+  const lowerToolName = toolName.toLowerCase();
+  if (NOISE_META_TOOLS.has(lowerToolName)) return true;
+
+  const rawArgs = parseToolArgs(payload.toolCall?.args ?? payload.tool_input);
+
+  if (lowerToolName === 'call_mcp_tool') {
+    return (
+      nonEmptyString(rawArgs.ServerName) === 'claude-mem' &&
+      CLAUDE_MEM_READONLY_MCP_TOOLS.has(nonEmptyString(rawArgs.ToolName).toLowerCase())
+    );
+  }
+
+  if (lowerToolName.startsWith(CLAUDE_MEM_MCP_PREFIX)) {
+    const mcpTool = lowerToolName.slice(CLAUDE_MEM_MCP_PREFIX.length);
+    return CLAUDE_MEM_READONLY_MCP_TOOLS.has(mcpTool);
+  }
+
+  if (lowerToolName === 'read_file' || lowerToolName === 'view_file') {
+    const filePath =
+      nonEmptyString(rawArgs.Path) ||
+      nonEmptyString(rawArgs.file_path) ||
+      nonEmptyString(rawArgs.path);
+    return filePath ? isNoiseReadFilePath(filePath) : false;
+  }
+
+  if (lowerToolName === 'run_command') {
+    if (isCommandFailure(payload)) return false;
+    const commandLine = nonEmptyString(rawArgs.CommandLine) || nonEmptyString(rawArgs.command);
+    return commandLine ? isReadOnlyProbeCommand(commandLine) : false;
+  }
+
+  return false;
+}
+
 export function shouldSkipSelfNoise(payload, { windowBytes = TRANSCRIPT_WINDOW_BYTES } = {}) {
-  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+  if (!isPlainObject(payload)) {
     return false;
   }
 
@@ -139,8 +992,9 @@ export function shouldSkipSelfNoise(payload, { windowBytes = TRANSCRIPT_WINDOW_B
     return isSelfNoiseUserContent(directUserText);
   }
 
-  const transcriptPath = payload.transcriptPath ?? payload.transcript_path;
-  if (nonEmptyString(transcriptPath)) {
+  const transcriptPath =
+    nonEmptyString(payload.transcriptPath) || nonEmptyString(payload.transcript_path);
+  if (transcriptPath) {
     const latestUserInput = readLatestTranscriptUserInput(transcriptPath, windowBytes);
     if (isSelfNoiseUserContent(latestUserInput)) return true;
   }
@@ -152,7 +1006,7 @@ export function normalizeHookPayload(
   payload,
   { fallbackCwd = DEFAULT_FALLBACK_CWD, env = process.env } = {},
 ) {
-  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+  if (!isPlainObject(payload)) {
     return { payload, usedFallback: false };
   }
 
@@ -213,30 +1067,39 @@ export function ensureAnchorDirectory(dirPath) {
 export function processRawHookInput(rawStdin, options = {}) {
   const cleanedStdin = stripBom(rawStdin ?? '');
   if (!cleanedStdin.trim()) {
-    return { skip: false, forwardedStdin: cleanedStdin, usedFallback: false };
+    return { skip: false, forwardedStdin: cleanedStdin, usedFallback: false, skipReason: null };
   }
 
   let parsed;
   try {
     parsed = JSON.parse(cleanedStdin);
   } catch {
-    return { skip: false, forwardedStdin: cleanedStdin, usedFallback: false };
+    return { skip: false, forwardedStdin: cleanedStdin, usedFallback: false, skipReason: null };
   }
 
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    return { skip: false, forwardedStdin: cleanedStdin, usedFallback: false };
+  if (!isPlainObject(parsed)) {
+    return { skip: false, forwardedStdin: cleanedStdin, usedFallback: false, skipReason: null };
   }
 
   const { payload, usedFallback } = normalizeHookPayload(parsed, options);
-  // 仅对无项目兜底会话执行定时提炼任务过滤，有项目会话严格原样透传
+  // 仅对无项目兜底会话执行定时提炼任务过滤，有项目会话保留透传
   if (usedFallback && shouldSkipSelfNoise(parsed, options)) {
-    return { skip: true, forwardedStdin: '', usedFallback: true };
+    return { skip: true, forwardedStdin: '', usedFallback: true, skipReason: 'self_noise' };
+  }
+
+  if (shouldSkipSubagent(parsed, options)) {
+    return { skip: true, forwardedStdin: '', usedFallback, skipReason: 'subagent' };
+  }
+
+  if (shouldSkipNoiseObservation(parsed, options)) {
+    return { skip: true, forwardedStdin: '', usedFallback, skipReason: 'noise_tool' };
   }
 
   return {
     skip: false,
     forwardedStdin: JSON.stringify(payload),
     usedFallback,
+    skipReason: null,
   };
 }
 
@@ -247,7 +1110,7 @@ export function sanitizeHookStdout(rawStdout) {
   if (!trimmed) return { valid: false, output: '{}' };
   try {
     const parsed = JSON.parse(trimmed);
-    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+    if (isPlainObject(parsed)) {
       return { valid: true, output: withoutBom };
     }
   } catch {
@@ -338,7 +1201,7 @@ function runCli(argv = process.argv.slice(2)) {
 
   const fallbackCwd = nonEmptyString(process.env.CLAUDE_MEM_FALLBACK_CWD) || DEFAULT_FALLBACK_CWD;
   const rawStdin = readAllStdin();
-  const result = processRawHookInput(rawStdin, { fallbackCwd, env: process.env });
+  const result = processRawHookInput(rawStdin, { fallbackCwd, env: process.env, hookEvent });
 
   if (result.skip) {
     process.stdout.write('{}');

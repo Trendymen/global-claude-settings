@@ -22,6 +22,20 @@ import { SHARED_SKILLS } from './targets/shared.mjs';
 
 const DEFAULT_REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const BUNDLED_EXTERNAL_SKILLS_MANIFEST = path.join(DEFAULT_REPO_ROOT, 'shared', 'external-skills.json');
+const DEFAULT_CLAUDE_MEM_API_KEY_NAME = 'CLAUDE_MEM_OPENAI_COMPAT_API_KEY';
+const CLAUDE_MEM_PROVIDER_API_KEY_MAP = Object.freeze({
+  'openai-compatible': 'CLAUDE_MEM_OPENAI_COMPAT_API_KEY',
+  gemini: 'CLAUDE_MEM_GEMINI_API_KEY',
+});
+
+function resolveClaudeMemApiKeyName(provider) {
+  if (typeof provider !== 'string') return DEFAULT_CLAUDE_MEM_API_KEY_NAME;
+  const normalized = provider.trim().toLowerCase();
+  if (!normalized) return DEFAULT_CLAUDE_MEM_API_KEY_NAME;
+  return Object.hasOwn(CLAUDE_MEM_PROVIDER_API_KEY_MAP, normalized)
+    ? CLAUDE_MEM_PROVIDER_API_KEY_MAP[normalized]
+    : DEFAULT_CLAUDE_MEM_API_KEY_NAME;
+}
 
 function formatTimestamp(value) {
   return value.toISOString().replace(/[-:.TZ]/g, '');
@@ -338,14 +352,20 @@ function inspectPrerequisites(fs, intent) {
   const thedotmackInstalled = fs.existsSync(thedotmackWorker);
 
   const settingsPath = path.join(intent.claudeMemHome, 'settings.json');
+  let claudeMemApiKeyName = DEFAULT_CLAUDE_MEM_API_KEY_NAME;
   let claudeMemApiKeyConfigured = false;
   if (fs.existsSync(settingsPath)) {
     try {
       const parsed = JSON.parse(fs.readFileSync(settingsPath, 'utf8'));
-      claudeMemApiKeyConfigured =
-        typeof parsed?.CLAUDE_MEM_GEMINI_API_KEY === 'string' &&
-        parsed.CLAUDE_MEM_GEMINI_API_KEY.trim().length > 0;
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        claudeMemApiKeyName = resolveClaudeMemApiKeyName(parsed.CLAUDE_MEM_PROVIDER);
+        claudeMemApiKeyConfigured =
+          Object.hasOwn(parsed, claudeMemApiKeyName) &&
+          typeof parsed[claudeMemApiKeyName] === 'string' &&
+          parsed[claudeMemApiKeyName].trim().length > 0;
+      }
     } catch {
+      claudeMemApiKeyName = DEFAULT_CLAUDE_MEM_API_KEY_NAME;
       claudeMemApiKeyConfigured = false;
     }
   }
@@ -354,6 +374,7 @@ function inspectPrerequisites(fs, intent) {
     bunDetected: Boolean(intent.runtimeBins?.bunDetected),
     bunBin: intent.runtimeBins?.bunBin,
     thedotmackInstalled,
+    claudeMemApiKeyName,
     claudeMemApiKeyConfigured,
   };
 }
@@ -519,9 +540,10 @@ export function printStatusReport(report, io = console) {
 
   if (report.prerequisites) {
     const p = report.prerequisites;
+    const apiKeyName = p.claudeMemApiKeyName || DEFAULT_CLAUDE_MEM_API_KEY_NAME;
     log(
       io,
-      `[status] prerequisites: bun=${p.bunDetected ? 'ok' : 'missing'}, thedotmack=${p.thedotmackInstalled ? 'ok' : 'missing'}, CLAUDE_MEM_GEMINI_API_KEY=${p.claudeMemApiKeyConfigured ? 'configured' : 'missing'}`,
+      `[status] prerequisites: bun=${p.bunDetected ? 'ok' : 'missing'}, thedotmack=${p.thedotmackInstalled ? 'ok' : 'missing'}, ${apiKeyName}=${p.claudeMemApiKeyConfigured ? 'configured' : 'missing'}`,
     );
   }
 
@@ -753,7 +775,8 @@ function printPostRestoreGuidance({ intent, fileState, fs, io }) {
     log(io, '提示: 未检测到 ~/.claude/plugins/marketplaces/thedotmack，请按 docs/RESTORE.md 安装 claude-mem 插件源码。');
   }
   if (!prereqs.claudeMemApiKeyConfigured) {
-    log(io, '提示: ~/.claude-mem/settings.json 尚未配置 CLAUDE_MEM_GEMINI_API_KEY，请在完成恢复后手工填入。');
+    const apiKeyName = prereqs.claudeMemApiKeyName || DEFAULT_CLAUDE_MEM_API_KEY_NAME;
+    log(io, `提示: ~/.claude-mem/settings.json 尚未配置 ${apiKeyName}，请在完成恢复后手工填入。`);
   }
 }
 

@@ -279,6 +279,7 @@ test('VERIFY_TARGET=antigravity（无需 CODEX_HOME）与 VERIFY_TARGET=all 覆�
       fs.writeFileSync(
         path.join(claudeMemHome, 'settings.json'),
         JSON.stringify({
+          CLAUDE_MEM_OPENAI_COMPAT_API_KEY: 'FAKE_OPENAI_COMPAT_KEY_001',
           CLAUDE_MEM_GEMINI_API_KEY: 'FAKE_KEY_001',
           CLAUDE_MEM_CLOUD_SYNC_DEVICE_ID: 'uuid-001',
           CLAUDE_MEM_PROJECT_ENVIRONMENTS: JSON.stringify([
@@ -363,11 +364,36 @@ test('VERIFY_TARGET=antigravity（无需 CODEX_HOME）与 VERIFY_TARGET=all 覆�
       );
       fs.writeFileSync(path.join(agHome, 'mcp_config.json'), origMcp);
 
-      // settings.json 密钥防泄露：残留占位符、语法损坏与受管键漂移失败时均不得输出 CLAUDE_MEM_GEMINI_API_KEY 原文
+      // settings.json 密钥防泄露：残留占位符、语法损坏与受管键漂移失败时均不得输出 API Key 原文
       const secretVal = 'SECRET_VERIFY_SHOULD_NOT_LEAK_98765';
+      const openAiCompatSecretVal = 'SECRET_OPENAI_COMPAT_SHOULD_NOT_LEAK_54321';
       const origSettings = fs.readFileSync(path.join(claudeMemHome, 'settings.json'), 'utf8');
       const baseSettings = JSON.parse(origSettings);
       baseSettings.CLAUDE_MEM_GEMINI_API_KEY = secretVal;
+      baseSettings.CLAUDE_MEM_OPENAI_COMPAT_API_KEY = openAiCompatSecretVal;
+
+      // VERIFY_EXPECT_PRESERVED_CONFIG=1 下删除或置空 CLAUDE_MEM_OPENAI_COMPAT_API_KEY -> 拦截失败且不泄露另一密钥
+      for (const badOpenAiCompatKey of [undefined, '   ']) {
+        const missingOpenAiCompat = { ...baseSettings };
+        if (badOpenAiCompatKey === undefined) {
+          delete missingOpenAiCompat.CLAUDE_MEM_OPENAI_COMPAT_API_KEY;
+        } else {
+          missingOpenAiCompat.CLAUDE_MEM_OPENAI_COMPAT_API_KEY = badOpenAiCompatKey;
+        }
+        fs.writeFileSync(path.join(claudeMemHome, 'settings.json'), JSON.stringify(missingOpenAiCompat, null, 2));
+        const missingRes = runVerify({
+          VERIFY_TARGET: 'antigravity',
+          VERIFY_HOME: homeDir,
+          VERIFY_CREATORFRAMEWORK_ROOT: cfRoot,
+          VERIFY_EXPECT_PRESERVED_CONFIG: '1',
+        });
+        assert.equal(missingRes.status, 1, '保留态缺失或空白 CLAUDE_MEM_OPENAI_COMPAT_API_KEY 应拦截');
+        assert.equal(
+          (missingRes.stdout + missingRes.stderr).includes(secretVal),
+          false,
+          '缺少 OpenAI Compatible API Key 报错不得泄露 Gemini API Key',
+        );
+      }
 
       // (a) 占位符残留
       fs.writeFileSync(
@@ -382,11 +408,16 @@ test('VERIFY_TARGET=antigravity（无需 CODEX_HOME）与 VERIFY_TARGET=all 覆�
       });
       assert.equal(leakedPlaceholder.status, 1);
       assert.equal((leakedPlaceholder.stdout + leakedPlaceholder.stderr).includes(secretVal), false, '占位符报错不得泄露密钥');
+      assert.equal(
+        (leakedPlaceholder.stdout + leakedPlaceholder.stderr).includes(openAiCompatSecretVal),
+        false,
+        '占位符报错不得泄露 OpenAI Compatible 密钥',
+      );
 
       // (b) 密钥附近 JSON 语法损坏
       fs.writeFileSync(
         path.join(claudeMemHome, 'settings.json'),
-        `{"CLAUDE_MEM_GEMINI_API_KEY": ${secretVal}}`,
+        `{"CLAUDE_MEM_GEMINI_API_KEY": ${secretVal}, "CLAUDE_MEM_OPENAI_COMPAT_API_KEY": ${openAiCompatSecretVal}}`,
       );
       const leakedSyntax = runVerify({
         VERIFY_TARGET: 'antigravity',
@@ -396,6 +427,11 @@ test('VERIFY_TARGET=antigravity（无需 CODEX_HOME）与 VERIFY_TARGET=all 覆�
       });
       assert.equal(leakedSyntax.status, 1);
       assert.equal((leakedSyntax.stdout + leakedSyntax.stderr).includes(secretVal), false, 'JSON 语法报错不得泄露密钥');
+      assert.equal(
+        (leakedSyntax.stdout + leakedSyntax.stderr).includes(openAiCompatSecretVal),
+        false,
+        'JSON 语法报错不得泄露 OpenAI Compatible 密钥',
+      );
 
       // (c) 受管键漂移
       fs.writeFileSync(
@@ -410,6 +446,11 @@ test('VERIFY_TARGET=antigravity（无需 CODEX_HOME）与 VERIFY_TARGET=all 覆�
       });
       assert.equal(leakedDrift.status, 1);
       assert.equal((leakedDrift.stdout + leakedDrift.stderr).includes(secretVal), false, '漂移报错不得泄露密钥');
+      assert.equal(
+        (leakedDrift.stdout + leakedDrift.stderr).includes(openAiCompatSecretVal),
+        false,
+        '漂移报错不得泄露 OpenAI Compatible 密钥',
+      );
 
       // (d) CLAUDE_MEM_PROJECT_ENVIRONMENTS 必须为合法 JSON 字符串数组且含 general（保留态需含业务项，非保留态允许仅含 general）
       const validGeneralEntry = {

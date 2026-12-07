@@ -7,13 +7,19 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
   ensureAnchorDirectory,
+  isCommandFailure,
+  isNoiseReadFilePath,
+  isReadOnlyProbeCommand,
   isSelfNoiseUserContent,
+  isSubagentTranscript,
   normalizeHookPayload,
   processRawHookInput,
   resolveChildInvocation,
   resolveChildTimeoutMs,
   sanitizeHookStdout,
+  shouldSkipNoiseObservation,
   shouldSkipSelfNoise,
+  shouldSkipSubagent,
 } from './antigravity-hook-wrapper.mjs';
 
 const WRAPPER_PATH = path.resolve(
@@ -236,6 +242,15 @@ test('transcript JSONL 解析仅检查 USER_INPUT，忽略 SYSTEM_MESSAGE 且支
         transcriptPath: longHeaderDistill,
       }),
       false,
+    );
+
+    // 6. transcriptPath 为空串时自动回退到 transcript_path
+    assert.equal(
+      shouldSkipSelfNoise({
+        transcriptPath: '',
+        transcript_path: longHeaderDistill,
+      }),
+      true,
     );
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
@@ -673,6 +688,954 @@ process.stdout.write(JSON.stringify({ argv: process.argv.slice(2), stdin: JSON.p
     assert.equal(resTimeout.status, 0);
     assert.equal(resTimeout.stdout, '{}');
     assert.match(resTimeout.stderr, /forward failed/i);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('isSubagentTranscript 解析头部窗口识别子代理派发与无用户输入推理，严格 fail-open', () => {
+  const tmp = makeTempDir('cmem-subagent-tx-');
+  try {
+    // 1. 不存在、空文件、目录或全无效 JSON -> fail-open 返回 false
+    assert.equal(isSubagentTranscript(''), false);
+    assert.equal(isSubagentTranscript(path.join(tmp, 'missing.jsonl')), false);
+    assert.equal(isSubagentTranscript(tmp), false);
+
+    const emptyFile = path.join(tmp, 'empty.jsonl');
+    fs.writeFileSync(emptyFile, '', 'utf8');
+    assert.equal(isSubagentTranscript(emptyFile), false);
+
+    const brokenFile = path.join(tmp, 'broken.jsonl');
+    fs.writeFileSync(brokenFile, '{not-json\n[1,2]\n', 'utf8');
+    assert.equal(isSubagentTranscript(brokenFile), false);
+
+    // 2. 仅含 SessionStart 系统提示、无 USER_INPUT / 派发信头 / PLANNER_RESPONSE -> false
+    const sdkOnly = path.join(tmp, 'sdk-only.jsonl');
+    fs.writeFileSync(
+      sdkOnly,
+      JSON.stringify({
+        type: 'SYSTEM_MESSAGE',
+        content: 'SessionStart: claude-mem context injected',
+      }) + '\n',
+      'utf8',
+    );
+    assert.equal(isSubagentTranscript(sdkOnly), false);
+
+    // 3. SYSTEM_MESSAGE 命中子代理派发信头（含真实 Antigravity 包装头与数组形态）且无 USER_INPUT -> true
+    const dispatchStr = path.join(tmp, 'dispatch-str.jsonl');
+    fs.writeFileSync(
+      dispatchStr,
+      JSON.stringify({
+        type: 'SYSTEM_MESSAGE',
+        content:
+          '[Message] timestamp=2026-12-07T11:40:11Z sender=00000000-0000-0000-0000-000000000001 content=请实现功能',
+      }) + '\n',
+      'utf8',
+    );
+    assert.equal(isSubagentTranscript(dispatchStr), true);
+
+    const dispatchWrapped = path.join(tmp, 'dispatch-wrapped.jsonl');
+    fs.writeFileSync(
+      dispatchWrapped,
+      JSON.stringify({
+        type: 'SYSTEM_MESSAGE',
+        content:
+          'The following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system as important information to pay attention to.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-07T11:40:11Z sender=00000000-0000-0000-0000-000000000001 priority=MESSAGE_PRIORITY_HIGH content=请实现功能',
+      }) + '\n',
+      'utf8',
+    );
+    assert.equal(isSubagentTranscript(dispatchWrapped), true);
+
+    const dispatchArr = path.join(tmp, 'dispatch-arr.jsonl');
+    fs.writeFileSync(
+      dispatchArr,
+      JSON.stringify({
+        type: 'SYSTEM_MESSAGE',
+        content: [{ type: 'text', text: '[Message] timestamp=2026-12-07T12:00:00Z sender=parent-1' }],
+      }) + '\n',
+      'utf8',
+    );
+    assert.equal(isSubagentTranscript(dispatchArr), true);
+
+    // 3b. 主会话 SessionStart 注入正文提及 [Message] 信头 -> 绝不误判为子代理
+    const sessionStartMention = path.join(tmp, 'session-start-mention.jsonl');
+    fs.writeFileSync(
+      sessionStartMention,
+      JSON.stringify({
+        type: 'SYSTEM_MESSAGE',
+        content:
+          'The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n<SYSTEM_MESSAGE>\nThe following system message was injected by a SessionStart hook:\n历史摘要曾提及 [Message] timestamp=2026-12-07T00:00:00Z sender=parent-1',
+      }) + '\n',
+      'utf8',
+    );
+    assert.equal(isSubagentTranscript(sessionStartMention), false);
+
+    // 4. 无派发信头但出现无 USER_INPUT 的 PLANNER_RESPONSE -> true
+    const plannerOnly = path.join(tmp, 'planner-only.jsonl');
+    fs.writeFileSync(
+      plannerOnly,
+      [
+        JSON.stringify({ type: 'SYSTEM_MESSAGE', content: 'bootstrap instructions' }),
+        JSON.stringify({ type: 'PLANNER_RESPONSE', content: '开始分析' }),
+      ].join('\n') + '\n',
+      'utf8',
+    );
+    assert.equal(isSubagentTranscript(plannerOnly), true);
+
+    // 5. 同窗口存在 USER_INPUT 时（即使后文出现派发信头或 PLANNER_RESPONSE）-> 确认非子代理返回 false
+    const mainWithQuote = path.join(tmp, 'main-with-quote.jsonl');
+    fs.writeFileSync(
+      mainWithQuote,
+      [
+        JSON.stringify({
+          type: 'SYSTEM_MESSAGE',
+          content: '[Message] timestamp=2026-12-07T11:40:11Z sender=abc',
+        }),
+        JSON.stringify({ type: 'USER_INPUT', content: '请帮我看这个日志' }),
+        JSON.stringify({ type: 'PLANNER_RESPONSE', content: '好的' }),
+      ].join('\n') + '\n',
+      'utf8',
+    );
+    assert.equal(isSubagentTranscript(mainWithQuote), false);
+
+    // 6. 大于 windowBytes 时丢弃末尾可能截断的最后一行：
+    //    a) 首行完整派发信头 + 末尾截断长行 -> 仍命中 true
+    const truncatedTailSubagent = path.join(tmp, 'truncated-subagent.jsonl');
+    fs.writeFileSync(
+      truncatedTailSubagent,
+      [
+        JSON.stringify({
+          type: 'SYSTEM_MESSAGE',
+          content: '[Message] timestamp=2026-12-07T11:40:11Z sender=parent-9',
+        }),
+        JSON.stringify({ type: 'GENERIC', content: 'x'.repeat(800) }),
+      ].join('\n') + '\n',
+      'utf8',
+    );
+    assert.equal(isSubagentTranscript(truncatedTailSubagent, { windowBytes: 512 }), true);
+
+    //    b) 首行超长被截断导致解析出 0 条有效记录 -> fail-open 返回 false
+    const giantFirstLine = path.join(tmp, 'giant-first-line.jsonl');
+    fs.writeFileSync(
+      giantFirstLine,
+      JSON.stringify({
+        type: 'SYSTEM_MESSAGE',
+        content: '[Message] timestamp=2026-12-07T11:40:11Z sender=parent-9 ' + 'z'.repeat(1024),
+      }) + '\n',
+      'utf8',
+    );
+    assert.equal(isSubagentTranscript(giantFirstLine, { windowBytes: 512 }), false);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('shouldSkipSubagent 覆盖 hookEvent、开关、显式字段、用户输入短路与 transcript 降级', () => {
+  const tmp = makeTempDir('cmem-skip-subagent-');
+  try {
+    const subagentTx = path.join(tmp, 'subagent.jsonl');
+    fs.writeFileSync(
+      subagentTx,
+      JSON.stringify({
+        type: 'SYSTEM_MESSAGE',
+        content: '[Message] timestamp=2026-12-07T11:40:11Z sender=root-1',
+      }) + '\n',
+      'utf8',
+    );
+
+    // 1. 仅在 observation / summarize / session-init 触发，context 与未传不拦截
+    for (const evt of ['observation', 'summarize', 'session-init']) {
+      assert.equal(shouldSkipSubagent({ isSubagent: true }, { hookEvent: evt, env: {} }), true);
+    }
+    assert.equal(shouldSkipSubagent({ isSubagent: true }, { hookEvent: 'context', env: {} }), false);
+    assert.equal(shouldSkipSubagent({ isSubagent: true }, { env: {} }), false);
+
+    // 2. 环境变量开关关闭（false / 0 / off，含空格与大写）
+    for (const offVal of ['false', '0', 'off', ' FALSE ', ' Off ']) {
+      assert.equal(
+        shouldSkipSubagent(
+          { isSubagent: true },
+          { hookEvent: 'observation', env: { CLAUDE_MEM_WRAPPER_SKIP_SUBAGENT: offVal } },
+        ),
+        false,
+      );
+    }
+    assert.equal(
+      shouldSkipSubagent(
+        { isSubagent: true },
+        { hookEvent: 'observation', env: { CLAUDE_MEM_WRAPPER_SKIP_SUBAGENT: 'true' } },
+      ),
+      true,
+    );
+
+    // 3. 显式字段组合命中
+    assert.equal(shouldSkipSubagent({ is_subagent: true }, { hookEvent: 'observation', env: {} }), true);
+    assert.equal(
+      shouldSkipSubagent({ parentConversationId: 'p1' }, { hookEvent: 'observation', env: {} }),
+      true,
+    );
+    assert.equal(
+      shouldSkipSubagent({ parent_conversation_id: 'p2' }, { hookEvent: 'observation', env: {} }),
+      true,
+    );
+    assert.equal(
+      shouldSkipSubagent({ parentSessionId: 'p3' }, { hookEvent: 'summarize', env: {} }),
+      true,
+    );
+    assert.equal(
+      shouldSkipSubagent({ parent_session_id: 'p4' }, { hookEvent: 'session-init', env: {} }),
+      true,
+    );
+    assert.equal(
+      shouldSkipSubagent({ agentId: 'a1', agentType: 'general' }, { hookEvent: 'observation', env: {} }),
+      true,
+    );
+    assert.equal(
+      shouldSkipSubagent({ agent_id: 'a2', agent_type: 'explorer' }, { hookEvent: 'observation', env: {} }),
+      true,
+    );
+    assert.equal(
+      shouldSkipSubagent({ agentId: 'a3', subagentType: 'reviewer' }, { hookEvent: 'observation', env: {} }),
+      true,
+    );
+    assert.equal(
+      shouldSkipSubagent({ agent_id: 'a3b', subagent_type: 'reviewer' }, { hookEvent: 'observation', env: {} }),
+      true,
+    );
+    // 仅有 agentId 没有 agentType/subagentType 不触发显式命中
+    assert.equal(shouldSkipSubagent({ agentId: 'a4' }, { hookEvent: 'observation', env: {} }), false);
+
+    // 4. 显式 lastUserInput / prompt 短路（不跳过，也不依赖 transcript）
+    assert.equal(
+      shouldSkipSubagent(
+        { lastUserInput: '主会话继续处理', transcriptPath: subagentTx },
+        { hookEvent: 'observation', env: {} },
+      ),
+      false,
+    );
+    assert.equal(
+      shouldSkipSubagent(
+        { prompt: [{ text: '用户输入' }], transcript_path: subagentTx },
+        { hookEvent: 'observation', env: {} },
+      ),
+      false,
+    );
+
+    // 5. 无显式字段与用户输入时回退 transcriptPath / transcript_path 判定（含空串回退）
+    assert.equal(
+      shouldSkipSubagent({ transcriptPath: subagentTx }, { hookEvent: 'observation', env: {} }),
+      true,
+    );
+    assert.equal(
+      shouldSkipSubagent({ transcript_path: subagentTx }, { hookEvent: 'summarize', env: {} }),
+      true,
+    );
+    assert.equal(
+      shouldSkipSubagent({ transcriptPath: '', transcript_path: subagentTx }, { hookEvent: 'observation', env: {} }),
+      true,
+    );
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('isNoiseReadFilePath 精准匹配内部元文件并放行业务与设计文档（含 Windows 反斜杠）', () => {
+  // 应跳过（内部元文件/规则/日志）
+  const noisePaths = [
+    '/home/alice/.agents/skills/requesting-code-review/SKILL.md',
+    'C:\\Users\\alice\\.gemini\\config\\plugins\\superpowers\\skills\\brainstorming\\SKILL.md',
+    '/opt/repo/.agents/skills/helper.md',
+    '/home/alice/.gemini/config/plugins/superpowers/skills/brainstorming/references/antigravity-tools.md',
+    'C:\\Users\\alice\\.codex\\skills\\bar\\guide.md',
+    '/opt/repo/AGENTS.md',
+    '/opt/repo/AGENTS.local.md',
+    '/opt/repo/AGENTS.override.md',
+    'C:\\repo\\GEMINI.md',
+    '/opt/repo/GEMINI.local.md',
+    '/opt/repo/CLAUDE.md',
+    '/opt/repo/CLAUDE.local.md',
+    '/home/alice/.gemini/config/plugins/codex-migrated/rules/codex-core.md',
+    '/opt/repo/.agents/rules/project.md',
+    '/opt/repo/.claude/rules/style.md',
+    '/home/alice/.gemini/antigravity/mcp/claude-mem/search.json',
+    'C:\\Users\\alice\\.gemini\\antigravity\\brain\\conv-1\\.system_generated\\summary.md',
+    '/home/alice/.claude-mem/logs/worker.log',
+    '.claude-mem\\logs\\observer.log',
+  ];
+  for (const p of noisePaths) {
+    assert.equal(isNoiseReadFilePath(p), true, `expected noise path: ${p}`);
+  }
+
+  // 必须放行（业务代码、配置、项目设计文档与业务 skills 目录等）
+  const keepPaths = [
+    '',
+    '   ',
+    '/opt/repo/src/index.ts',
+    'C:\\opt\\repo\\src\\app.mjs',
+    '/opt/repo/src/skills/CombatSkill.ts',
+    '/opt/repo/docs/skills/combat-spec.md',
+    'C:\\repo\\assets\\Skills\\Buff.ts',
+    '/opt/repo/README.md',
+    '/opt/repo/docs/superpowers/specs/2026-12-07-design.md',
+    '/opt/repo/docs/superpowers/plans/plan.md',
+    '/opt/repo/package.json',
+    '/home/alice/.claude-mem/scripts/antigravity-hook-wrapper.mjs',
+    '/home/alice/.gemini/antigravity/brain/conv-1/task.md',
+  ];
+  for (const p of keepPaths) {
+    assert.equal(isNoiseReadFilePath(p), false, `expected kept path: ${p}`);
+  }
+});
+
+test('isCommandFailure 准确识别 error、tool_response 对象字段、signal 与非零退出文本', () => {
+  assert.equal(isCommandFailure(null), false);
+  assert.equal(isCommandFailure({}), false);
+  assert.equal(isCommandFailure({ error: 'Command failed' }), true);
+  assert.equal(isCommandFailure({ error: true }), true);
+  assert.equal(isCommandFailure({ error: { message: 'boom' } }), true);
+  assert.equal(isCommandFailure({ error: {} }), false);
+  assert.equal(isCommandFailure({ error: '   ' }), false);
+
+  assert.equal(isCommandFailure({ tool_response: { is_error: true } }), true);
+  assert.equal(isCommandFailure({ toolResponse: { isError: true } }), true);
+  assert.equal(isCommandFailure({ result: { success: false } }), true);
+  assert.equal(isCommandFailure({ tool_response: { error: 'boom' } }), true);
+  assert.equal(isCommandFailure({ tool_response: { error: true } }), true);
+  assert.equal(isCommandFailure({ tool_response: { error: { code: 'EACCES' } } }), true);
+  assert.equal(isCommandFailure({ tool_response: { signal: 'SIGTERM' } }), true);
+  assert.equal(isCommandFailure({ tool_response: { exitCode: 2 } }), true);
+  assert.equal(isCommandFailure({ toolResponse: { exit_code: 127 } }), true);
+  assert.equal(isCommandFailure({ tool_response: { exitCode: 0, success: true, is_error: false } }), false);
+
+  assert.equal(
+    isCommandFailure({ tool_response: 'Command exited with code 1.\nerror detail' }),
+    true,
+  );
+  assert.equal(
+    isCommandFailure({ tool_response: 'Command exited with code -1' }),
+    true,
+  );
+  assert.equal(
+    isCommandFailure({ result: { stderr: 'exited with code 137' } }),
+    true,
+  );
+  assert.equal(
+    isCommandFailure({ toolResponse: { content: [{ text: 'Command exited with code 2' }] } }),
+    true,
+  );
+  assert.equal(
+    isCommandFailure({ tool_response: 'Command exited with code 0.\nok\n' }),
+    false,
+  );
+});
+
+test('isReadOnlyProbeCommand 严格区分纯只读短探测与写/测试/复合危险命令', () => {
+  // 应判定为纯只读探测（跳过）
+  const readOnlyCmds = [
+    'ls -la /tmp',
+    'pwd',
+    'which node',
+    'wc -l src/index.ts',
+    'rg -n "foo" src/',
+    'rg "=>" src/',
+    'rg "a | b && c" src/',
+    'fd -e mjs . /home/alice/.claude-mem/scripts',
+    'fd -e tsx . src',
+    'LANG=C LC_ALL=C rg -n "bar" src | head -n 20',
+    'cd /opt/repo',
+    'cd /opt/repo && git -C /opt/repo status -s',
+    'git rev-parse --show-toplevel',
+    'git ls-files src/',
+    'git branch',
+    'git branch -a -vv --show-current',
+    'git branch --list "feat/*"',
+    'git branch --merged main',
+    'git remote',
+    'git remote -v',
+    'git remote show origin',
+    'git remote get-url origin',
+    'git tag',
+    'git tag -l "v1.*"',
+    'git tag -l -n 3',
+    'git tag --merged main',
+    'git worktree list',
+    'git diff --stat',
+    'git diff --stat -- src/foo.ts',
+    'git diff --numstat HEAD~1',
+    'git diff --shortstat',
+    'git diff --name-only main..feat',
+    'git diff --name-status',
+    'find . -maxdepth 2 -name "*.mjs"',
+    'sed -n "1,40p" package.json',
+    'sed --quiet "5,$p" package.json',
+    'sed -n -e "1,20p" package.json',
+    'sed -ne "1,20p" package.json',
+    'ps aux | grep node',
+    'env',
+    'env -0',
+    'env --null',
+    'printenv PATH',
+    'lsof -i :37777',
+    'sort -u logs.txt | uniq -c',
+    'uniq -f 1 -s 2 -w 4 logs.txt',
+    'uniq --skip-fields=1 logs.txt',
+    'ls # list files',
+  ];
+  for (const cmd of readOnlyCmds) {
+    assert.equal(isReadOnlyProbeCommand(cmd), true, `expected read-only probe: ${cmd}`);
+  }
+
+  // 必须放行（返回 false）
+  const keptCmds = [
+    '',
+    '   ',
+    'ls\npwd',
+    'ls\rpwd',
+    'ls > /tmp/out.txt',
+    'echo hi >> /tmp/out.txt',
+    'echo $(whoami)',
+    'echo "$(pwd)"',
+    'echo `pwd`',
+    "echo $'a\\'' && npm test # '",
+    'diff <(ls a) <(ls b)',
+    'tee >(cat)',
+    'ls "unclosed',
+    "ls 'unclosed",
+    'ls & echo bg',
+    '(cd /tmp && ls)',
+    'LANG=C',
+    'awk "{print $1}" logs.txt',
+    'awk "BEGIN{system(\\"id\\")}" logs.txt',
+    'find . -name "*.tmp" -delete',
+    'find . -type f -exec rm {} +',
+    'find . -execdir cat {} ;',
+    'find . -ok rm {} ;',
+    'find . -fprint out.txt',
+    'sed -i "" "s/a/b/" file.txt',
+    'sed --in-place -n "1p" file.txt',
+    'sed -en "1p" file.txt',
+    'sed "s/a/b/" file.txt',
+    'sed -n "1,10w out.txt" file.txt',
+    'sed -n "s/a/b/w out.txt" file.txt',
+    'sed -n "1e npm test" file.txt',
+    'sed -n -f evil.sed file.txt',
+    'sed -n --file=evil.sed file.txt',
+    'sed -n -nf evil.sed file.txt',
+    'cat <<EOF; ls',
+    'git branch feat/new',
+    'git branch feat/new # --list',
+    'git branch --contains --unset-upstream',
+    'git branch --points-at --edit-description',
+    'git branch -d old',
+    'git branch -D old',
+    'git branch -m a b',
+    'git branch -M a b',
+    'git branch -c a b',
+    'git branch -C a b',
+    'git branch --delete old',
+    'git branch --move a b',
+    'git branch --copy a b',
+    'git remote add origin https://example.com/a.git',
+    'git tag v1.0.0',
+    'git tag v1.0.0 # -l',
+    'git tag --message=hi',
+    'git tag -dv1.0',
+    'git tag --contains --delete',
+    'git worktree add ../wt',
+    'git diff',
+    'git diff src/app.ts',
+    'git diff # --stat',
+    'git diff -- --stat',
+    'git diff --stat -p',
+    'git diff --stat --patch',
+    'git diff --stat -u',
+    'git diff --stat -pu',
+    'git diff --stat -U3',
+    'git diff --stat --unified=3',
+    'git diff --stat --raw',
+    'git diff --stat --ext-diff',
+    'git diff --stat --patch-with-stat',
+    'git diff --stat --patch-with-raw',
+    'git diff --stat --word-diff',
+    'git diff --stat --color-words',
+    'git -c diff.external=evil status',
+    'git -c core.fsmonitor=evil status',
+    'git log -n 5',
+    'git show HEAD',
+    'git commit -m "msg"',
+    'git push origin main',
+    'git pull',
+    'node --test antigravity-hook-wrapper.test.mjs',
+    'bun test',
+    'npm test',
+    'pnpm build',
+    'yarn lint',
+    'pytest',
+    'tsc --noEmit',
+    'sqlite3 db.sqlite "select 1"',
+    'curl https://example.com',
+    'rm -f tmp.txt',
+    'mv a b',
+    'cp a b',
+    'mkdir -p tmp',
+    'rg foo src | tee out.txt',
+    'fd -e tmp | xargs rm',
+    'fd -e tmp -x rm',
+    'fd -X rm',
+    'fd -Hx rm',
+    'fd -Xrm',
+    'fd --exec=rm',
+    'fd --exec-batch=rm',
+    'env rm -rf /tmp/x',
+    'env -S "rm -rf /"',
+    'env -Srm',
+    'env --split-string="node a.js"',
+    'sort -o out.txt in.txt',
+    'sort -oout.txt in.txt',
+    'sort -uo out.txt in.txt',
+    'sort --output=out.txt in.txt',
+    'uniq in.txt out.txt',
+    'uniq -c in.txt out.txt',
+    'uniq - out.txt',
+  ];
+  for (const cmd of keptCmds) {
+    assert.equal(isReadOnlyProbeCommand(cmd), false, `expected kept command: ${cmd}`);
+  }
+});
+
+test('shouldSkipNoiseObservation 覆盖开关、hookEvent、PostInvocation、元工具、MCP、文件与命令', () => {
+  // 1. 非 observation 或开关关闭不跳过
+  assert.equal(
+    shouldSkipNoiseObservation({ toolCall: { name: 'update_steps' } }, { hookEvent: 'context', env: {} }),
+    false,
+  );
+  assert.equal(
+    shouldSkipNoiseObservation({ toolCall: { name: 'update_steps' } }, { env: {} }),
+    false,
+  );
+  for (const offVal of ['false', '0', 'off']) {
+    assert.equal(
+      shouldSkipNoiseObservation(
+        { toolCall: { name: 'update_steps' } },
+        { hookEvent: 'observation', env: { CLAUDE_MEM_WRAPPER_SKIP_NOISE_TOOLS: offVal } },
+      ),
+      false,
+    );
+  }
+
+  // 2. PostInvocation (AntigravityProvider)
+  assert.equal(
+    shouldSkipNoiseObservation({ invocationNum: 0 }, { hookEvent: 'observation', env: {} }),
+    true,
+  );
+  assert.equal(
+    shouldSkipNoiseObservation(
+      { invocationNum: 1, toolCall: { name: 'edit_file', args: {} } },
+      { hookEvent: 'observation', env: {} },
+    ),
+    false,
+  );
+
+  // 3. 19 个元工具大小写不敏感跳过
+  const metaTools = [
+    'AntigravityProvider',
+    'antigravityprovider',
+    'update_focus',
+    'UPDATE_STEPS',
+    'ask_question',
+    'manage_task',
+    'schedule',
+    'invoke_subagent',
+    'define_subagent',
+    'manage_subagents',
+    'send_message',
+    'list_resources',
+    'read_resource',
+    'list_plugin_accounts',
+    'search_marketplace',
+    'ListMcpResourcesTool',
+    'SlashCommand',
+    'Skill',
+    'TodoWrite',
+    'AskUserQuestion',
+  ];
+  for (const name of metaTools) {
+    assert.equal(
+      shouldSkipNoiseObservation({ toolCall: { name } }, { hookEvent: 'observation', env: {} }),
+      true,
+      `expected meta tool skip: ${name}`,
+    );
+  }
+
+  // 4. claude-mem 只读 MCP 工具跳过，写工具放行
+  for (const roTool of [
+    'search',
+    'dumb_search',
+    'timeline',
+    'get_observations',
+    'get_tool_uses',
+    'session_start_context',
+    'work_state_read',
+    'list_corpora',
+    'get_review_stack',
+  ]) {
+    assert.equal(
+      shouldSkipNoiseObservation(
+        {
+          toolCall: {
+            name: 'call_mcp_tool',
+            args: { ServerName: 'claude-mem', ToolName: roTool },
+          },
+        },
+        { hookEvent: 'observation', env: {} },
+      ),
+      true,
+    );
+    assert.equal(
+      shouldSkipNoiseObservation(
+        { tool_name: `mcp__claude-mem__${roTool}` },
+        { hookEvent: 'observation', env: {} },
+      ),
+      true,
+    );
+  }
+  assert.equal(
+    shouldSkipNoiseObservation(
+      {
+        toolCall: {
+          name: 'call_mcp_tool',
+          args: JSON.stringify({ ServerName: 'claude-mem', ToolName: 'save_memory' }),
+        },
+      },
+      { hookEvent: 'observation', env: {} },
+    ),
+    false,
+  );
+  assert.equal(
+    shouldSkipNoiseObservation(
+      { tool_name: 'mcp__claude-mem__work_state_write' },
+      { hookEvent: 'observation', env: {} },
+    ),
+    false,
+  );
+  assert.equal(
+    shouldSkipNoiseObservation(
+      {
+        toolCall: {
+          name: 'call_mcp_tool',
+          args: { ServerName: 'other-mcp', ToolName: 'search' },
+        },
+      },
+      { hookEvent: 'observation', env: {} },
+    ),
+    false,
+  );
+
+  // 5. read_file / view_file 支持字符串入参解析与多字段名
+  assert.equal(
+    shouldSkipNoiseObservation(
+      { toolCall: { name: 'read_file', args: '{"Path":"/repo/AGENTS.md"}' } },
+      { hookEvent: 'observation', env: {} },
+    ),
+    true,
+  );
+  assert.equal(
+    shouldSkipNoiseObservation(
+      { tool_name: 'view_file', tool_input: { file_path: 'C:\\repo\\skills\\a\\SKILL.md' } },
+      { hookEvent: 'observation', env: {} },
+    ),
+    true,
+  );
+  assert.equal(
+    shouldSkipNoiseObservation(
+      { toolCall: { name: 'read_file', args: { path: '/repo/src/main.ts' } } },
+      { hookEvent: 'observation', env: {} },
+    ),
+    false,
+  );
+  assert.equal(
+    shouldSkipNoiseObservation(
+      { toolCall: { name: 'read_file', args: '{broken' } },
+      { hookEvent: 'observation', env: {} },
+    ),
+    false,
+  );
+  assert.equal(
+    shouldSkipNoiseObservation(
+      { toolCall: { name: 'read_file', args: { Path: '', file_path: '', path: '/repo/AGENTS.md' } } },
+      { hookEvent: 'observation', env: {} },
+    ),
+    true,
+  );
+
+  // 6. run_command 失败必须放行，成功只读探测跳过，业务/git log 放行
+  assert.equal(
+    shouldSkipNoiseObservation(
+      {
+        toolCall: { name: 'run_command', args: { CommandLine: 'ls -la /missing' } },
+        tool_response: { exitCode: 2 },
+      },
+      { hookEvent: 'observation', env: {} },
+    ),
+    false,
+  );
+  assert.equal(
+    shouldSkipNoiseObservation(
+      {
+        toolCall: { name: 'run_command', args: { CommandLine: 'git status -s' } },
+        tool_response: 'Command exited with code 0.\nM src/app.ts',
+      },
+      { hookEvent: 'observation', env: {} },
+    ),
+    true,
+  );
+  assert.equal(
+    shouldSkipNoiseObservation(
+      {
+        toolCall: { name: 'run_command', args: { CommandLine: '', command: 'git status -s' } },
+        tool_response: { exitCode: 0 },
+      },
+      { hookEvent: 'observation', env: {} },
+    ),
+    true,
+  );
+  assert.equal(
+    shouldSkipNoiseObservation(
+      {
+        tool_name: 'run_command',
+        tool_input: { command: 'git log -n 5' },
+        toolResponse: { exit_code: 0 },
+      },
+      { hookEvent: 'observation', env: {} },
+    ),
+    false,
+  );
+});
+
+test('processRawHookInput 保持跳过优先级顺序并返回 skipReason', () => {
+  const fallbackCwd = '/opt/workspaces/general';
+
+  // 1. 无项目且同时命中 self_noise 与 subagent -> self_noise 优先
+  const rSelf = processRawHookInput(
+    JSON.stringify({
+      conversationId: 'c-self',
+      cwd: '',
+      isSubagent: true,
+      lastUserInput: '[CLAUDE_MEM_PERSONAL_DISTILL]\n采集',
+    }),
+    { fallbackCwd, env: {}, hookEvent: 'observation' },
+  );
+  assert.equal(rSelf.skip, true);
+  assert.equal(rSelf.skipReason, 'self_noise');
+  assert.equal(rSelf.forwardedStdin, '');
+
+  // 2. 有项目子代理且调用噪声工具 -> subagent 优先于 noise_tool
+  const rSub = processRawHookInput(
+    JSON.stringify({
+      conversationId: 'c-sub',
+      workspacePaths: ['/opt/repo'],
+      parentConversationId: 'root-1',
+      toolCall: { name: 'update_steps', args: {} },
+    }),
+    { fallbackCwd, env: {}, hookEvent: 'observation' },
+  );
+  assert.equal(rSub.skip, true);
+  assert.equal(rSub.usedFallback, false);
+  assert.equal(rSub.skipReason, 'subagent');
+  assert.equal(rSub.forwardedStdin, '');
+
+  // 3. 主会话噪声工具 -> noise_tool
+  const rNoise = processRawHookInput(
+    JSON.stringify({
+      conversationId: 'c-noise',
+      workspacePaths: ['/opt/repo'],
+      toolCall: { name: 'read_file', args: { Path: '/opt/repo/CLAUDE.local.md' } },
+    }),
+    { fallbackCwd, env: {}, hookEvent: 'observation' },
+  );
+  assert.equal(rNoise.skip, true);
+  assert.equal(rNoise.skipReason, 'noise_tool');
+
+  // 4. 正常观察放行 -> skipReason 为 null
+  const rPass = processRawHookInput(
+    JSON.stringify({
+      conversationId: 'c-pass',
+      workspacePaths: ['/opt/repo'],
+      toolCall: { name: 'read_file', args: { Path: '/opt/repo/src/server.ts' } },
+    }),
+    { fallbackCwd, env: {}, hookEvent: 'observation' },
+  );
+  assert.equal(rPass.skip, false);
+  assert.equal(rPass.skipReason, null);
+  assert.equal(JSON.parse(rPass.forwardedStdin).conversationId, 'c-pass');
+
+  // 5. 空 stdin / 非法 JSON -> skipReason 为 null
+  assert.equal(processRawHookInput('', { hookEvent: 'observation' }).skipReason, null);
+  assert.equal(processRawHookInput('{bad', { hookEvent: 'observation' }).skipReason, null);
+});
+
+test('CLI 端到端：子代理与高噪声工具不拉起子进程，业务观测与开关关闭正常转发', () => {
+  const tmp = makeTempDir('cmem-e2e-filter-');
+  const sentinelFile = path.join(tmp, 'worker-invoked.txt');
+  const fallbackDir = path.join(tmp, 'workspaces', 'general');
+  const subagentTx = path.join(tmp, 'subagent.jsonl');
+  fs.writeFileSync(
+    subagentTx,
+    JSON.stringify({
+      type: 'SYSTEM_MESSAGE',
+      content: '[Message] timestamp=2026-12-07T11:40:11Z sender=parent-cli',
+    }) + '\n',
+    'utf8',
+  );
+
+  const mockWorker = path.join(tmp, 'mock-worker.cjs');
+  fs.writeFileSync(
+    mockWorker,
+    `const fs = require('node:fs');
+fs.appendFileSync(${JSON.stringify(sentinelFile)}, 'called\\n');
+const stdin = fs.readFileSync(0, 'utf8');
+process.stdout.write(JSON.stringify({ argv: process.argv.slice(2), stdin: JSON.parse(stdin) }));
+`,
+    'utf8',
+  );
+
+  try {
+    // 1. 子代理在 observation / summarize / session-init 下跳过：不创建锚点目录且不拉起子进程
+    for (const evt of ['observation', 'summarize', 'session-init']) {
+      const subRes = spawnSync(
+        process.execPath,
+        [WRAPPER_PATH, process.execPath, mockWorker, evt],
+        {
+          input: JSON.stringify({
+            conversationId: `sub-${evt}`,
+            cwd: '',
+            transcriptPath: subagentTx,
+            toolCall: { name: 'edit_file', args: { TargetFile: '/opt/repo/src/a.ts' } },
+          }),
+          encoding: 'utf8',
+          env: { ...process.env, CLAUDE_MEM_FALLBACK_CWD: fallbackDir },
+          windowsHide: true,
+        },
+      );
+      assert.equal(subRes.status, 0);
+      assert.equal(subRes.stdout, '{}');
+    }
+    assert.equal(fs.existsSync(sentinelFile), false);
+    assert.equal(fs.existsSync(fallbackDir), false);
+
+    // 2. 子代理在 context 下仍正常转发
+    const ctxRes = spawnSync(
+      process.execPath,
+      [WRAPPER_PATH, process.execPath, mockWorker, 'context'],
+      {
+        input: JSON.stringify({
+          conversationId: 'sub-ctx',
+          workspacePaths: ['/opt/repo'],
+          transcriptPath: subagentTx,
+        }),
+        encoding: 'utf8',
+        env: { ...process.env, CLAUDE_MEM_FALLBACK_CWD: fallbackDir },
+        windowsHide: true,
+      },
+    );
+    assert.equal(ctxRes.status, 0);
+    assert.equal(JSON.parse(ctxRes.stdout).argv[2], 'context');
+    assert.equal(fs.existsSync(sentinelFile), true);
+
+    fs.rmSync(sentinelFile, { force: true });
+
+    // 3. 主会话噪声工具跳过（read_file 元文件、成功只读 run_command）-> 不拉起子进程
+    for (const noisePayload of [
+      {
+        conversationId: 'main-skill',
+        workspacePaths: ['/opt/repo'],
+        toolCall: { name: 'read_file', args: { Path: '/opt/repo/.agents/skills/foo/SKILL.md' } },
+      },
+      {
+        conversationId: 'main-git-status',
+        workspacePaths: ['/opt/repo'],
+        toolCall: { name: 'run_command', args: { CommandLine: 'git status --short' } },
+        tool_response: { exitCode: 0 },
+      },
+    ]) {
+      const res = spawnSync(
+        process.execPath,
+        [WRAPPER_PATH, process.execPath, mockWorker, 'observation'],
+        {
+          input: JSON.stringify(noisePayload),
+          encoding: 'utf8',
+          env: { ...process.env, CLAUDE_MEM_FALLBACK_CWD: fallbackDir },
+          windowsHide: true,
+        },
+      );
+      assert.equal(res.status, 0);
+      assert.equal(res.stdout, '{}');
+    }
+    assert.equal(fs.existsSync(sentinelFile), false);
+
+    // 4. 主会话业务 read_file、失败 run_command、git log、node --test 正常转发
+    for (const keptPayload of [
+      {
+        conversationId: 'main-biz-read',
+        workspacePaths: ['/opt/repo'],
+        toolCall: { name: 'read_file', args: { Path: '/opt/repo/src/core.ts' } },
+      },
+      {
+        conversationId: 'main-failed-probe',
+        workspacePaths: ['/opt/repo'],
+        toolCall: { name: 'run_command', args: { CommandLine: 'ls /missing' } },
+        tool_response: 'Command exited with code 2',
+      },
+      {
+        conversationId: 'main-git-log',
+        workspacePaths: ['/opt/repo'],
+        toolCall: { name: 'run_command', args: { CommandLine: 'git log -n 5' } },
+        tool_response: { exitCode: 0 },
+      },
+      {
+        conversationId: 'main-test-cmd',
+        workspacePaths: ['/opt/repo'],
+        toolCall: { name: 'run_command', args: { CommandLine: 'node --test src/a.test.mjs' } },
+        tool_response: { exitCode: 0 },
+      },
+    ]) {
+      const res = spawnSync(
+        process.execPath,
+        [WRAPPER_PATH, process.execPath, mockWorker, 'observation'],
+        {
+          input: JSON.stringify(keptPayload),
+          encoding: 'utf8',
+          env: { ...process.env, CLAUDE_MEM_FALLBACK_CWD: fallbackDir },
+          windowsHide: true,
+        },
+      );
+      assert.equal(res.status, 0);
+      assert.equal(JSON.parse(res.stdout).stdin.conversationId, keptPayload.conversationId);
+    }
+
+    // 5. 环境变量关闭开关生效
+    const bypassRes = spawnSync(
+      process.execPath,
+      [WRAPPER_PATH, process.execPath, mockWorker, 'observation'],
+      {
+        input: JSON.stringify({
+          conversationId: 'bypass-1',
+          workspacePaths: ['/opt/repo'],
+          isSubagent: true,
+          toolCall: { name: 'update_steps', args: {} },
+        }),
+        encoding: 'utf8',
+        env: {
+          ...process.env,
+          CLAUDE_MEM_FALLBACK_CWD: fallbackDir,
+          CLAUDE_MEM_WRAPPER_SKIP_SUBAGENT: '0',
+          CLAUDE_MEM_WRAPPER_SKIP_NOISE_TOOLS: 'off',
+        },
+        windowsHide: true,
+      },
+    );
+    assert.equal(bypassRes.status, 0);
+    assert.equal(JSON.parse(bypassRes.stdout).stdin.conversationId, 'bypass-1');
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

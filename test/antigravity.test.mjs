@@ -15,7 +15,7 @@ import {
   parseCliArgs,
   resolveFilePlan,
 } from '../src/install-core.mjs';
-import { detectRuntimeBins, runCli, runInstall } from '../src/install.mjs';
+import { detectRuntimeBins, printStatusReport, runCli, runInstall } from '../src/install.mjs';
 import { SHARED_SKILLS } from '../src/targets/shared.mjs';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -537,11 +537,13 @@ test('老机保留配置升级：保护本机态、清理遗留 12 条软链、�
 
     // 预置本机 ~/.claude-mem/settings.json（含敏感密钥、设备 UUID、项目映射与旧受管键）
     const fakeSecret = 'FAKE_TEST_API_KEY_SECRET_999';
+    const fakeOpenAiCompatSecret = 'FAKE_TEST_OPENAI_COMPAT_SECRET_888';
     const existingProjectEnvs = [{ name: 'projA', patterns: ['**/projA/**'], inherit: ['personal'] }];
     fs.writeFileSync(
       path.join(claudeMemDir, 'settings.json'),
       JSON.stringify(
         {
+          CLAUDE_MEM_OPENAI_COMPAT_API_KEY: fakeOpenAiCompatSecret,
           CLAUDE_MEM_GEMINI_API_KEY: fakeSecret,
           CLAUDE_MEM_CLOUD_SYNC_DEVICE_ID: 'device-uuid-0001',
           CLAUDE_MEM_PROJECT_ENVIRONMENTS: JSON.stringify(existingProjectEnvs),
@@ -592,6 +594,7 @@ test('老机保留配置升级：保护本机态、清理遗留 12 条软链、�
     });
     assert.equal(code, 0, io.errors.join('\n'));
     assert.equal(io.lines.join('\n').includes(fakeSecret), false, '日志绝不得泄露 API Key');
+    assert.equal(io.lines.join('\n').includes(fakeOpenAiCompatSecret), false, '日志绝不得泄露 OpenAI Compatible API Key');
     assert.equal(io.lines.join('\n').includes('projA'), false, '日志绝不得泄露业务项目映射');
 
     // 验证本机态完整保留且受管键已更新
@@ -613,6 +616,7 @@ test('老机保留配置升级：保护本机态、清理遗留 12 条软链、�
     assert.ok(mergedHooks['claude-mem']);
 
     const mergedSettings = JSON.parse(fs.readFileSync(path.join(claudeMemDir, 'settings.json'), 'utf8'));
+    assert.equal(mergedSettings.CLAUDE_MEM_OPENAI_COMPAT_API_KEY, fakeOpenAiCompatSecret);
     assert.equal(mergedSettings.CLAUDE_MEM_GEMINI_API_KEY, fakeSecret);
     assert.equal(mergedSettings.CLAUDE_MEM_CLOUD_SYNC_DEVICE_ID, 'device-uuid-0001');
     assert.equal(typeof mergedSettings.CLAUDE_MEM_PROJECT_ENVIRONMENTS, 'string');
@@ -624,6 +628,15 @@ test('老机保留配置升级：保护本机态、清理遗留 12 条软链、�
         inherit: ['personal'],
       },
     ]);
+    assert.equal(mergedSettings.CLAUDE_MEM_PROVIDER, 'openai-compatible');
+    assert.equal(mergedSettings.CLAUDE_MEM_OPENAI_COMPAT_PRESET, 'custom');
+    assert.equal(
+      mergedSettings.CLAUDE_MEM_OPENAI_COMPAT_BASE_URL,
+      'https://generativelanguage.googleapis.com/v1beta/openai',
+    );
+    assert.equal(mergedSettings.CLAUDE_MEM_OPENAI_COMPAT_MODEL, 'gemini-4-hydrogen');
+    assert.equal(mergedSettings.CLAUDE_MEM_OPENAI_COMPAT_REASONING_EFFORT, 'low');
+    assert.equal(mergedSettings.CLAUDE_MEM_OPENAI_COMPAT_OBSERVATION_BATCH_SIZE, '5');
     assert.equal(mergedSettings.CLAUDE_MEM_MODE, 'code--zh');
 
     // 验证遗留软链已清理且 ~/.agents/skills/ 与 agent-tools/keep.txt 均完好
@@ -813,6 +826,7 @@ test('pull 侧 5 份 JSON 损坏拦截（退出码 3 零写入）、缺键跳过
 
       const settingsTplObj = JSON.parse(origSettingsTpl);
       settingsTplObj.CLAUDE_MEM_MODE = 'code--en';
+      settingsTplObj.CLAUDE_MEM_OPENAI_COMPAT_API_KEY = 'SUPER_SECRET_OPENAI_COMPAT_67890';
       settingsTplObj.CLAUDE_MEM_GEMINI_API_KEY = 'SUPER_SECRET_KEY_12345';
       settingsTplObj.CLAUDE_MEM_PROJECT_ENVIRONMENTS = JSON.stringify([
         { name: 'projSecretName', patterns: ['**/projSecretName/**'], inherit: ['personal'] },
@@ -849,7 +863,9 @@ test('pull 侧 5 份 JSON 损坏拦截（退出码 3 零写入）、缺键跳过
       assert.equal(output.includes('CLAUDE_MEM_PROJECT_ENVIRONMENTS'), false);
       assert.equal(output.includes('projSecretName'), false);
       assert.equal(output.includes('SUPER_SECRET_KEY_12345'), false);
+      assert.equal(output.includes('SUPER_SECRET_OPENAI_COMPAT_67890'), false);
       assert.equal(output.includes('CLAUDE_MEM_GEMINI_API_KEY'), false);
+      assert.equal(output.includes('CLAUDE_MEM_OPENAI_COMPAT_API_KEY'), false);
 
       // 对照：同一缺 general 的 settings.json 在 --status 下应准确检出 CLAUDE_MEM_PROJECT_ENVIRONMENTS 差异且零泄密
       const statusIo = makeIo();
@@ -867,6 +883,7 @@ test('pull 侧 5 份 JSON 损坏拦截（退出码 3 零写入）、缺键跳过
       assert.deepEqual(settingsStatus.changedKeys.sort(), ['CLAUDE_MEM_MODE', 'CLAUDE_MEM_PROJECT_ENVIRONMENTS']);
       assert.equal(statusIo.lines.join('\n').includes('projSecretName'), false);
       assert.equal(statusIo.lines.join('\n').includes('SUPER_SECRET_KEY_12345'), false);
+      assert.equal(statusIo.lines.join('\n').includes('SUPER_SECRET_OPENAI_COMPAT_67890'), false);
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
     }
@@ -1357,5 +1374,309 @@ test('祖先目录被常规文件占位（ENOTDIR）与受管目录内符号链�
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
     }
+  }
+});
+
+test('claude-mem settings.template.json 35 键与 CLAUDE_MEM_OPENAI_COMPAT_API_KEY 排除保护', () => {
+  const { root, fakeRepo, fakeHome } = makeTempFixture();
+  try {
+    const tplPath = path.join(fakeRepo, 'antigravity', 'claude-mem', 'settings.template.json');
+    const tpl = JSON.parse(fs.readFileSync(tplPath, 'utf8'));
+    assert.equal(Object.keys(tpl).length, 35);
+    assert.equal(tpl.CLAUDE_MEM_PROVIDER, 'openai-compatible');
+    assert.equal(Object.hasOwn(tpl, 'CLAUDE_MEM_OPENAI_COMPAT_API_KEY'), false);
+
+    // 先完整恢复，再向本机 settings.json 填入 CLAUDE_MEM_OPENAI_COMPAT_API_KEY
+    assert.equal(
+      runCli({
+        argv: ['--target', 'antigravity', '--node-bin', SAMPLE_NODE_BIN, '--bun-bin', SAMPLE_BUN_BIN],
+        platform: HOST,
+        homeDir: fakeHome,
+        repoRoot: fakeRepo,
+        io: makeIo(),
+        fs,
+        now: FIXED_NOW,
+      }),
+      0,
+    );
+
+    const liveSettingsPath = path.join(fakeHome, '.claude-mem', 'settings.json');
+    const liveSettings = JSON.parse(fs.readFileSync(liveSettingsPath, 'utf8'));
+    const secretVal = 'LOCAL_OPENAI_COMPAT_KEY_KEEP_ME';
+    liveSettings.CLAUDE_MEM_OPENAI_COMPAT_API_KEY = secretVal;
+    fs.writeFileSync(liveSettingsPath, JSON.stringify(liveSettings, null, 2) + '\n', 'utf8');
+
+    // --status 应保持 in-sync，且 prerequisites 识别为已配置
+    const statusIo = makeIo();
+    const report = runInstall({
+      argv: ['--status', '--target', 'antigravity', '--node-bin', SAMPLE_NODE_BIN, '--bun-bin', SAMPLE_BUN_BIN],
+      platform: HOST,
+      homeDir: fakeHome,
+      repoRoot: fakeRepo,
+      io: statusIo,
+      fs,
+      now: FIXED_NOW,
+    });
+    const settingsItem = report.items.find((i) => i.id === 'antigravity:claude-mem/settings.json');
+    assert.equal(settingsItem.state, 'in-sync');
+    assert.equal(report.prerequisites.claudeMemApiKeyName, 'CLAUDE_MEM_OPENAI_COMPAT_API_KEY');
+    assert.equal(report.prerequisites.claudeMemApiKeyConfigured, true);
+    assert.equal(statusIo.lines.join('\n').includes(secretVal), false);
+
+    // --pull-from-home 不报漂移、不覆写模板且不泄露密钥
+    const origTplRaw = fs.readFileSync(tplPath, 'utf8');
+    const pullIo = makeIo();
+    assert.equal(
+      runCli({
+        argv: ['--pull-from-home', '--target', 'antigravity'],
+        platform: HOST,
+        homeDir: fakeHome,
+        repoRoot: fakeRepo,
+        io: pullIo,
+        fs,
+        now: FIXED_NOW,
+        detectRuntimeBins: () => ({ nodeBin: SAMPLE_NODE_BIN, bunBin: SAMPLE_BUN_BIN, bunDetected: true }),
+      }),
+      0,
+    );
+    const pullOut = pullIo.lines.join('\n');
+    assert.match(pullOut, /\[drift\] antigravity:claude-mem\/settings\.json.*无漂移/);
+    assert.equal(pullOut.includes('CLAUDE_MEM_OPENAI_COMPAT_API_KEY'), false);
+    assert.equal(pullOut.includes(secretVal), false);
+    assert.equal(fs.readFileSync(tplPath, 'utf8'), origTplRaw);
+
+    // 再次 restore 幂等跳过且保留原密钥值
+    const secondPlan = runInstall({
+      argv: ['--target', 'antigravity', '--node-bin', SAMPLE_NODE_BIN, '--bun-bin', SAMPLE_BUN_BIN],
+      platform: HOST,
+      homeDir: fakeHome,
+      repoRoot: fakeRepo,
+      io: makeIo(),
+      fs,
+      now: FIXED_NOW,
+    });
+    const settingsAction = secondPlan.find((a) => a.target === liveSettingsPath.replaceAll('\\', '/'));
+    assert.equal(settingsAction.type, 'skip');
+    assert.equal(JSON.parse(fs.readFileSync(liveSettingsPath, 'utf8')).CLAUDE_MEM_OPENAI_COMPAT_API_KEY, secretVal);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('provider-aware prerequisites：按 CLAUDE_MEM_PROVIDER 切换 API Key 检查与状态/恢复引导', () => {
+  const { root, fakeRepo, fakeHome } = makeTempFixture();
+  try {
+    const settingsPath = path.join(fakeHome, '.claude-mem', 'settings.json');
+
+    // 1. settings.json 不存在：--status 与 --dry-run 默认按模板检查 CLAUDE_MEM_OPENAI_COMPAT_API_KEY
+    const emptyStatusIo = makeIo();
+    const emptyStatus = runInstall({
+      argv: ['--status', '--target', 'antigravity', '--node-bin', SAMPLE_NODE_BIN, '--bun-bin', SAMPLE_BUN_BIN],
+      platform: HOST,
+      homeDir: fakeHome,
+      repoRoot: fakeRepo,
+      io: emptyStatusIo,
+      fs,
+      now: FIXED_NOW,
+    });
+    assert.equal(emptyStatus.prerequisites.claudeMemApiKeyName, 'CLAUDE_MEM_OPENAI_COMPAT_API_KEY');
+    assert.equal(emptyStatus.prerequisites.claudeMemApiKeyConfigured, false);
+    assert.match(emptyStatusIo.lines.join('\n'), /CLAUDE_MEM_OPENAI_COMPAT_API_KEY=missing/);
+
+    const dryRunIo = makeIo();
+    runInstall({
+      argv: ['--target', 'antigravity', '--dry-run', '--node-bin', SAMPLE_NODE_BIN, '--bun-bin', SAMPLE_BUN_BIN],
+      platform: HOST,
+      homeDir: fakeHome,
+      repoRoot: fakeRepo,
+      io: dryRunIo,
+      fs,
+      now: FIXED_NOW,
+    });
+    assert.match(
+      dryRunIo.lines.join('\n'),
+      /尚未配置 CLAUDE_MEM_OPENAI_COMPAT_API_KEY，请在完成恢复后手工填入/,
+    );
+    assert.equal(fs.existsSync(settingsPath), false, 'dry-run 不应创建 settings.json');
+
+    // 2. CLAUDE_MEM_PROVIDER 为 gemini：检查 CLAUDE_MEM_GEMINI_API_KEY（缺失与已配）
+    fs.mkdirSync(path.dirname(settingsPath), { recursive: true });
+    fs.writeFileSync(
+      settingsPath,
+      JSON.stringify({
+        CLAUDE_MEM_PROVIDER: 'gemini',
+        CLAUDE_MEM_OPENAI_COMPAT_API_KEY: 'unused-when-gemini',
+      }) + '\n',
+      'utf8',
+    );
+    const geminiMissingIo = makeIo();
+    const geminiMissing = runInstall({
+      argv: ['--status', '--target', 'antigravity', '--node-bin', SAMPLE_NODE_BIN, '--bun-bin', SAMPLE_BUN_BIN],
+      platform: HOST,
+      homeDir: fakeHome,
+      repoRoot: fakeRepo,
+      io: geminiMissingIo,
+      fs,
+      now: FIXED_NOW,
+    });
+    assert.equal(geminiMissing.prerequisites.claudeMemApiKeyName, 'CLAUDE_MEM_GEMINI_API_KEY');
+    assert.equal(geminiMissing.prerequisites.claudeMemApiKeyConfigured, false);
+    assert.match(geminiMissingIo.lines.join('\n'), /CLAUDE_MEM_GEMINI_API_KEY=missing/);
+
+    // --no-overwrite 保留本机 gemini 配置，post-restore 引导应提示 CLAUDE_MEM_GEMINI_API_KEY
+    const noOverwriteIo = makeIo();
+    runInstall({
+      argv: ['--target', 'antigravity', '--no-overwrite', '--node-bin', SAMPLE_NODE_BIN, '--bun-bin', SAMPLE_BUN_BIN],
+      platform: HOST,
+      homeDir: fakeHome,
+      repoRoot: fakeRepo,
+      io: noOverwriteIo,
+      fs,
+      now: FIXED_NOW,
+    });
+    assert.match(noOverwriteIo.lines.join('\n'), /尚未配置 CLAUDE_MEM_GEMINI_API_KEY/);
+
+    // 填入 CLAUDE_MEM_GEMINI_API_KEY 后 --status 报告已配置
+    fs.writeFileSync(
+      settingsPath,
+      JSON.stringify({
+        CLAUDE_MEM_PROVIDER: 'gemini',
+        CLAUDE_MEM_GEMINI_API_KEY: 'fake-gemini-key',
+      }) + '\n',
+      'utf8',
+    );
+    const geminiOkIo = makeIo();
+    const geminiOk = runInstall({
+      argv: ['--status', '--target', 'antigravity', '--node-bin', SAMPLE_NODE_BIN, '--bun-bin', SAMPLE_BUN_BIN],
+      platform: HOST,
+      homeDir: fakeHome,
+      repoRoot: fakeRepo,
+      io: geminiOkIo,
+      fs,
+      now: FIXED_NOW,
+    });
+    assert.equal(geminiOk.prerequisites.claudeMemApiKeyName, 'CLAUDE_MEM_GEMINI_API_KEY');
+    assert.equal(geminiOk.prerequisites.claudeMemApiKeyConfigured, true);
+    assert.match(geminiOkIo.lines.join('\n'), /CLAUDE_MEM_GEMINI_API_KEY=configured/);
+
+    // 3. 未设置/未知/原型键名 provider 的回退，以及空白密钥与损坏/非对象 settings.json 容错
+    for (const settingsObj of [
+      { CLAUDE_MEM_OPENAI_COMPAT_API_KEY: 'fake-default-key' },
+      { CLAUDE_MEM_PROVIDER: 'custom-other', CLAUDE_MEM_OPENAI_COMPAT_API_KEY: 'fake-default-key' },
+      { CLAUDE_MEM_PROVIDER: 'constructor', CLAUDE_MEM_OPENAI_COMPAT_API_KEY: 'fake-default-key' },
+      { CLAUDE_MEM_PROVIDER: '__proto__', CLAUDE_MEM_OPENAI_COMPAT_API_KEY: 'fake-default-key' },
+    ]) {
+      fs.writeFileSync(settingsPath, JSON.stringify(settingsObj) + '\n', 'utf8');
+      const fallbackStatus = runInstall({
+        argv: ['--status', '--target', 'antigravity', '--node-bin', SAMPLE_NODE_BIN, '--bun-bin', SAMPLE_BUN_BIN],
+        platform: HOST,
+        homeDir: fakeHome,
+        repoRoot: fakeRepo,
+        io: makeIo(),
+        fs,
+        now: FIXED_NOW,
+      });
+      assert.equal(fallbackStatus.prerequisites.claudeMemApiKeyName, 'CLAUDE_MEM_OPENAI_COMPAT_API_KEY');
+      assert.equal(fallbackStatus.prerequisites.claudeMemApiKeyConfigured, true);
+    }
+
+    fs.writeFileSync(
+      settingsPath,
+      JSON.stringify({
+        CLAUDE_MEM_PROVIDER: 'openai-compatible',
+        CLAUDE_MEM_OPENAI_COMPAT_API_KEY: '   ',
+      }) + '\n',
+      'utf8',
+    );
+    const blankKeyStatus = runInstall({
+      argv: ['--status', '--target', 'antigravity', '--node-bin', SAMPLE_NODE_BIN, '--bun-bin', SAMPLE_BUN_BIN],
+      platform: HOST,
+      homeDir: fakeHome,
+      repoRoot: fakeRepo,
+      io: makeIo(),
+      fs,
+      now: FIXED_NOW,
+    });
+    assert.equal(blankKeyStatus.prerequisites.claudeMemApiKeyName, 'CLAUDE_MEM_OPENAI_COMPAT_API_KEY');
+    assert.equal(blankKeyStatus.prerequisites.claudeMemApiKeyConfigured, false);
+
+    for (const badContent of ['{bad json', '[]\n', 'null\n']) {
+      fs.writeFileSync(settingsPath, badContent, 'utf8');
+      const noOverwriteIo = makeIo();
+      assert.equal(
+        runCli({
+          argv: ['--target', 'antigravity', '--no-overwrite', '--node-bin', SAMPLE_NODE_BIN, '--bun-bin', SAMPLE_BUN_BIN],
+          platform: HOST,
+          homeDir: fakeHome,
+          repoRoot: fakeRepo,
+          io: noOverwriteIo,
+          fs,
+          now: FIXED_NOW,
+        }),
+        0,
+      );
+      assert.match(noOverwriteIo.lines.join('\n'), /尚未配置 CLAUDE_MEM_OPENAI_COMPAT_API_KEY/);
+    }
+
+    // 4. 真实 restore 将 CLAUDE_MEM_PROVIDER 切为模板默认 openai-compatible：
+    // 若仅配了 CLAUDE_MEM_GEMINI_API_KEY，恢复后应提示补填 CLAUDE_MEM_OPENAI_COMPAT_API_KEY
+    fs.writeFileSync(
+      settingsPath,
+      JSON.stringify({
+        CLAUDE_MEM_PROVIDER: 'gemini',
+        CLAUDE_MEM_GEMINI_API_KEY: 'fake-gemini-key',
+      }) + '\n',
+      'utf8',
+    );
+    const restoreIo = makeIo();
+    assert.equal(
+      runCli({
+        argv: ['--target', 'antigravity', '--node-bin', SAMPLE_NODE_BIN, '--bun-bin', SAMPLE_BUN_BIN],
+        platform: HOST,
+        homeDir: fakeHome,
+        repoRoot: fakeRepo,
+        io: restoreIo,
+        fs,
+        now: FIXED_NOW,
+      }),
+      0,
+    );
+    assert.match(restoreIo.lines.join('\n'), /尚未配置 CLAUDE_MEM_OPENAI_COMPAT_API_KEY/);
+
+    // 填入 CLAUDE_MEM_OPENAI_COMPAT_API_KEY 后再次 restore，不再输出缺失提示
+    const restored = JSON.parse(fs.readFileSync(settingsPath, 'utf8'));
+    restored.CLAUDE_MEM_OPENAI_COMPAT_API_KEY = 'fake-openai-compat-key';
+    fs.writeFileSync(settingsPath, JSON.stringify(restored, null, 2) + '\n', 'utf8');
+    const configuredRestoreIo = makeIo();
+    assert.equal(
+      runCli({
+        argv: ['--target', 'antigravity', '--node-bin', SAMPLE_NODE_BIN, '--bun-bin', SAMPLE_BUN_BIN],
+        platform: HOST,
+        homeDir: fakeHome,
+        repoRoot: fakeRepo,
+        io: configuredRestoreIo,
+        fs,
+        now: FIXED_NOW,
+      }),
+      0,
+    );
+    assert.doesNotMatch(configuredRestoreIo.lines.join('\n'), /尚未配置/);
+
+    // 5. printStatusReport 直接调用时按 claudeMemApiKeyName 输出，缺省回退默认键名
+    const directIo = makeIo();
+    printStatusReport(
+      {
+        items: [],
+        prerequisites: {
+          bunDetected: true,
+          thedotmackInstalled: true,
+          claudeMemApiKeyConfigured: false,
+        },
+      },
+      directIo,
+    );
+    assert.match(directIo.lines.join('\n'), /CLAUDE_MEM_OPENAI_COMPAT_API_KEY=missing/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
   }
 });

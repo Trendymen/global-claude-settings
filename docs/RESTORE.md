@@ -40,7 +40,7 @@ node scripts/install-external-skills.mjs [--only <a,b>] [--force] [--dry-run]
 以下 5 个文件不整份覆写，而是按受管边界做 JSON 合并；若所有受管键与模板已一致则 `skip (unchanged)`，不产生冗余备份；若本机 JSON 损坏或存在结构类型冲突，直接以退出码 `3` 中止且零写入：
 
 1. `~/.gemini/config/config.json`：仅覆盖 15 个白名单叶路径（`plugins.codex-migrated.enabled`、`plugins.swarm.enabled` 与 13 个 `userSettings.*`）。完整保留 `plugins.gdrive`、`plugins.superpowers`、`plugins.engram-memory`、`sidecars`（含 `projectId` 与 `resolvedPermissions`）、`remoteControlEnabled`、`remoteControlHostname` 及其他未知键。
-2. `~/.claude-mem/settings.json`：仅覆盖 30 个纯行为键，并对 `CLAUDE_MEM_PROJECT_ENVIRONMENTS` 按项幂等确保内置 `general` 条目（`patterns: ["~/.claude-mem/workspaces/general/**"]`，`inherit: ["personal"]`）存在且序列化为 JSON 字符串。完整保留 `CLAUDE_MEM_GEMINI_API_KEY`、`CLAUDE_MEM_CLOUD_SYNC_DEVICE_ID`、全部本机业务项目映射条目及任何未知键；若 `CLAUDE_MEM_PROJECT_ENVIRONMENTS` 非合法 JSON 数组或存在重复 `general` 条目，以退出码 `3` 中止。
+2. `~/.claude-mem/settings.json`：仅覆盖 35 个纯行为键，并对 `CLAUDE_MEM_PROJECT_ENVIRONMENTS` 按项幂等确保内置 `general` 条目（`patterns: ["~/.claude-mem/workspaces/general/**"]`，`inherit: ["personal"]`）存在且序列化为 JSON 字符串。完整保留 `CLAUDE_MEM_OPENAI_COMPAT_API_KEY`、`CLAUDE_MEM_GEMINI_API_KEY`、`CLAUDE_MEM_CLOUD_SYNC_DEVICE_ID`、全部本机业务项目映射条目及任何未知键；若 `CLAUDE_MEM_PROJECT_ENVIRONMENTS` 非合法 JSON 数组或存在重复 `general` 条目，以退出码 `3` 中止。
 3. `~/.gemini/config/mcp_config.json`：仅管理 `mcpServers["claude-mem"]`，完整保留 `peekaboo` 等本机 MCP。
 4. `~/.gemini/config/hooks.json`：仅管理顶层 `"claude-mem"`（通过 `antigravity-hook-wrapper.mjs` 转发到 `worker-service.cjs`），完整保留其他用户自定义 hook 组。
 5. `~/.gemini/config/skills.json`：幂等确保 `entries` 含渲染后的 `<homeDir>/.agents/skills`。保留其他条目、`inherits` 与单条上的 `exclude`/`include_only`；多条等价项若过滤规则互异则以退出码 `3` 交人工合并。
@@ -88,10 +88,10 @@ Windows 下自动使用 `npx.cmd`（`shell: true`），所有 `source`、`skill`
    - 按 `claude-mem` 官方步骤将插件源码安装到 `~/.claude/plugins/marketplaces/thedotmack`。
    - 注意：`thedotmack` 上游安装器或更新流程可能会再次写入 `~/.gemini/antigravity/mcp_config.json`。本仓库只维护 `~/.gemini/config/mcp_config.json`，若发现 `claude-mem` MCP 重复注册，请检查并清理 `~/.gemini/antigravity/mcp_config.json`。
 3. **补全本机私有配置（`~/.claude-mem/settings.json`）**：
-   `restore` 已自动补全内置 `general` 环境映射并保留已有业务条目。新机只需手工填入本机密钥，并按需向 `CLAUDE_MEM_PROJECT_ENVIRONMENTS` JSON 数组字符串追加业务项目映射（切勿提交到 Git）：
+   `restore` 已自动补全内置 `general` 环境映射并保留已有业务条目。新机按 `CLAUDE_MEM_PROVIDER` 手工填入本机密钥（默认走 `openai-compatible` 填 `CLAUDE_MEM_OPENAI_COMPAT_API_KEY`；若切回 `gemini` 填 `CLAUDE_MEM_GEMINI_API_KEY`），并按需向 `CLAUDE_MEM_PROJECT_ENVIRONMENTS` JSON 数组字符串追加业务项目映射（切勿提交到 Git）：
    ```json
    {
-     "CLAUDE_MEM_GEMINI_API_KEY": "<你的 Gemini API Key>",
+     "CLAUDE_MEM_OPENAI_COMPAT_API_KEY": "<你的 OpenAI Compatible API Key>",
      "CLAUDE_MEM_PROJECT_ENVIRONMENTS": "[{\"name\":\"general\",\"patterns\":[\"~/.claude-mem/workspaces/general/**\"],\"inherit\":[\"personal\"]},{\"name\":\"example-repo\",\"patterns\":[\"**/example-repo/**\"],\"inherit\":[\"personal\"]}]"
    }
    ```
@@ -105,12 +105,12 @@ Windows 下自动使用 `npx.cmd`（`shell: true`），所有 `source`、`skill`
 node install.mjs --status
 ```
 
-`--status` 会逐项列出 `in-sync` / `repo-only` / `home-only` / `diff`（5 份受控 JSON 仅比对受管状态：其中 `settings.json` 核对 30 个行为键与内置 `general` 环境条目，不回显、不比对业务项目映射、密钥或 `peekaboo`），并附带仓库侧时间（优先 `git:` 提交时间，非 Git 目录或尚无 Git 提交记录的文件降级为 `file:` mtime）与本机 `file:` mtime，以及遗留软链、11 个外部 skills 和前置依赖状态。
+`--status` 会逐项列出 `in-sync` / `repo-only` / `home-only` / `diff`（5 份受控 JSON 仅比对受管状态：其中 `settings.json` 核对 35 个行为键与内置 `general` 环境条目，不回显、不比对业务项目映射、密钥或 `peekaboo`），并附带仓库侧时间（优先 `git:` 提交时间，非 Git 目录或尚无 Git 提交记录的文件降级为 `file:` mtime）与本机 `file:` mtime，以及遗留软链、11 个外部 skills 和前置依赖状态。
 
 确认方向后再执行同步：
 - 本机较新且属于可自动回拉项：`node install.mjs --pull-from-home`（或 `npm run pull:codex` / `npm run pull:antigravity`）。`--pull-from-home` 自动将路径还原为 `{{HOME}}` / `{{NODE_BIN}}` / `{{BUN_BIN}}`，且只提取 `hooks.json` 的 `"claude-mem"` 与 `mcp_config.json` 的 `mcpServers["claude-mem"]`。
 - 仓库较新：`node install.mjs`（可先加 `--dry-run` 预演）。
-- **手工维护模板**：`codex/config.toml`、`antigravity/config.template.json` 与 `antigravity/claude-mem/settings.template.json` 刻意不由 `--pull-from-home` 覆写。执行 `--pull-from-home` 时会对 `config.json` 与 `settings.json` 输出只读键名漂移提示（仅检查模板 30 个受管键与未归类键，不把 `CLAUDE_MEM_PROJECT_ENVIRONMENTS` 报为漂移，绝不打印敏感值）；具体人工判定边界见 [AGENTS.md](../AGENTS.md)。
+- **手工维护模板**：`codex/config.toml`、`antigravity/config.template.json` 与 `antigravity/claude-mem/settings.template.json` 刻意不由 `--pull-from-home` 覆写。执行 `--pull-from-home` 时会对 `config.json` 与 `settings.json` 输出只读键名漂移提示（仅检查模板 35 个受管键与未归类键，不把 `CLAUDE_MEM_OPENAI_COMPAT_API_KEY`、`CLAUDE_MEM_GEMINI_API_KEY`、`CLAUDE_MEM_CLOUD_SYNC_DEVICE_ID` 与 `CLAUDE_MEM_PROJECT_ENVIRONMENTS` 报为漂移，绝不打印敏感值）；具体人工判定边界见 [AGENTS.md](../AGENTS.md)。
 
 ## 恢复后校验
 

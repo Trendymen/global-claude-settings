@@ -91,6 +91,7 @@ jobs:
               "custom-user-hooks": { Stop: [] }
             }, null, 2) + "\n");
             fs.writeFileSync(path.join(home, ".claude-mem/settings.json"), JSON.stringify({
+              CLAUDE_MEM_OPENAI_COMPAT_API_KEY: "CI_FAKE_OPENAI_COMPAT_KEY",
               CLAUDE_MEM_GEMINI_API_KEY: "CI_FAKE_KEY_VALUE",
               CLAUDE_MEM_CLOUD_SYNC_DEVICE_ID: "ci-device-uuid",
               CLAUDE_MEM_PROJECT_ENVIRONMENTS: JSON.stringify([{ name: "demo", patterns: ["**/demo/**"], inherit: ["personal"] }]),

@@ -3,7 +3,7 @@ name: general
 description: 执行型代理：实现、跨模块根因判断和问题修复。
 subagent: true
 mainAgent: false
-model: pro
+model: inherit
 tools: [read_file, edit_file, write_file, run_command, manage_task, search_web]
 ---
 
