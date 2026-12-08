@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { readFileSync } from 'node:fs';
-import { fileURLToPath } from 'node:url';
+
+import { isDirectExecution } from './creatorframework-root.mjs';
 
 /** 按当前输入给出候选提示；不判断授权、门禁或既有任务进度。 */
 export function buildReminder(input) {
@@ -29,7 +30,7 @@ export function buildReminder(input) {
   return route ? `[技能分流提醒] ${route[1]}` : '';
 }
 
-if (process.argv[1] === fileURLToPath(import.meta.url)) {
+if (isDirectExecution(import.meta.url)) {
   try {
     const input = JSON.parse(readFileSync(0, 'utf8') || '{}');
     const systemMessage = buildReminder(input);

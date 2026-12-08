@@ -1,8 +1,9 @@
 #!/usr/bin/env node
 import { appendFileSync, chmodSync, mkdirSync, readFileSync } from 'node:fs';
-import { fileURLToPath } from 'node:url';
 import { homedir } from 'node:os';
 import path from 'node:path';
+
+import { isDirectExecution } from './creatorframework-root.mjs';
 
 const docPattern = /(?:^|\/)docs\/superpowers\/(specs|plans)\/.+\.md$/i;
 const auditLogPath = process.env.CODEX_SUPERPOWERS_DOCUMENT_REVIEW_LOG
@@ -91,7 +92,7 @@ function appendAuditEvent(event) {
   }
 }
 
-if (process.argv[1] === fileURLToPath(import.meta.url)) {
+if (isDirectExecution(import.meta.url)) {
   try {
     const input = JSON.parse(readFileSync(0, 'utf8') || '{}');
     const systemMessage = buildReminder(input);

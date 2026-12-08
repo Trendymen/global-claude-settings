@@ -1,34 +1,22 @@
 #!/usr/bin/env node
-import { execFileSync } from 'node:child_process';
-import { existsSync, readFileSync, realpathSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
-import { pathToFileURL } from 'node:url';
 
 import {
+  getGitWorktreeRoot,
   getHookCwd,
-  isInsideCreatorFramework,
+  isCreatorFrameworkWorkspace,
+  isDirectExecution,
   loadCreatorFrameworkRoot,
   readHookInput,
 } from './creatorframework-root.mjs';
 
-function worktreeRoot(cwd) {
-  try {
-    const root = execFileSync('git', ['-C', cwd, 'rev-parse', '--show-toplevel'], {
-      encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'ignore'],
-    }).trim();
-    return root ? path.resolve(root) : '';
-  } catch {
-    return '';
-  }
-}
-
 export function buildAgentsReminder({ input, homeDir } = {}) {
   const root = loadCreatorFrameworkRoot({ homeDir });
   const cwd = getHookCwd(input);
-  const gitRoot = worktreeRoot(cwd);
+  const gitRoot = getGitWorktreeRoot(cwd);
   const hasLocalAgents = Boolean(gitRoot) && existsSync(path.join(gitRoot, 'AGENTS.local.md'));
-  const creatorFramework = Boolean(root) && isInsideCreatorFramework(cwd, root);
+  const creatorFramework = Boolean(root) && isCreatorFrameworkWorkspace(cwd, root);
   if (!creatorFramework && !hasLocalAgents) return '';
 
   return [
@@ -55,12 +43,6 @@ function main() {
   if (message) process.stdout.write(JSON.stringify({ systemMessage: message }));
 }
 
-let entryHref = '';
-try {
-  entryHref = pathToFileURL(realpathSync(process.argv[1])).href;
-} catch {
-  entryHref = '';
-}
-if (entryHref && import.meta.url === entryHref) {
+if (isDirectExecution(import.meta.url)) {
   main();
 }
