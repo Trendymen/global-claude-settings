@@ -2,11 +2,12 @@
 import { spawnSync } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 
 import {
+  getGitWorktreeRoot,
   getHookCwd,
-  isInsideCreatorFramework,
+  isCreatorFrameworkWorkspace,
+  isDirectExecution,
   loadCreatorFrameworkRoot,
   readHookInput,
 } from './creatorframework-root.mjs';
@@ -22,15 +23,27 @@ export function runCreatorFrameworkRuleSyncReminder({
   const root = loadCreatorFrameworkRoot({ homeDir });
   const input = readHookInput(rawInput);
   const hookCwd = cwd ?? getHookCwd(input);
-  if (!root || !isInsideCreatorFramework(hookCwd, root)) return 0;
+  if (!root || !isCreatorFrameworkWorkspace(hookCwd, root)) return 0;
 
-  const target = path.join(root, 'agent-tools', 'hooks', 'check-rule-sync.js');
-  if (!existsSync(target)) return 0;
+  const worktreeRoot = getGitWorktreeRoot(hookCwd);
+  const candidateRoots = [...new Set([worktreeRoot, root].filter(Boolean))];
+  let target = '';
+  let execCwd = root;
+  for (const baseDir of candidateRoots) {
+    const candidate = path.join(baseDir, 'agent-tools', 'hooks', 'check-rule-sync.js');
+    if (existsSync(candidate)) {
+      target = candidate;
+      execCwd = baseDir;
+      break;
+    }
+  }
+  if (!target) return 0;
 
   const result = execute(process.execPath, [target, '--platform=codex'], {
-    cwd: root,
+    cwd: execCwd,
     encoding: 'utf8',
     input: rawInput ?? '',
+    windowsHide: true,
   });
   if (result.stdout) write(result.stdout);
   if (result.stderr) error(result.stderr);
@@ -39,10 +52,15 @@ export function runCreatorFrameworkRuleSyncReminder({
 }
 
 function main() {
-  const rawInput = readFileSync(0, 'utf8');
+  let rawInput = '';
+  try {
+    rawInput = readFileSync(0, 'utf8');
+  } catch {
+    rawInput = '';
+  }
   process.exitCode = runCreatorFrameworkRuleSyncReminder({ rawInput });
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (isDirectExecution(import.meta.url)) {
   main();
 }
