@@ -1,5 +1,9 @@
 #!/usr/bin/env node
 import {
+  buildConstraintPersistReminder,
+  evaluateCompactionGuard,
+} from './lib/compaction-guard.mjs';
+import {
   getCreatorFrameworkRoot,
   getGitInfo,
   isDirectExecution,
@@ -105,7 +109,12 @@ export function handlePreInvocation(input) {
   let dirty = false;
   const messages = [];
 
-  // 1. Superpowers 技能分流提醒（按 conversationId + hash(lastUserInput) 去重）
+  // 0. 压缩感知与防失忆原文重注（每次新 CHECKPOINT 仅注入 1 次）
+  const compaction = evaluateCompactionGuard(input, state);
+  if (compaction.dirty) dirty = true;
+  if (compaction.message) messages.push(compaction.message);
+
+  // 1. Superpowers 技能分流提醒与高信号会话约束持久化提醒（按 conversationId + hash(lastUserInput) 去重）
   const lastUserInput = typeof input.lastUserInput === 'string' ? input.lastUserInput : '';
   const trimmedPrompt = lastUserInput.trim();
   if (trimmedPrompt) {
@@ -115,6 +124,15 @@ export function handlePreInvocation(input) {
       dirty = true;
       const spReminder = buildSuperpowersReminder(trimmedPrompt);
       if (spReminder) messages.push(spReminder);
+    }
+    if (state.lastConstraintReminderPromptHash !== promptHash) {
+      state.lastConstraintReminderPromptHash = promptHash;
+      dirty = true;
+      const constraintReminder = buildConstraintPersistReminder(
+        trimmedPrompt,
+        input.artifactDirectoryPath,
+      );
+      if (constraintReminder) messages.push(constraintReminder);
     }
   }
 

@@ -526,6 +526,7 @@ function verifyAntigravity(cfg) {
     .sort();
   assert.deepEqual(actualPluginHooks, EXPECTED_CODEX_MIGRATED_HOOKS, 'codex-migrated/hooks/ 非测试脚本基线不符');
   assert.equal(fs.existsSync(path.join(pluginHooksDir, 'lib', 'hook-utils.mjs')), true, '缺少 hook-utils.mjs');
+  assert.equal(fs.existsSync(path.join(pluginHooksDir, 'lib', 'compaction-guard.mjs')), true, '缺少 compaction-guard.mjs');
 
   const hookCommandScripts = new Set();
   const collectCommands = (node) => {

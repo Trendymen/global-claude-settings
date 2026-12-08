@@ -12,14 +12,6 @@
 - 代码本体、配置、命令、路径、字段名、日志和报错不是风格改写对象；这些内容按 protected spans 原样保留。只有注释或说明文字可以按该 skill 调整，不能借改文风改变运行行为。
 - reviewer 的 finding、结论及其审查对象里的文档、注释和其他面向用户文本都受同一约束。纯文风问题通常记为 Minor；只有造成歧义、事实失真、错误约束或不可执行时才按实际影响升级。
 
-## 与 CLAUDE.md 对齐原则
-
-- `~/.codex/AGENTS.md` 是 Codex 侧全局规则；`~/.claude/CLAUDE.md` 是 Claude Code 侧全局规则。
-- 两边共享的行为偏好保持一致，但工具名必须按平台运行时真实名称书写，不要互相硬搬。
-- Codex 端规则里当前使用的 MCP / 工具名以 `codex mcp list` 与当前会话工具列表为准；规则中涉及浏览器时统一写 `chrome-devtools`、`playwright`。
-- Codex 侧的交互优先使用当前运行时提供的 `functions.request_user_input_async`；`functions.request_user_input` 按工具定义与当前模式限制使用，具体见「用户提问」。计划、多 Agent、长任务与 hooks 分别使用 `update_plan`、`spawn_agent` / `tool_search`、`exec_command` session + `write_stdin`、Codex lifecycle hooks。
-- 当规则需要同步时，先判断它是“行为偏好”还是“平台工具实现”；行为偏好两边同步，平台工具实现只写入对应平台文件。
-
 ## 修改与审查前的目录规则检查
 
 - 修改或审查任何文件前，先确定当前仓库 / worktree 根目录，再沿根目录到目标文件所在目录逐级查找 `AGENTS.md`，读取尚未加载的适用规则；存在 `AGENTS.override.md` 时按 Codex 的同级覆盖约定处理。不得假定启动时读取根目录规则就已覆盖所有子目录。

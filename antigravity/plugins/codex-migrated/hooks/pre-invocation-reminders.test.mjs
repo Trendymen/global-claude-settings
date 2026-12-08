@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -164,4 +164,243 @@ test('pre-invocation: 已挂载 .agents/hooks.json 的仓库跳过不重复，�
 test('pre-invocation: 空与非法 stdin 容错返回 {}', () => {
   assert.deepEqual(runHook(HOOK_SCRIPT, '', {}), {});
   assert.deepEqual(runHook(HOOK_SCRIPT, '{not valid json', {}), {});
+});
+
+function makeTranscriptUserLine(text, step) {
+  return JSON.stringify({
+    step_index: step,
+    source: 'USER_EXPLICIT',
+    type: 'USER_INPUT',
+    status: 'DONE',
+    content: `<USER_REQUEST>\n${text}\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: 2026-12-08T10:00:00+08:00.\n</ADDITIONAL_METADATA>`,
+  });
+}
+
+function makeTranscriptCheckpointLine(step) {
+  return JSON.stringify({
+    step_index: step,
+    source: 'SYSTEM',
+    type: 'CHECKPOINT',
+    status: 'DONE',
+    content: '# Resuming from a compaction',
+  });
+}
+
+test('pre-invocation: 无压缩跳过（含 >10 条用户输入与约束文件），第 1/2/3 次 CHECKPOINT 按需重注且同 CHECKPOINT 不重复', () => {
+  const tmp = mkdtempSync(path.join(tmpdir(), 'hook-preinv-cp-'));
+  try {
+    const dataDir = path.join(tmp, 'data');
+    const plainDir = path.join(tmp, 'plain');
+    const artifactDir = path.join(tmp, 'artifacts');
+    const noCpArtifactDir = path.join(tmp, 'artifacts-nocp');
+    mkdirSync(plainDir, { recursive: true });
+    mkdirSync(artifactDir, { recursive: true });
+    mkdirSync(noCpArtifactDir, { recursive: true });
+    const noCpTranscriptPath = path.join(tmp, 'transcript-nocp.jsonl');
+    const transcriptPath = path.join(tmp, 'transcript.jsonl');
+    const env = { PLUGIN_DATA: dataDir, CREATOR_FRAMEWORK_ROOT: path.join(tmp, 'cf-none') };
+
+    // 1. 0 次 CHECKPOINT：即使同时已有 12 条 USER_INPUT 和非空 session_constraints.md 也不触发重注
+    const twelveLines = [];
+    for (let i = 1; i <= 12; i++) {
+      twelveLines.push(makeTranscriptUserLine(`无压缩会话第 ${i} 轮原始请求`, i));
+    }
+    writeFileSync(noCpTranscriptPath, `${twelveLines.join('\n')}\n`, 'utf8');
+    writeFileSync(
+      path.join(noCpArtifactDir, 'session_constraints.md'),
+      '- 本次任务许可全面自动化测试，并主仓库追踪\n',
+      'utf8',
+    );
+
+    const beforeCp = runHook(
+      HOOK_SCRIPT,
+      {
+        conversationId: 'conv-nocp',
+        cwd: plainDir,
+        transcriptPath: noCpTranscriptPath,
+        artifactDirectoryPath: noCpArtifactDir,
+        lastUserInput: '继续',
+      },
+      env,
+    );
+    assert.deepEqual(beforeCp, {});
+
+    // 2. 第 1 次 CHECKPOINT：无 session_constraints.md 且压缩前 USER_INPUT <= 10，不注入无意义噪音
+    const initialLines = [];
+    for (let i = 1; i <= 8; i++) {
+      initialLines.push(makeTranscriptUserLine(`第 ${i} 轮原始请求`, i));
+    }
+    initialLines.push(makeTranscriptCheckpointLine(100));
+    writeFileSync(transcriptPath, `${initialLines.join('\n')}\n`, 'utf8');
+    const cp1 = runHook(
+      HOOK_SCRIPT,
+      {
+        conversationId: 'conv-cp',
+        cwd: plainDir,
+        transcriptPath,
+        artifactDirectoryPath: artifactDir,
+        lastUserInput: '继续',
+      },
+      env,
+    );
+    assert.deepEqual(cp1, {});
+
+    // 3. 写入 session_constraints.md 并发生第 2 次 CHECKPOINT（此时压缩前仍 <= 10 条）
+    const constraintsPath = path.join(artifactDir, 'session_constraints.md');
+    writeFileSync(constraintsPath, '- 本次任务许可全面自动化测试，并主仓库追踪\n', 'utf8');
+    appendFileSync(
+      transcriptPath,
+      [
+        makeTranscriptUserLine('第 9 轮原始请求', 101),
+        makeTranscriptUserLine('第 10 轮原始请求', 102),
+        makeTranscriptCheckpointLine(200),
+      ].join('\n') + '\n',
+      'utf8',
+    );
+    const cp2 = runHook(
+      HOOK_SCRIPT,
+      {
+        conversationId: 'conv-cp',
+        cwd: plainDir,
+        transcriptPath,
+        artifactDirectoryPath: artifactDir,
+        lastUserInput: '继续',
+      },
+      env,
+    );
+    assert.equal(cp2.injectSteps?.length, 1);
+    const cp2Msg = cp2.injectSteps[0].systemMessage.systemMessage;
+    assert.match(cp2Msg, /第 2 次 CHECKPOINT 压缩/);
+    assert.match(cp2Msg, /本次任务许可全面自动化测试，并主仓库追踪/);
+    assert.doesNotMatch(cp2Msg, /已被 10 条滑动窗口挤出/);
+
+    // 同一 CHECKPOINT 下重复调用及追加普通日志均不重复注入
+    assert.deepEqual(
+      runHook(
+        HOOK_SCRIPT,
+        {
+          conversationId: 'conv-cp',
+          cwd: plainDir,
+          transcriptPath,
+          artifactDirectoryPath: artifactDir,
+          lastUserInput: '继续',
+        },
+        env,
+      ),
+      {},
+    );
+    appendFileSync(transcriptPath, `${JSON.stringify({ type: 'GENERIC', content: 'tool result' })}\n`, 'utf8');
+    assert.deepEqual(
+      runHook(
+        HOOK_SCRIPT,
+        {
+          conversationId: 'conv-cp',
+          cwd: plainDir,
+          transcriptPath,
+          artifactDirectoryPath: artifactDir,
+          lastUserInput: '继续',
+        },
+        env,
+      ),
+      {},
+    );
+
+    // 4. 追加第 11–13 轮及损坏行，再触发第 3 次 CHECKPOINT：同时命中 constraints 与前 3 条被挤出的早期原文
+    appendFileSync(
+      transcriptPath,
+      [
+        '{broken-jsonl-line',
+        makeTranscriptUserLine('第 11 轮原始请求', 201),
+        makeTranscriptUserLine('第 12 轮原始请求', 202),
+        makeTranscriptUserLine('第 13 轮原始请求', 203),
+        makeTranscriptCheckpointLine(300),
+      ].join('\n') + '\n',
+      'utf8',
+    );
+    const cp3 = runHook(
+      HOOK_SCRIPT,
+      {
+        conversationId: 'conv-cp',
+        cwd: plainDir,
+        transcriptPath,
+        artifactDirectoryPath: artifactDir,
+        lastUserInput: '继续',
+      },
+      env,
+    );
+    assert.equal(cp3.injectSteps?.length, 1);
+    const cp3Msg = cp3.injectSteps[0].systemMessage.systemMessage;
+    assert.match(cp3Msg, /第 3 次 CHECKPOINT 压缩/);
+    assert.match(cp3Msg, /会话持久化约束/);
+    assert.match(cp3Msg, /已被 10 条滑动窗口挤出的早期用户原始指令/);
+    assert.match(cp3Msg, /\[#1\] 第 1 轮原始请求/);
+    assert.match(cp3Msg, /\[#3\] 第 3 轮原始请求/);
+    assert.doesNotMatch(cp3Msg, /\[#4\] 第 4 轮原始请求/);
+    assert.doesNotMatch(cp3Msg, /ADDITIONAL_METADATA/);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('pre-invocation: 高信号授权触发持久化提醒并按 promptHash 去重，问句不误报且缺路径容错', () => {
+  const tmp = mkdtempSync(path.join(tmpdir(), 'hook-preinv-persist-'));
+  try {
+    const dataDir = path.join(tmp, 'data');
+    const plainDir = path.join(tmp, 'plain');
+    const artifactDir = path.join(tmp, 'artifacts');
+    mkdirSync(plainDir, { recursive: true });
+    mkdirSync(artifactDir, { recursive: true });
+    const env = { PLUGIN_DATA: dataDir, CREATOR_FRAMEWORK_ROOT: path.join(tmp, 'cf-none') };
+
+    // 问句排除
+    assert.deepEqual(
+      runHook(
+        HOOK_SCRIPT,
+        {
+          conversationId: 'conv-persist',
+          cwd: plainDir,
+          transcriptPath: path.join(tmp, 'missing-transcript.jsonl'),
+          artifactDirectoryPath: artifactDir,
+          lastUserInput: '请解释一下为什么默认禁止提交测试文件？',
+        },
+        env,
+      ),
+      {},
+    );
+
+    // 授权句命中并携带实际 session_constraints.md 路径
+    const hit = runHook(
+      HOOK_SCRIPT,
+      {
+        conversationId: 'conv-persist',
+        cwd: plainDir,
+        transcriptPath: path.join(tmp, 'missing-transcript.jsonl'),
+        artifactDirectoryPath: artifactDir,
+        lastUserInput: '3.本次任务许可全面自动化测试，并主仓库追踪',
+      },
+      env,
+    );
+    assert.equal(hit.injectSteps?.length, 1);
+    const msg = hit.injectSteps[0].systemMessage.systemMessage;
+    assert.match(msg, /会话约束持久化提醒/);
+    assert.ok(msg.includes(path.join(artifactDir, 'session_constraints.md')));
+
+    // 同 promptHash 去重
+    assert.deepEqual(
+      runHook(
+        HOOK_SCRIPT,
+        {
+          conversationId: 'conv-persist',
+          cwd: plainDir,
+          transcriptPath: path.join(tmp, 'missing-transcript.jsonl'),
+          artifactDirectoryPath: artifactDir,
+          lastUserInput: '3.本次任务许可全面自动化测试，并主仓库追踪',
+        },
+        env,
+      ),
+      {},
+    );
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
 });
