@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { extractUserRequestText } from './lib/compaction-guard.mjs';
 import {
   extractToolName,
   isDirectExecution,
@@ -13,13 +14,14 @@ const FORBID_FOREGROUND_RE =
   /(?:别|不要|不用|禁止|不许|勿|never|don't|do\s+not|stop)\s*(?:再|把|强行|主动)?[^，。！？,\n]{0,16}(?:带到前台|切到前台|拉到前台|置顶|前台打开|抢焦点|bringToFront|bring\s+to\s+front)/i;
 
 function userExplicitlyAllowsForeground(lastUserInput) {
-  if (typeof lastUserInput !== 'string' || !lastUserInput.trim()) {
+  const cleaned = extractUserRequestText(lastUserInput).replace(/\[引用:[^\]]*\]/g, ' ').trim();
+  if (!cleaned) {
     return false;
   }
-  if (FORBID_FOREGROUND_RE.test(lastUserInput)) {
+  if (FORBID_FOREGROUND_RE.test(cleaned)) {
     return false;
   }
-  return ALLOW_FOREGROUND_RE.test(lastUserInput);
+  return ALLOW_FOREGROUND_RE.test(cleaned);
 }
 
 function getToolArgs(input) {

@@ -2,6 +2,7 @@
 import {
   buildConstraintPersistReminder,
   evaluateCompactionGuard,
+  extractUserRequestText,
 } from './lib/compaction-guard.mjs';
 import {
   getCreatorFrameworkRoot,
@@ -51,10 +52,12 @@ const SUPERPOWERS_ROUTES = [
 ];
 
 export function buildSuperpowersReminder(rawPrompt) {
-  if (typeof rawPrompt !== 'string') return '';
-  const prompt = rawPrompt.trim();
-  if (!prompt || EXCLUDED_PROMPT_RE.test(prompt)) return '';
-  const route = SUPERPOWERS_ROUTES.find(([pattern]) => pattern.test(prompt));
+  const prompt = extractUserRequestText(rawPrompt);
+  if (!prompt) return '';
+  const withoutQuotes = prompt.replace(/\[引用:[^\]]*\]/g, ' ').trim();
+  const checkTarget = withoutQuotes || prompt;
+  if (EXCLUDED_PROMPT_RE.test(checkTarget)) return '';
+  const route = SUPERPOWERS_ROUTES.find(([pattern]) => pattern.test(checkTarget));
   return route ? `[技能分流提醒] ${route[1]}` : '';
 }
 

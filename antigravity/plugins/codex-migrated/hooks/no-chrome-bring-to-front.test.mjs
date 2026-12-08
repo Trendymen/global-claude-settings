@@ -160,6 +160,36 @@ test('非 chrome-devtools 工具、其他 MCP 服务及非法输入均直接放�
   });
   assert.deepEqual(otherServer, { decision: 'allow' });
 
-  assert.deepEqual(runHook(''), { decision: 'allow' });
-  assert.deepEqual(runHook('{invalid'), { decision: 'allow' });
+  assert.equal(runHook('').decision, 'allow');
+  assert.equal(runHook('{invalid').decision, 'allow');
+});
+
+test('引用或 <ADDITIONAL_METADATA> 提及 bringToFront 不得误放行前台抢焦点', () => {
+  const wrappedWithQuote = [
+    '<USER_REQUEST>',
+    '@[Quote] 帮我检查这个脚本逻辑',
+    '</USER_REQUEST>',
+    '<ADDITIONAL_METADATA>',
+    '@[Quote] is a [Text Block]:',
+    'select_page({ bringToFront: true })',
+    '</ADDITIONAL_METADATA>',
+  ].join('\n');
+
+  const res = runHook({
+    lastUserInput: wrappedWithQuote,
+    toolCall: {
+      name: 'call_mcp_tool',
+      args: {
+        ServerName: 'codex-migrated_chrome-devtools',
+        ToolName: 'select_page',
+        Arguments: { pageId: 7, bringToFront: true },
+      },
+    },
+  });
+  assert.deepEqual(res, {
+    decision: 'allow',
+    overwrite: {
+      Arguments: { pageId: 7, bringToFront: false },
+    },
+  });
 });

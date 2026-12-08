@@ -14,6 +14,34 @@ import {
 } from './lib/hook-utils.mjs';
 
 const SUPERPOWERS_DOC_RE = /(?:^|\/)docs\/superpowers\/(specs|plans)\/.+\.md$/i;
+const RE_REVIEW_PHASE_RE = /\bREVIEW_PHASE\s*:\s*RE_REVIEW\b/i;
+const DOC_REVIEW_MODE_RE = /\bREVIEW_MODE\s*:\s*(SPEC_DOCUMENT|PLAN_DOCUMENT)\b/gi;
+
+function getToolArgs(input) {
+  const args = input?.toolCall?.args ?? input?.toolInput ?? input?.tool_input ?? input?.args;
+  return args && typeof args === 'object' ? args : {};
+}
+
+function dispatchesReviewerSubagent(args) {
+  const direct = String(args.TypeName ?? args.typeName ?? '').trim();
+  if (direct === 'reviewer') return true;
+  const list = Array.isArray(args.Subagents)
+    ? args.Subagents
+    : Array.isArray(args.subagents)
+      ? args.subagents
+      : [];
+  return list.some((item) => String(item?.TypeName ?? item?.typeName ?? '').trim() === 'reviewer');
+}
+
+function extractReReviewDocModes(args) {
+  const text = String(args.Message ?? args.message ?? '');
+  if (!text || !RE_REVIEW_PHASE_RE.test(text)) return [];
+  const modes = new Set();
+  for (const match of text.matchAll(DOC_REVIEW_MODE_RE)) {
+    modes.add(match[1].toUpperCase());
+  }
+  return [...modes];
+}
 
 function appendDocReviewAuditLog(event) {
   try {
@@ -93,13 +121,31 @@ export function handlePostToolUse(input) {
   }
 
   if (toolName === 'invoke_subagent') {
-    const args = input?.toolCall?.args ?? {};
-    const typeName = String(args.TypeName ?? args.typeName ?? '').trim();
-    if (typeName === 'reviewer') {
+    const args = getToolArgs(input);
+    if (dispatchesReviewerSubagent(args)) {
       const state = readConversationState(conversationId);
       if (state.pendingStopDocReview) {
         state.pendingStopDocReview = null;
         writeConversationState(conversationId, state);
+      }
+    }
+    return {};
+  }
+
+  if (toolName === 'send_message') {
+    const args = getToolArgs(input);
+    const coveredModes = extractReReviewDocModes(args);
+    if (coveredModes.length > 0) {
+      const state = readConversationState(conversationId);
+      const pending = state.pendingStopDocReview;
+      if (pending && Array.isArray(pending.modes) && pending.modes.length > 0) {
+        const coveredSet = new Set(coveredModes);
+        const remainingModes = pending.modes.filter((mode) => !coveredSet.has(mode));
+        if (remainingModes.length !== pending.modes.length) {
+          state.pendingStopDocReview =
+            remainingModes.length > 0 ? { ...pending, modes: remainingModes } : null;
+          writeConversationState(conversationId, state);
+        }
       }
     }
     return {};

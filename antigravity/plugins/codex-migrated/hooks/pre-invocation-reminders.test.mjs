@@ -404,3 +404,160 @@ test('pre-invocation: 高信号授权触发持久化提醒并按 promptHash 去�
     rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('pre-invocation: <USER_REQUEST> 包装下的问句正常排除，且 <ADDITIONAL_METADATA>/引用不误触 Superpowers 路由', () => {
+  const tmp = mkdtempSync(path.join(tmpdir(), 'hook-preinv-wrap-'));
+  try {
+    const dataDir = path.join(tmp, 'data');
+    const plainDir = path.join(tmp, 'plain');
+    mkdirSync(plainDir, { recursive: true });
+    const env = { PLUGIN_DATA: dataDir, CREATOR_FRAMEWORK_ROOT: path.join(tmp, 'cf-none') };
+
+    const wrappedQuestion = [
+      '<USER_REQUEST>',
+      '请解释一下这个架构为什么这样写',
+      '</USER_REQUEST>',
+      '<ADDITIONAL_METADATA>',
+      'The current local time is: 2026-12-09T06:00:00+08:00.',
+      '</ADDITIONAL_METADATA>',
+    ].join('\n');
+    assert.deepEqual(
+      runHook(HOOK_SCRIPT, { conversationId: 'conv-wrap-1', cwd: plainDir, lastUserInput: wrappedQuestion }, env),
+      {},
+    );
+
+    const wrappedMetadataNoise = [
+      '<USER_REQUEST>',
+      '@[Quote] 收到，知道了',
+      '</USER_REQUEST>',
+      '<ADDITIONAL_METADATA>',
+      '@[Quote] is a [Text Block]:',
+      '请检查 AGENTS.md 和代码审查流程并重构架构',
+      '</ADDITIONAL_METADATA>',
+    ].join('\n');
+    assert.deepEqual(
+      runHook(HOOK_SCRIPT, { conversationId: 'conv-wrap-2', cwd: plainDir, lastUserInput: wrappedMetadataNoise }, env),
+      {},
+    );
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('enforce-chinese-ui: run_command 仅校验 toolSummary，放行下划线标识符/CLI 命令/专有名词选项并拦截纯英文短语', () => {
+  const enforceScript = path.join(__dirname, 'enforce-chinese-ui.mjs');
+
+  // 1. run_command 仅校验 toolSummary，英文 toolAction 不硬拦截（同时兼容 toolInput）
+  assert.deepEqual(
+    runHook(enforceScript, {
+      toolName: 'run_command',
+      toolInput: { toolSummary: '执行测试', toolAction: 'Running unit tests' },
+    }),
+    { decision: 'allow' },
+  );
+
+  const badSummary = runHook(enforceScript, {
+    toolName: 'run_command',
+    toolInput: { toolSummary: 'Run unit tests', toolAction: 'Running unit tests' },
+  });
+  assert.equal(badSummary.decision, 'deny');
+  assert.match(badSummary.reason, /toolSummary="Run unit tests"/);
+  assert.doesNotMatch(badSummary.reason, /toolAction=/);
+
+  // 2. ask_question 放行下划线代码标识符、CLI 命令、专有名词与版本号
+  assert.deepEqual(
+    runHook(enforceScript, {
+      toolCall: {
+        name: 'ask_question',
+        args: {
+          questions: [
+            {
+              question: '保留哪些文件编辑工具？',
+              options: [
+                '(Recommended) edit_file / write_file',
+                'edit_file|write_file',
+                'edit_file, write_file, invoke_subagent',
+                'toolSummary / toolAction',
+              ],
+            },
+            {
+              question: '优先执行哪条命令？',
+              options: [
+                '(Recommended) npm run check',
+                'node install.mjs --target codex',
+                'git rebase origin/main',
+                'git push --force-with-lease',
+                'npm run check && git status',
+                'git commit -m "fix the bug"',
+                'go test ./...',
+              ],
+            },
+            {
+              question: '优先使用哪个工具或环境？',
+              options: [
+                '(Recommended) Chrome DevTools',
+                'Playwright',
+                'Visual Studio Code',
+                'Node.js 22 LTS',
+                'macOS / Windows / Linux',
+              ],
+            },
+          ],
+        },
+      },
+    }),
+    { decision: 'allow' },
+  );
+
+  // 3. ask_question 仍拦截纯英文自然语言短语（含夹带命令或标识符的英文整句）
+  for (const proseOption of [
+    '(Recommended) Run full test suite first',
+    'Keep edit_file / write_file',
+    'Use git rebase origin/main',
+    'Make sure all tests pass',
+    'git should rebase the branch',
+    'Yes / No',
+  ]) {
+    const res = runHook(enforceScript, {
+      toolCall: {
+        name: 'ask_question',
+        args: {
+          questions: [
+            {
+              question: '请选择后续执行方式',
+              options: [proseOption, '跳过测试'],
+            },
+          ],
+        },
+      },
+    });
+    assert.equal(res.decision, 'deny', `预期拦截纯英文选项: ${proseOption}`);
+    assert.match(res.reason, /questions\[0\]\.options\[0\]/);
+  }
+
+  // 4. 元数据/引用里出现 "in English" 不会解除中文约束；用户正文明确要求用英文才放行
+  const quotedEnglish = [
+    '<USER_REQUEST>',
+    '@[Quote] 帮我检查一下这个规则',
+    '</USER_REQUEST>',
+    '<ADDITIONAL_METADATA>',
+    '@[Quote] is a [Text Block]:',
+    'reply in English only',
+    '</ADDITIONAL_METADATA>',
+  ].join('\n');
+  assert.equal(
+    runHook(enforceScript, {
+      lastUserInput: quotedEnglish,
+      toolCall: { name: 'run_command', args: { toolSummary: 'Check config' } },
+    }).decision,
+    'deny',
+  );
+
+  assert.deepEqual(
+    runHook(enforceScript, {
+      lastUserInput: '<USER_REQUEST>\nPlease reply in English\n</USER_REQUEST>',
+      toolCall: { name: 'run_command', args: { toolSummary: 'Check config', toolAction: 'Checking config' } },
+    }),
+    { decision: 'allow' },
+  );
+});
