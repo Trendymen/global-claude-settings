@@ -952,10 +952,13 @@ export function shouldSkipNoiseObservation(payload, { hookEvent, env = process.e
   const rawArgs = parseToolArgs(payload.toolCall?.args ?? payload.tool_input);
 
   if (lowerToolName === 'call_mcp_tool') {
-    return (
-      nonEmptyString(rawArgs.ServerName) === 'claude-mem' &&
-      CLAUDE_MEM_READONLY_MCP_TOOLS.has(nonEmptyString(rawArgs.ToolName).toLowerCase())
-    );
+    const serverName = (
+      nonEmptyString(rawArgs.ServerName) || nonEmptyString(rawArgs.serverName)
+    ).toLowerCase();
+    const mcpToolName = (
+      nonEmptyString(rawArgs.ToolName) || nonEmptyString(rawArgs.toolName)
+    ).toLowerCase();
+    return serverName === 'claude-mem' && CLAUDE_MEM_READONLY_MCP_TOOLS.has(mcpToolName);
   }
 
   if (lowerToolName.startsWith(CLAUDE_MEM_MCP_PREFIX)) {
@@ -966,6 +969,8 @@ export function shouldSkipNoiseObservation(payload, { hookEvent, env = process.e
   if (lowerToolName === 'read_file' || lowerToolName === 'view_file') {
     const filePath =
       nonEmptyString(rawArgs.Path) ||
+      nonEmptyString(rawArgs.AbsolutePath) ||
+      nonEmptyString(rawArgs.absolute_path) ||
       nonEmptyString(rawArgs.file_path) ||
       nonEmptyString(rawArgs.path);
     return filePath ? isNoiseReadFilePath(filePath) : false;

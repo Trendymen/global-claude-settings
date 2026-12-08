@@ -1330,8 +1330,32 @@ test('shouldSkipNoiseObservation 覆盖开关、hookEvent、PostInvocation、元
     ),
     false,
   );
+  assert.equal(
+    shouldSkipNoiseObservation(
+      {
+        toolCall: {
+          name: 'call_mcp_tool',
+          args: { serverName: 'Claude-Mem', toolName: 'search' },
+        },
+      },
+      { hookEvent: 'observation', env: {} },
+    ),
+    true,
+  );
+  assert.equal(
+    shouldSkipNoiseObservation(
+      {
+        toolCall: {
+          name: 'call_mcp_tool',
+          args: { serverName: 'claude-mem', toolName: 'save_memory' },
+        },
+      },
+      { hookEvent: 'observation', env: {} },
+    ),
+    false,
+  );
 
-  // 5. read_file / view_file 支持字符串入参解析与多字段名
+  // 5. read_file / view_file 支持字符串入参解析与多字段名（含 AbsolutePath）
   assert.equal(
     shouldSkipNoiseObservation(
       { toolCall: { name: 'read_file', args: '{"Path":"/repo/AGENTS.md"}' } },
@@ -1345,6 +1369,20 @@ test('shouldSkipNoiseObservation 覆盖开关、hookEvent、PostInvocation、元
       { hookEvent: 'observation', env: {} },
     ),
     true,
+  );
+  assert.equal(
+    shouldSkipNoiseObservation(
+      { toolCall: { name: 'view_file', args: { AbsolutePath: '/opt/home/.agents/skills/demo/SKILL.md' } } },
+      { hookEvent: 'observation', env: {} },
+    ),
+    true,
+  );
+  assert.equal(
+    shouldSkipNoiseObservation(
+      { toolCall: { name: 'view_file', args: { AbsolutePath: '/opt/repo/src/app.ts' } } },
+      { hookEvent: 'observation', env: {} },
+    ),
+    false,
   );
   assert.equal(
     shouldSkipNoiseObservation(
