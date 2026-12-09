@@ -26,6 +26,7 @@ const EXPECTED_CODEX_MIGRATED_TOP = ['agents', 'hooks', 'hooks.json', 'mcp_confi
 
 const EXPECTED_CODEX_MIGRATED_HOOKS = [
   'enforce-chinese-ui.mjs',
+  'enforce-plain-comments.mjs',
   'no-chrome-bring-to-front.mjs',
   'post-tool-tracker.mjs',
   'pre-invocation-reminders.mjs',
@@ -541,7 +542,7 @@ function verifyAntigravity(cfg) {
     }
   };
   collectCommands(pluginHooksJson);
-  assert.equal(hookCommandScripts.size, 6, 'codex-migrated/hooks.json 应引用 6 个活动 hook 脚本');
+  assert.equal(hookCommandScripts.size, 7, 'codex-migrated/hooks.json 应引用 7 个活动 hook 脚本');
   for (const scriptName of hookCommandScripts) {
     assert.equal(fs.existsSync(path.join(pluginHooksDir, scriptName)), true, `hooks.json 引用的脚本缺失: ${scriptName}`);
   }

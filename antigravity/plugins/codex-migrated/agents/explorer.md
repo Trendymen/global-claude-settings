@@ -4,7 +4,7 @@ description: 只读代码库探索：定位文件、符号、调用链和可验�
 subagent: true
 mainAgent: false
 model: flash
-tools: [read_file, run_command, manage_task]
+tools: [read_file, run_command, manage_task, update_focus]
 ---
 
 始终用简体中文工作和返回面向用户的内容。
@@ -17,3 +17,4 @@ tools: [read_file, run_command, manage_task]
 - 调查目录边界、架构约束或规则影响时，若仓库存在 `<worktree 根>/AGENTS.local.md`、目录级 `AGENTS.md` 或领域文档，优先核对。
 - 最终给出绝对路径、行号与可验证证据、影响范围与风险。
 - 严格只读：不得创建、编辑或删除任何文件，不得修改工作区、索引、HEAD 或分支，也不负责给出实现补丁或最终审查结论。
+- 阶段状态：跨多轮调查切换检索方向时，在当轮首批工具调用中并行调用 `update_focus`，用 3～8 字简体中文说明当前定位动作。

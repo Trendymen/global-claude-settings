@@ -103,7 +103,7 @@ function install(context, argv = []) {
   });
 }
 
-test('包脚本提供稳定的检查、快捷同步与全部 17 个测试入口', () => {
+test('包脚本提供稳定的检查、快捷同步与全部 18 个测试入口', () => {
   const pkg = JSON.parse(fs.readFileSync(PACKAGE_JSON_PATH, 'utf8'));
 
   const expectedTests = [
@@ -119,6 +119,7 @@ test('包脚本提供稳定的检查、快捷同步与全部 17 个测试入口'
     'codex/hooks/superpowers-document-review-reminder.test.mjs',
     'codex/hooks/superpowers-reminder.test.mjs',
     'antigravity/plugins/codex-migrated/hooks/compaction-guard.test.mjs',
+    'antigravity/plugins/codex-migrated/hooks/enforce-plain-comments.test.mjs',
     'antigravity/plugins/codex-migrated/hooks/hook-utils.test.mjs',
     'antigravity/plugins/codex-migrated/hooks/no-chrome-bring-to-front.test.mjs',
     'antigravity/plugins/codex-migrated/hooks/post-tool-and-stop.test.mjs',
@@ -138,6 +139,7 @@ test('包脚本提供稳定的检查、快捷同步与全部 17 个测试入口'
   assert.match(pkg.scripts.check, /src\/errors\.mjs/);
   assert.match(pkg.scripts.check, /antigravity-hook-wrapper\.mjs/);
   assert.match(pkg.scripts.check, /compaction-guard\.mjs/);
+  assert.match(pkg.scripts.check, /enforce-plain-comments\.mjs/);
   assert.match(pkg.scripts.check, /scheduler-lib\.mjs/);
   assert.match(pkg.scripts.check, /scheduler\.mjs/);
   assert.match(pkg.scripts.check, /npm test/);

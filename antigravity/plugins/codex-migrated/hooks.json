@@ -36,6 +36,20 @@
       }
     ]
   },
+  "codex-migrated-enforce-plain-comments": {
+    "PreToolUse": [
+      {
+        "matcher": "edit_file|write_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node ./hooks/enforce-plain-comments.mjs",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  },
   "codex-migrated-no-chrome-bring-to-front": {
     "PreToolUse": [
       {
