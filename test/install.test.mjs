@@ -103,7 +103,7 @@ function install(context, argv = []) {
   });
 }
 
-test('包脚本提供稳定的检查、快捷同步与全部 19 个测试入口', () => {
+test('包脚本提供稳定的检查、快捷同步与全部 20 个测试入口', () => {
   const pkg = JSON.parse(fs.readFileSync(PACKAGE_JSON_PATH, 'utf8'));
 
   const expectedTests = [
@@ -114,6 +114,7 @@ test('包脚本提供稳定的检查、快捷同步与全部 19 个测试入口'
     'test/antigravity.test.mjs',
     'test/verify-restore.test.mjs',
     'test/doctor.test.mjs',
+    'test/audit-rules.test.mjs',
     'antigravity/claude-mem/scripts/antigravity-hook-wrapper.test.mjs',
     'antigravity/sidecars/claude-mem-personal-distill/scheduler.test.mjs',
     'codex/hooks/creatorframework-agents-reminder.test.mjs',
@@ -137,6 +138,7 @@ test('包脚本提供稳定的检查、快捷同步与全部 19 个测试入口'
   assert.equal(pkg.scripts.status, 'node install.mjs --status');
   assert.equal(pkg.scripts.doctor, 'node install.mjs --doctor');
   assert.equal(pkg.scripts['skills:install'], 'node scripts/install-external-skills.mjs');
+  assert.equal(pkg.scripts['audit:rules'], 'node scripts/audit-rules.mjs');
   assert.match(pkg.scripts.check, /node --check/);
   assert.match(pkg.scripts.check, /src\/doctor\.mjs/);
   assert.match(pkg.scripts.check, /src\/errors\.mjs/);
@@ -148,6 +150,7 @@ test('包脚本提供稳定的检查、快捷同步与全部 19 个测试入口'
   assert.match(pkg.scripts.check, /npm test/);
   assert.match(pkg.scripts.check, /verify-restore\.mjs/);
   assert.match(pkg.scripts.check, /install-external-skills\.mjs/);
+  assert.match(pkg.scripts.check, /audit-rules\.mjs/);
 });
 
 test('win32 含空格 home 渲染受引号保护的 hook 路径', () => {
