@@ -131,15 +131,11 @@ trigger: always_on
 
 ### 代码审查门禁
 
-- **L0**：仅一文件、机械、低风险且不涉及公共 API、共享数据、网络、异步、安全、构建或资源路径的变更，可由主代理完成结构化审查；必须记录需求核对、变更路径、验证证据和 residual risk。
-- **L1**：仍满足单模块、最多 2 个代码文件、改动不超过 100 行且不存在前述高风险边界，但不满足 L0 的任务，派一个 `reviewer`，使用 `COMBINED_REVIEW`。
-- **L2/L3**：其余实现 Task 必须分别派 `SPEC_COMPLIANCE` 与 `CODE_QUALITY` 两个独立 `reviewer`。任一 Critical/Important finding 均阻塞后续。
-- L1/L2/L3 修复后必须通过 `send_message` 复用该 Task 原 `reviewer` 的 `conversationId`，保持原 `REVIEW_MODE`，以 `REVIEW_PHASE: RE_REVIEW` 携带完整 `PRIOR_FINDINGS`、`FIX_DIFF` 与真实 `VERIFICATION_EVIDENCE`。唯一允许转换为 `COMBINED_REVIEW -> CODE_QUALITY` escalation，同时另起 `SPEC_COMPLIANCE` reviewer。
-- SDD（subagent-driven-development）及其他流程的 scoped re-review 同样受本门禁与 reviewer contract 约束：不派通用代理，改用 `reviewer` 角色并优先以 `send_message` 复用原 `reviewer` 对话；原对话不可达时才新派 `reviewer` 并在审查包注明 `RE_REVIEW`。模型保持 `inherit` 继承主代理。
-- SDD 复审派发保留 findings 清单、fix diff、fix report，并补齐 contract 三件套 header（`REVIEW_MODE`、`REVIEW_PHASE: RE_REVIEW`、`REVIEW_SCOPE_ID` 不变）。每条 finding 的 `ADDRESSED | NOT ADDRESSED` 裁定并入 Findings 正文，fix diff 的新破坏记为新 finding，最终输出保持 contract 的 `PASS | FAIL` 与「审查结果」双位置格式。主代理从 Findings 中提取逐条处理状态维护 SDD ledger。5 轮上限与 break 规则适用于单个实现 Task。
-- 审查包只能包含当前 Task 的 brief、绑定约束、scoped diff/review package、必要实现报告与验证证据；禁止传主会话历史、无关 Task、完整 Plan 或预判 verdict。输出遵循 `{{HOME}}/.agents/skills/requesting-code-review/references/reviewer-contract.md`。
-- `Inline Execution` 与 `SDD` 均执行上述逐 Task 审查门禁，覆盖 `executing-plans` 的 `no reviewer per task` 与 `writing-plans` 的 `Native` 选项描述。`Inline Execution` 仅改为由主代理直接实现；每个实现 Task 仍按 L0 / L1 / L2/L3 门禁通过审查（及必要复审）后再推进下一 Task，全部完成后再做整分支终审。
-- 整分支终审（Inline Execution 和 SDD）使用用户级 `requesting-code-review` 的修复循环，覆盖插件的默认返修上限。复审为 `FAIL` 时继续修复、验证和复审，直到所有必需的终审均为 `PASS`。
+- **L0**：仅一文件、机械、低风险且不涉及公共 API、共享数据、网络、异步、安全、构建或资源路径的变更，可由主代理完成结构化审查，并记录需求核对、变更路径、验证证据与 residual risk。
+- **L1**：满足单模块、最多 2 个代码文件、改动不超过 100 行且不存在前述高风险边界、但不满足 L0 的任务，派 1 个 `reviewer` 执行 `COMBINED_REVIEW`。
+- **L2/L3**：其余实现 Task 分别派 `SPEC_COMPLIANCE` 与 `CODE_QUALITY` 两个独立 `reviewer`，任一 Critical/Important finding 均阻塞后续。
+- **适用范围与硬禁令**：`Inline Execution` 与 `SDD` 均执行上述逐 Task 审查门禁与整分支终审（覆盖 `executing-plans` 的 `no reviewer per task`、`writing-plans` 的 `Native` 选项描述及插件默认返修上限）；SDD 及其他流程的 scoped re-review 必须使用 `reviewer` 角色（`Model: inherit`，优先用 `send_message` 复用原 `conversationId`，不派通用代理）；审查包严禁传入主会话历史、无关 Task、完整 Plan 或预判 verdict。
+- **复审细则**：`RE_REVIEW` 材料清单、`COMBINED_REVIEW -> CODE_QUALITY` 升级、SDD 复审 header 与 Findings 格式、5 轮上限、整分支终审循环及 `Declined to judge` 裁定，统一遵循用户级 `requesting-code-review` skill（`{{HOME}}/.agents/skills/requesting-code-review/SKILL.md`）与 `{{HOME}}/.agents/skills/requesting-code-review/references/reviewer-contract.md`。
 
 ## 多 Agent 与并行规则
 
@@ -199,19 +195,6 @@ trigger: always_on
 
 CreatorFramework 的本地规则、子引用分级清单、工具映射与专属 Hooks 已由项目内的 `.agents/rules/` 与 `.agents/hooks.json` 原生承载，全局不重复维护。仅当处于未软链 `.agents/` 的独立 worktree 时，通过 `git rev-parse --show-toplevel` 定位根目录，并在动手前手动读取 `<当前 worktree 根>/AGENTS.local.md`（冲突时优先级高于 `AGENTS.md`）及 `docs/ai/rules/{project,coding,resource-paths}.md`。
 
-## 项目级 AGENTS 加载顺序（OpenCodex Relay）
+## 项目级 AGENTS 加载兜底（OpenCodex Relay）
 
-### 适用范围
-
-当当前工作目录属于 `{{HOME}}/webstorm_project/opencodex-relay`，或属于该仓库的任意 git worktree 时，本规则生效。当前 worktree 根通过 `git rev-parse --show-toplevel` 获取，不要写死到子目录。
-
-### 加载顺序（从高到低）
-
-1. `<当前 worktree 根>/AGENTS.local.md`：必须主动读取；与仓库或全局规则冲突时优先遵循。
-2. `<当前 worktree 根>/AGENTS.md`：仓库团队规则。
-3. 本插件其余全局规则：仅作为基线。
-
-### 补充约定
-
-- `AGENTS.local.md` 不存在时，按仓库 `AGENTS.md` 与全局基线执行，不报错。
-- 该项目的本地规则包含专项测试文件隔离，以及相对官方版本最小修改面的实现与审查约束；后者是每次代码审查的必查项。
+当工作目录位于 `{{HOME}}/webstorm_project/opencodex-relay` 或其任意 git worktree（用 `git rev-parse --show-toplevel` 定位根）时，按 `AGENTS.local.md` > `AGENTS.md` > 全局规则顺序加载；`AGENTS.local.md` 缺失不报错。项目本地规则中的专项测试文件隔离及相对官方版本最小修改面约束，是每次实现与代码审查的必查项。
