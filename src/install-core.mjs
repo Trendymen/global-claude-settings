@@ -39,7 +39,7 @@ export { ConfigMergeError, LegacyMigrationError, renderCodexConfig };
 
 export const IGNORED_JUNK_NAMES = Object.freeze(new Set(['.DS_Store', 'Thumbs.db', 'desktop.ini']));
 
-const VALID_MODES = new Set(['restore', 'pull', 'status']);
+const VALID_MODES = new Set(['restore', 'pull', 'status', 'doctor']);
 const VALID_TARGETS = new Set(['all', 'codex', 'antigravity']);
 
 export class CliUsageError extends Error {
@@ -98,7 +98,7 @@ function validateInstallArgs(args) {
     throw usageError('args 必须是对象');
   }
   if (!VALID_MODES.has(args.mode)) {
-    throw usageError('args.mode 必须是 restore、pull 或 status');
+    throw usageError('args.mode 必须是 restore、pull、status 或 doctor');
   }
   const target = args.target === undefined ? 'all' : args.target;
   if (!VALID_TARGETS.has(target)) {
@@ -109,6 +109,12 @@ function validateInstallArgs(args) {
   }
   if (typeof args.noOverwrite !== 'boolean') {
     throw usageError('args.noOverwrite 必须是 boolean');
+  }
+  if (args.json !== undefined && typeof args.json !== 'boolean') {
+    throw usageError('args.json 必须是 boolean');
+  }
+  if (args.json === true && args.mode !== 'doctor') {
+    throw usageError('--json 仅支持与 --doctor 同时使用');
   }
   if (args.creatorFrameworkPath !== undefined) {
     requireString(args.creatorFrameworkPath, 'args.creatorFrameworkPath');
@@ -131,6 +137,16 @@ function validateInstallArgs(args) {
     if (args.noOverwrite) throw usageError('--status 不能与 --no-overwrite 同时使用');
     if (args.creatorFrameworkPath !== undefined) {
       throw usageError('--status 不能与 --creatorframework-path 同时使用');
+    }
+  }
+  if (args.mode === 'doctor') {
+    if (args.dryRun) throw usageError('--doctor 不能与 --dry-run 同时使用');
+    if (args.noOverwrite) throw usageError('--doctor 不能与 --no-overwrite 同时使用');
+    if (args.creatorFrameworkPath !== undefined) {
+      throw usageError('--doctor 不能与 --creatorframework-path 同时使用');
+    }
+    if (args.nodeBin !== undefined || args.bunBin !== undefined) {
+      throw usageError('--doctor 不能与 --node-bin / --bun-bin 同时使用');
     }
   }
   if (target === 'codex' && (args.nodeBin !== undefined || args.bunBin !== undefined)) {
@@ -594,12 +610,24 @@ export function parseCliArgs(argv) {
       case '--pull-from-home':
         seen.add(arg);
         if (seen.has('--status')) throw usageError('--pull-from-home 不能与 --status 同时使用');
+        if (seen.has('--doctor')) throw usageError('--pull-from-home 不能与 --doctor 同时使用');
         args.mode = 'pull';
         break;
       case '--status':
         seen.add(arg);
         if (seen.has('--pull-from-home')) throw usageError('--status 不能与 --pull-from-home 同时使用');
+        if (seen.has('--doctor')) throw usageError('--status 不能与 --doctor 同时使用');
         args.mode = 'status';
+        break;
+      case '--doctor':
+        seen.add(arg);
+        if (seen.has('--pull-from-home')) throw usageError('--doctor 不能与 --pull-from-home 同时使用');
+        if (seen.has('--status')) throw usageError('--doctor 不能与 --status 同时使用');
+        args.mode = 'doctor';
+        break;
+      case '--json':
+        seen.add(arg);
+        args.json = true;
         break;
       case '--target': {
         seen.add(arg);

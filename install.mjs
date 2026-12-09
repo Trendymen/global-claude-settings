@@ -1,4 +1,4 @@
 #!/usr/bin/env node
-import { runCli } from './src/install.mjs';
+import { runCliAsync } from './src/install.mjs';
 
-process.exitCode = runCli();
+process.exitCode = await runCliAsync();
