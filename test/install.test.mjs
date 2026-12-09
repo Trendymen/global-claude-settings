@@ -103,7 +103,7 @@ function install(context, argv = []) {
   });
 }
 
-test('包脚本提供稳定的检查、快捷同步与全部 18 个测试入口', () => {
+test('包脚本提供稳定的检查、快捷同步与全部 19 个测试入口', () => {
   const pkg = JSON.parse(fs.readFileSync(PACKAGE_JSON_PATH, 'utf8'));
 
   const expectedTests = [
@@ -113,6 +113,7 @@ test('包脚本提供稳定的检查、快捷同步与全部 18 个测试入口'
     'test/install.test.mjs',
     'test/antigravity.test.mjs',
     'test/verify-restore.test.mjs',
+    'test/doctor.test.mjs',
     'antigravity/claude-mem/scripts/antigravity-hook-wrapper.test.mjs',
     'antigravity/sidecars/claude-mem-personal-distill/scheduler.test.mjs',
     'codex/hooks/creatorframework-agents-reminder.test.mjs',
@@ -134,8 +135,10 @@ test('包脚本提供稳定的检查、快捷同步与全部 18 个测试入口'
   assert.equal(pkg.scripts['pull:codex'], 'node install.mjs --pull-from-home --target codex');
   assert.equal(pkg.scripts['pull:antigravity'], 'node install.mjs --pull-from-home --target antigravity');
   assert.equal(pkg.scripts.status, 'node install.mjs --status');
+  assert.equal(pkg.scripts.doctor, 'node install.mjs --doctor');
   assert.equal(pkg.scripts['skills:install'], 'node scripts/install-external-skills.mjs');
   assert.match(pkg.scripts.check, /node --check/);
+  assert.match(pkg.scripts.check, /src\/doctor\.mjs/);
   assert.match(pkg.scripts.check, /src\/errors\.mjs/);
   assert.match(pkg.scripts.check, /antigravity-hook-wrapper\.mjs/);
   assert.match(pkg.scripts.check, /compaction-guard\.mjs/);

@@ -18,6 +18,7 @@ import {
   validateInstallContext,
 } from './install-core.mjs';
 import { findMissingExternalSkills } from './external-skills.mjs';
+import { formatDoctorReport, runDoctor } from './doctor.mjs';
 import { SHARED_SKILLS } from './targets/shared.mjs';
 
 const DEFAULT_REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -799,6 +800,10 @@ export function runInstall({
   // ② 前置校验 platform、homeDir 与全部 CLI 路径参数（非法即抛 CliUsageError，零探测、零写入）
   const validated = validateInstallContext({ platform, homeDir, repoRoot, args });
 
+  if (validated.args.mode === 'doctor') {
+    throw new CliUsageError('--doctor 模式包含异步端口探测，请通过 node install.mjs --doctor 或 runCliAsync 调用');
+  }
+
   // ③ 仅在 target !== 'codex' 时探测 node / bun 运行时路径
   const runtimeBins =
     validated.args.target !== 'codex'
@@ -855,6 +860,7 @@ export function printUsage(io = console) {
   node install.mjs [--target all|codex|antigravity] [--creatorframework-path <abs>] [--node-bin <abs>] [--bun-bin <abs>] [--no-overwrite] [--dry-run]
   node install.mjs --pull-from-home [--target all|codex|antigravity] [--no-overwrite] [--dry-run]
   node install.mjs --status [--target all|codex|antigravity] [--node-bin <abs>] [--bun-bin <abs>]
+  node install.mjs --doctor [--target all|codex|antigravity] [--json]
   node install.mjs --help | -h
 
 默认恢复三层可移植配置：shared（3 个共用 skills + 可选 ~/.agents/creatorframework.json）、codex 与 antigravity（含 claude-mem）。
@@ -902,6 +908,89 @@ export function runCli({
     }
     if (error instanceof ConfigMergeError || error instanceof LegacyMigrationError) {
       if (typeof io?.error === 'function') io.error(`[install] 配置校验失败: ${error.message}`);
+      return error.exitCode;
+    }
+    throw error;
+  }
+}
+
+export async function runCliAsync({
+  argv = process.argv.slice(2),
+  platform = process.platform,
+  homeDir = os.homedir(),
+  repoRoot = DEFAULT_REPO_ROOT,
+  io = console,
+  fs = defaultFs,
+  now = () => new Date(),
+  env = process.env,
+  execPath = process.execPath,
+  spawnSync = defaultSpawnSync,
+  detectRuntimeBins: detectBins = detectRuntimeBins,
+  probeWorker,
+} = {}) {
+  if (argv.length === 1 && (argv[0] === '--help' || argv[0] === '-h')) {
+    printUsage(io);
+    return 0;
+  }
+
+  let args;
+  try {
+    args = parseCliArgs(argv);
+  } catch (error) {
+    if (error instanceof CliUsageError) {
+      if (typeof io?.error === 'function') io.error(`[install] 参数错误: ${error.message}`);
+      return error.exitCode;
+    }
+    throw error;
+  }
+
+  if (args.mode !== 'doctor') {
+    return runCli({
+      argv,
+      platform,
+      homeDir,
+      repoRoot,
+      io,
+      fs,
+      now,
+      env,
+      execPath,
+      spawnSync,
+      detectRuntimeBins: detectBins,
+    });
+  }
+
+  try {
+    const validated = validateInstallContext({ platform, homeDir, repoRoot, args });
+    const runtimeBins =
+      validated.args.target !== 'codex'
+        ? detectBins({
+            platform: validated.platform,
+            homeDir: validated.normalizedHome,
+            env,
+            execPath,
+            fs,
+          })
+        : {};
+    const report = await runDoctor({
+      platform: validated.platform,
+      homeDir: validated.normalizedHome,
+      repoRoot: validated.repoRoot,
+      target: validated.args.target,
+      fs,
+      now,
+      runtimeBins,
+      probeWorker,
+    });
+    if (validated.args.json) {
+      if (typeof io?.log === 'function') io.log(JSON.stringify(report, null, 2));
+    } else if (typeof io?.log === 'function') {
+      io.log(formatDoctorReport(report));
+    }
+    return report.ok ? 0 : 1;
+  } catch (error) {
+    if (error instanceof CliUsageError) {
+      if (typeof io?.error === 'function') io.error(`[install] 参数错误: ${error.message}`);
       return error.exitCode;
     }
     throw error;
