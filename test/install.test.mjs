@@ -103,7 +103,7 @@ function install(context, argv = []) {
   });
 }
 
-test('包脚本提供稳定的检查、快捷同步与全部 20 个测试入口', () => {
+test('包脚本提供稳定的检查、快捷同步与全部 21 个测试入口', () => {
   const pkg = JSON.parse(fs.readFileSync(PACKAGE_JSON_PATH, 'utf8'));
 
   const expectedTests = [
@@ -127,6 +127,7 @@ test('包脚本提供稳定的检查、快捷同步与全部 20 个测试入口'
     'antigravity/plugins/codex-migrated/hooks/post-tool-and-stop.test.mjs',
     'antigravity/plugins/codex-migrated/hooks/pre-invocation-reminders.test.mjs',
     'antigravity/plugins/codex-migrated/hooks/prefer-node-script.test.mjs',
+    'antigravity/plugins/codex-migrated/hooks/safe-git-grep.test.mjs',
   ];
   assert.equal(pkg.scripts.test, `node --test ${expectedTests.join(' ')}`);
   assert.equal(pkg.scripts.restore, 'node install.mjs');
@@ -145,6 +146,7 @@ test('包脚本提供稳定的检查、快捷同步与全部 20 个测试入口'
   assert.match(pkg.scripts.check, /antigravity-hook-wrapper\.mjs/);
   assert.match(pkg.scripts.check, /compaction-guard\.mjs/);
   assert.match(pkg.scripts.check, /enforce-plain-comments\.mjs/);
+  assert.match(pkg.scripts.check, /safe-git-grep\.mjs/);
   assert.match(pkg.scripts.check, /scheduler-lib\.mjs/);
   assert.match(pkg.scripts.check, /scheduler\.mjs/);
   assert.match(pkg.scripts.check, /npm test/);

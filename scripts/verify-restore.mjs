@@ -31,6 +31,7 @@ const EXPECTED_CODEX_MIGRATED_HOOKS = [
   'post-tool-tracker.mjs',
   'pre-invocation-reminders.mjs',
   'prefer-node-script.mjs',
+  'safe-git-grep.mjs',
   'stop-guard.mjs',
 ];
 
@@ -542,7 +543,11 @@ function verifyAntigravity(cfg) {
     }
   };
   collectCommands(pluginHooksJson);
-  assert.equal(hookCommandScripts.size, 7, 'codex-migrated/hooks.json 应引用 7 个活动 hook 脚本');
+  assert.equal(
+    hookCommandScripts.size,
+    EXPECTED_CODEX_MIGRATED_HOOKS.length,
+    `codex-migrated/hooks.json 应引用 ${EXPECTED_CODEX_MIGRATED_HOOKS.length} 个活动 hook 脚本`,
+  );
   for (const scriptName of hookCommandScripts) {
     assert.equal(fs.existsSync(path.join(pluginHooksDir, scriptName)), true, `hooks.json 引用的脚本缺失: ${scriptName}`);
   }

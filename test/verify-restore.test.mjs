@@ -572,6 +572,7 @@ test('VERIFY_TARGET=antigravity（无需 CODEX_HOME）与 VERIFY_TARGET=all 覆�
         path.join(claudeMemHome, 'scripts', 'antigravity-hook-wrapper.mjs'),
         path.join(claudeMemHome, 'workspaces', 'general', '.claude-mem-project'),
         path.join(pluginDir, 'hooks', 'enforce-plain-comments.mjs'),
+        path.join(pluginDir, 'hooks', 'safe-git-grep.mjs'),
         path.join(pluginDir, 'hooks', 'lib', 'compaction-guard.mjs'),
         path.join(sidecarDir, 'prompt.md'),
         path.join(sidecarDir, 'scheduler-lib.mjs'),

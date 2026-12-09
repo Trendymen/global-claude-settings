@@ -71,6 +71,7 @@ trigger: always_on
 
 - 读取文件优先使用原生 `read_file`（不用 Shell 的 `cat`/`head`/`tail`）；编辑文件优先使用 `edit_file` / `write_file`。
 - Antigravity 当前核心工具集中无独立内置 `grep`/`glob` 工具，文件定位、内容搜索、统计计数、管道组合、git 历史与对象操作、二进制/结构化数据处理、环境探测及运行测试/构建均通过 `run_command` 执行，优先使用 `rg`/`fd`/`wc` 等高效命令。
+- 搜索仓库内容优先使用 `rg`；需要执行 `git grep` 时，必须带 `-I`（跳过二进制文件）或改用 `-P`（PCRE2），或限定到明确的纯文本源码路径/扩展名（如 `-- '*.ts' '*.json'`）。macOS UTF-8 环境下，未跳过二进制的 `git grep` 正则搜索在大型素材仓会触发系统 `regexec` 内存泄漏（单次可飙至 100GB+），`PreToolUse` Hook `codex-migrated-safe-git-grep` 会自动拦截危险调用。
 - 并行读取多个独立文件或运行多个互不依赖的只读命令时，在单轮内并行发起多个工具调用，不要用 `echo "===="`、分号串联等方式制造噪音。
 - 写脚本时默认优先 Node ESM JS；见「脚本语言优先级规则」。
 

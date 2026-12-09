@@ -52,6 +52,6 @@
 ## 同步后的必做验证
 
 1. **格式解析检查**：确认改动过的 TOML（`codex/config.toml`）与全部 JSON 模板解析无误。
-2. **全量自动化门禁**：运行 `npm run check`，确认 33 个脚本语法检查、全部 18 个测试文件及全仓库静态可移植性门禁全绿。
+2. **全量自动化门禁**：运行 `npm run check`，确认 36 个脚本语法检查、全部 21 个测试文件及全仓库静态可移植性门禁全绿。
 3. **状态与端到端核对**：运行 `node install.mjs --status` 核对双边状态；若修改了恢复逻辑或模板，在临时目录执行一次端到端恢复并用 `scripts/verify-restore.mjs` 校验。
 4. **双平台 CI 确认**：推送后确认 GitHub Actions `restore-macos` 与 `restore-windows` 全绿。
