@@ -6,8 +6,8 @@
 
 1. **同步前必跑只读诊断**：动手前先运行 `node install.mjs --status` 查看全部受管项的状态（`in-sync` / `repo-only` / `home-only` / `diff`）、仓库侧时间（`git:` / `file:`）与本机侧 `file:` mtime。严禁不看差异直接盲跑单向 `restore` 或 `--pull-from-home`。
 2. **禁止仅凭文件 mtime 判方向**：`git checkout`、复制或编辑工具改写都可能改变 mtime。必须结合**具体内容 diff**、仓库 git 提交时间与本机 mtime 逐项确认更新方向：
-   - **仅本机有较新改动**：自动项执行 `--pull-from-home`（按需加 `--target`），手工模板项按下方边界人工审阅合入仓库。
-   - **仅仓库有较新改动**：执行 `node install.mjs`（先 `--dry-run` 确认计划）同步到本机。
+   - **仅本机有较新改动**：自动项执行 `--pull-from-home`（按需加 `--target` / `--skip <id>`），手工模板项按下方边界人工审阅合入仓库。
+   - **仅仓库有较新改动**：执行 `node install.mjs`（按需加 `--target` / `--skip <id>`，先 `--dry-run` 确认计划）同步到本机。
    - **双边均有独立改动**：先在内存中或人工逐项做语义合并，向用户核对 diff 后，再同步到仓库与本机，确保双方一致且不丢失任一侧改动。
 3. **敏感信息零入库、零回显**：严禁把 `CLAUDE_MEM_OPENAI_COMPAT_API_KEY`、`CLAUDE_MEM_GEMINI_API_KEY`、OAuth Token、设备 UUID、本机用户名路径（`/Users/<name>`、`C:\Users\<name>`）或 `CLAUDE_MEM_PROJECT_ENVIRONMENTS` 写入仓库或打印到日志。
 

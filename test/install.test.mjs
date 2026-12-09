@@ -921,6 +921,7 @@ test('help 只允许单独使用，混合参数返回 usage error', () => {
   const standaloneIo = makeIo();
   assert.equal(runCli({ argv: ['--help'], io: standaloneIo }), 0);
   assert.match(standaloneIo.lines.join('\n'), /--creatorframework-path/);
+  assert.match(standaloneIo.lines.join('\n'), /--skip/);
 
   for (const argv of [
     ['--help', '--unknown'],
@@ -944,3 +945,335 @@ test('help 只允许单独使用，混合参数返回 usage error', () => {
     assert.equal(io.errors.length, 1, argv.join(' '));
   }
 });
+
+test('parseCliArgs 支持 --skip 单项、逗号分隔与重复传参并去重，同时拦截非法值与互斥模式', () => {
+  assert.equal(Object.hasOwn(parseCliArgs([]), 'skip'), false);
+  assert.deepEqual(parseCliArgs(['--skip', 'codex:config.toml']), {
+    mode: 'restore',
+    target: 'all',
+    dryRun: false,
+    noOverwrite: false,
+    skip: ['codex:config.toml'],
+  });
+  assert.deepEqual(
+    parseCliArgs([
+      '--target',
+      'codex',
+      '--skip',
+      'codex:config.toml, shared:skills/requesting-code-review',
+      '--skip',
+      'codex:config.toml,codex:hooks',
+    ]),
+    {
+      mode: 'restore',
+      target: 'codex',
+      dryRun: false,
+      noOverwrite: false,
+      skip: ['codex:config.toml', 'shared:skills/requesting-code-review', 'codex:hooks'],
+    },
+  );
+  assert.deepEqual(parseCliArgs(['--pull-from-home', '--target', 'codex', '--skip', 'codex:AGENTS.md']), {
+    mode: 'pull',
+    target: 'codex',
+    dryRun: false,
+    noOverwrite: false,
+    skip: ['codex:AGENTS.md'],
+  });
+
+  for (const invalid of [
+    ['--skip'],
+    ['--skip', ''],
+    ['--skip', '   '],
+    ['--skip', '--dry-run'],
+    ['--skip', 'codex:config.toml,'],
+    ['--skip', ',codex:config.toml'],
+    ['--skip', 'codex:config.toml,,codex:hooks'],
+    ['--skip', 'codex:config.toml,-bad'],
+    ['--skip', null],
+    ['--skip', 123],
+    ['--status', '--skip', 'codex:config.toml'],
+    ['--doctor', '--skip', 'codex:config.toml'],
+  ]) {
+    assert.throws(
+      () => parseCliArgs(invalid),
+      (error) => error instanceof CliUsageError && error.exitCode === 2,
+      `应拒绝参数组合: ${invalid.map(String).join(' ')}`,
+    );
+  }
+});
+
+test('buildInstallIntent 与 runInstall 校验 --skip 条目归属，非法项零探测零写入', () => withFixture(({ repoRoot, homeDir }) => {
+  for (const badSkip of [[], 'codex:config.toml', [''], ['   '], ['-bad'], [123]]) {
+    assert.throws(
+      () => buildInstallIntent({
+        platform: 'win32',
+        homeDir: 'C:/Users/name',
+        repoRoot: '/repo',
+        args: { mode: 'restore', target: 'codex', dryRun: false, noOverwrite: false, skip: badSkip },
+      }),
+      (error) => error instanceof CliUsageError && error.exitCode === 2,
+      `应拒绝非法 args.skip: ${JSON.stringify(badSkip)}`,
+    );
+  }
+
+  for (const argv of [
+    ['--target', 'codex', '--skip', 'codex:not-exist'],
+    ['--target', 'antigravity', '--skip', 'codex:config.toml'],
+    ['--pull-from-home', '--target', 'codex', '--skip', 'codex:config.toml'],
+    ['--target', 'codex', '--skip', 'shared:creatorframework.json'],
+  ]) {
+    assert.throws(
+      () => buildInstallIntent({
+        platform: HOST,
+        homeDir,
+        repoRoot,
+        args: parseCliArgs(argv),
+      }),
+      (error) => error instanceof CliUsageError && error.exitCode === 2,
+      `应拒绝越界 --skip: ${argv.join(' ')}`,
+    );
+  }
+
+  const withCfIntent = buildInstallIntent({
+    platform: HOST,
+    homeDir,
+    repoRoot,
+    args: parseCliArgs(['--target', 'codex', '--creatorframework-path', SAMPLE_CF_ROOT, '--skip', 'shared:creatorframework.json']),
+  });
+  assert.deepEqual([...withCfIntent.skipIds], ['shared:creatorframework.json']);
+
+  let probed = false;
+  assert.throws(
+    () => runInstall({
+      platform: HOST,
+      homeDir,
+      repoRoot,
+      argv: ['--target', 'antigravity', '--skip', 'codex:config.toml'],
+      io: makeIo(),
+      fs,
+      now: FIXED_NOW,
+      detectRuntimeBins: () => {
+        probed = true;
+        return {};
+      },
+    }),
+    (error) => error instanceof CliUsageError && error.exitCode === 2,
+  );
+  assert.equal(probed, false, '非法 --skip 不得触发 detectRuntimeBins 探测');
+  assert.equal(fs.existsSync(homeDir), false, '非法 --skip 不得写入 home 目录');
+}));
+
+test('restore 使用 --skip 跳过指定项不备份，其余受管项正常更新', () => withFixture(({ repoRoot, homeDir, codexHome }) => {
+  fs.mkdirSync(path.join(codexHome, 'hooks'), { recursive: true });
+  const localConfig = 'model = "local-newer"\n';
+  fs.writeFileSync(path.join(codexHome, 'config.toml'), localConfig);
+  fs.writeFileSync(path.join(codexHome, 'AGENTS.md'), 'old local agents\n');
+  fs.writeFileSync(path.join(codexHome, 'hooks', 'local.mjs'), 'export const old = 1;\n');
+
+  const dryIo = makeIo();
+  const dryPlan = runInstall({
+    platform: HOST,
+    homeDir,
+    repoRoot,
+    argv: ['--target', 'codex', '--skip', 'codex:config.toml', '--dry-run'],
+    io: dryIo,
+    fs,
+    now: FIXED_NOW,
+  });
+  const skippedAction = dryPlan.find((action) => action.target?.endsWith('/.codex/config.toml'));
+  assert.equal(skippedAction?.type, 'skip');
+  assert.equal(skippedAction?.reason, 'skipped-by-flag');
+  assert.equal(skippedAction?.note, 'codex:config.toml');
+  assert.equal(skippedAction?.source, path.join(repoRoot, 'codex', 'config.toml').replaceAll('\\', '/'));
+  assert.equal(dryPlan.some((action) => action.type === 'backup' && action.from?.endsWith('/.codex/config.toml')), false);
+  assert.match(dryIo.lines.join('\n'), /skipped-by-flag.*codex:config\.toml/);
+  assert.equal(fs.readFileSync(path.join(codexHome, 'AGENTS.md'), 'utf8'), 'old local agents\n');
+
+  const runIo = makeIo();
+  runInstall({
+    platform: HOST,
+    homeDir,
+    repoRoot,
+    argv: ['--target', 'codex', '--skip', 'codex:config.toml'],
+    io: runIo,
+    fs,
+    now: FIXED_NOW,
+  });
+
+  assert.equal(fs.readFileSync(path.join(codexHome, 'config.toml'), 'utf8'), localConfig);
+  assert.equal(
+    fs.readdirSync(codexHome).some((name) => name.startsWith('config.toml.before-restore-')),
+    false,
+    '被跳过的 config.toml 不应产生备份',
+  );
+  assert.equal(fs.readFileSync(path.join(codexHome, 'AGENTS.md'), 'utf8'), 'repo agents\n');
+  assert.equal(fs.readFileSync(path.join(codexHome, 'hooks', 'a.mjs'), 'utf8'), 'export {};\n');
+  assert.equal(
+    fs.readFileSync(path.join(homeDir, '.agents', 'skills', 'requesting-code-review', 'SKILL.md'), 'utf8'),
+    'skill\n',
+  );
+  assert.match(runIo.lines.join('\n'), /skipped-by-flag.*codex:config\.toml/);
+}));
+
+test('restore 跳过损坏的受控 JSON 目标时不读取不报错，其余条目正常恢复', () => withFixture(({ repoRoot, homeDir }) => {
+  const antigravityRepo = path.join(repoRoot, 'antigravity');
+  fs.mkdirSync(antigravityRepo, { recursive: true });
+  fs.writeFileSync(path.join(antigravityRepo, 'GEMINI.md'), 'repo gemini\n');
+  fs.writeFileSync(path.join(antigravityRepo, 'config.template.json'), '{"plugins":{"swarm":{"enabled":true}}}\n');
+
+  const brokenConfigPath = path.join(homeDir, '.gemini', 'config', 'config.json');
+  fs.mkdirSync(path.dirname(brokenConfigPath), { recursive: true });
+  fs.writeFileSync(brokenConfigPath, '{broken json');
+
+  const sampleNodeBin = HOST === 'win32' ? 'C:/nvm4w/nodejs/node.exe' : '/opt/volta/bin/node';
+  const sampleBunBin = HOST === 'win32' ? 'C:/Users/test/.bun/bin/bun.exe' : '/Users/test/.bun/bin/bun';
+
+  const plan = install(
+    { repoRoot, homeDir },
+    ['--target', 'antigravity', '--skip', 'antigravity:config.json', '--node-bin', sampleNodeBin, '--bun-bin', sampleBunBin],
+  );
+
+  assert.equal(fs.readFileSync(brokenConfigPath, 'utf8'), '{broken json');
+  assert.equal(
+    fs.readdirSync(path.dirname(brokenConfigPath)).some((name) => name.startsWith('config.json.before-restore-')),
+    false,
+  );
+  assert.equal(fs.readFileSync(path.join(homeDir, '.gemini', 'GEMINI.md'), 'utf8'), 'repo gemini\n');
+  assert.ok(
+    plan.some((action) => action.type === 'skip' && action.reason === 'skipped-by-flag' && action.note === 'antigravity:config.json'),
+  );
+}));
+
+test('pull 使用 --skip 跳过指定项，其余可回拉项正常更新仓库', () => withFixture(({ repoRoot, homeDir, codexHome }) => {
+  fs.mkdirSync(path.join(codexHome, 'hooks'), { recursive: true });
+  fs.writeFileSync(path.join(codexHome, 'AGENTS.md'), 'home newer agents\n');
+  fs.writeFileSync(path.join(codexHome, 'hooks', 'home.mjs'), 'export const pulled = true;\n');
+
+  const plan = install({ repoRoot, homeDir }, ['--pull-from-home', '--target', 'codex', '--skip', 'codex:AGENTS.md']);
+
+  assert.equal(fs.readFileSync(path.join(repoRoot, 'codex', 'AGENTS.md'), 'utf8'), 'repo agents\n');
+  assert.equal(fs.readFileSync(path.join(repoRoot, 'codex', 'hooks', 'home.mjs'), 'utf8'), 'export const pulled = true;\n');
+  assert.ok(
+    plan.some((action) => action.type === 'skip' && action.reason === 'skipped-by-flag' && action.note === 'codex:AGENTS.md'),
+  );
+}));
+
+test('restore 跳过 antigravity:skills.json 时保留遗留 codex-migrated/skills 且不因冲突文件抛错', () => withFixture(({ repoRoot, homeDir }) => {
+  const antigravityRepo = path.join(repoRoot, 'antigravity');
+  fs.mkdirSync(antigravityRepo, { recursive: true });
+  fs.writeFileSync(path.join(antigravityRepo, 'GEMINI.md'), 'repo gemini\n');
+  fs.writeFileSync(path.join(antigravityRepo, 'skills.json'), '{"entries":[]}\n');
+
+  const skillsDir = path.join(homeDir, '.agents', 'skills');
+  const legacyDir = path.join(homeDir, '.gemini', 'config', 'plugins', 'codex-migrated', 'skills');
+  fs.mkdirSync(skillsDir, { recursive: true });
+  fs.mkdirSync(path.dirname(legacyDir), { recursive: true });
+  fs.symlinkSync(skillsDir, legacyDir, HOST === 'win32' ? 'junction' : 'dir');
+
+  const sampleNodeBin = HOST === 'win32' ? 'C:/nvm4w/nodejs/node.exe' : '/opt/volta/bin/node';
+  const sampleBunBin = HOST === 'win32' ? 'C:/Users/test/.bun/bin/bun.exe' : '/Users/test/.bun/bin/bun';
+
+  // 1. 可清理遗留软链：跳过 skills.json 时必须保留，不生成 prune-legacy-symlinks
+  const cleanablePlan = install(
+    { repoRoot, homeDir },
+    ['--target', 'antigravity', '--skip', 'antigravity:skills.json', '--node-bin', sampleNodeBin, '--bun-bin', sampleBunBin],
+  );
+  assert.equal(fs.lstatSync(legacyDir).isSymbolicLink(), true, '跳过 skills.json 时不得删除遗留软链');
+  assert.equal(cleanablePlan.some((action) => action.type === 'prune-legacy-symlinks'), false);
+  assert.ok(
+    cleanablePlan.some(
+      (action) =>
+        action.type === 'skip' &&
+        action.reason === 'skipped-by-flag' &&
+        action.target.endsWith('/codex-migrated/skills'),
+    ),
+  );
+  assert.equal(fs.readFileSync(path.join(homeDir, '.gemini', 'GEMINI.md'), 'utf8'), 'repo gemini\n');
+
+  // 2. 遗留目录混入真实文件：跳过 skills.json 时不抛 LegacyMigrationError，保留文件且其余项正常恢复
+  if (HOST === 'win32') fs.rmdirSync(legacyDir);
+  else fs.unlinkSync(legacyDir);
+  fs.mkdirSync(legacyDir, { recursive: true });
+  fs.writeFileSync(path.join(legacyDir, 'custom.txt'), 'keep me\n');
+  fs.writeFileSync(path.join(antigravityRepo, 'GEMINI.md'), 'repo gemini v2\n');
+
+  const conflictPlan = install(
+    { repoRoot, homeDir },
+    ['--target', 'antigravity', '--skip', 'antigravity:skills.json', '--node-bin', sampleNodeBin, '--bun-bin', sampleBunBin],
+  );
+  assert.equal(fs.readFileSync(path.join(legacyDir, 'custom.txt'), 'utf8'), 'keep me\n');
+  assert.equal(fs.readFileSync(path.join(homeDir, '.gemini', 'GEMINI.md'), 'utf8'), 'repo gemini v2\n');
+  assert.ok(
+    conflictPlan.some(
+      (action) =>
+        action.type === 'skip' &&
+        action.reason === 'skipped-by-flag' &&
+        action.target.endsWith('/codex-migrated/skills'),
+    ),
+  );
+}));
+
+test('--skip 边界契约：合成条目无 source、悬空软链目标与 pull 损坏 JSON 均不阻断', () => withFixture(({ repoRoot, homeDir }) => {
+  // 1. 合成条目 shared:creatorframework.json 跳过动作不含 source，悬空软链目标不抛错
+  const cfIntent = buildInstallIntent({
+    platform: 'darwin',
+    homeDir: '/Users/name',
+    repoRoot: '/repo',
+    args: parseCliArgs([
+      '--target',
+      'codex',
+      '--creatorframework-path',
+      '/projects/CreatorFramework',
+      '--skip',
+      'shared:creatorframework.json,codex:config.toml',
+    ]),
+  });
+  const cfPlan = resolveFilePlan(cfIntent, {
+    timestamp: '20260819000000000',
+    paths: {
+      '/Users/name/.codex/config.toml': { exists: true, isDirectory: false, isSymlink: true, isDanglingSymlink: true },
+    },
+  });
+  const skippedCf = cfPlan.find((action) => action.target === '/Users/name/.agents/creatorframework.json');
+  assert.deepEqual(skippedCf, {
+    type: 'skip',
+    target: '/Users/name/.agents/creatorframework.json',
+    reason: 'skipped-by-flag',
+    note: 'shared:creatorframework.json',
+  });
+  assert.equal(Object.hasOwn(skippedCf, 'source'), false);
+  const skippedConfig = cfPlan.find((action) => action.target === '/Users/name/.codex/config.toml');
+  assert.deepEqual(skippedConfig, {
+    type: 'skip',
+    source: '/repo/codex/config.toml',
+    target: '/Users/name/.codex/config.toml',
+    reason: 'skipped-by-flag',
+    note: 'codex:config.toml',
+  });
+
+  // 2. pull 跳过本机损坏的 antigravity:hooks.json 时零读取不报错，其余项正常回拉
+  const antigravityRepo = path.join(repoRoot, 'antigravity');
+  fs.mkdirSync(antigravityRepo, { recursive: true });
+  fs.writeFileSync(path.join(antigravityRepo, 'hooks.json'), '{"claude-mem":{}}\n');
+  fs.writeFileSync(path.join(antigravityRepo, 'GEMINI.md'), 'repo old gemini\n');
+
+  const brokenHooksPath = path.join(homeDir, '.gemini', 'config', 'hooks.json');
+  fs.mkdirSync(path.dirname(brokenHooksPath), { recursive: true });
+  fs.writeFileSync(brokenHooksPath, '{broken hooks');
+  fs.writeFileSync(path.join(homeDir, '.gemini', 'GEMINI.md'), 'home fresh gemini\n');
+
+  const pullPlan = install(
+    { repoRoot, homeDir },
+    ['--pull-from-home', '--target', 'antigravity', '--skip', 'antigravity:hooks.json'],
+  );
+  assert.equal(fs.readFileSync(path.join(antigravityRepo, 'hooks.json'), 'utf8'), '{"claude-mem":{}}\n');
+  assert.equal(fs.readFileSync(path.join(antigravityRepo, 'GEMINI.md'), 'utf8'), 'home fresh gemini\n');
+  assert.ok(
+    pullPlan.some(
+      (action) =>
+        action.type === 'skip' &&
+        action.reason === 'skipped-by-flag' &&
+        action.note === 'antigravity:hooks.json',
+    ),
+  );
+}));

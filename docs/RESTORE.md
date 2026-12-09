@@ -5,9 +5,10 @@
 ## CLI 参数矩阵与退出码
 
 ```text
-node install.mjs [--target all|codex|antigravity] [--creatorframework-path <abs>] [--node-bin <abs>] [--bun-bin <abs>] [--no-overwrite] [--dry-run]
-node install.mjs --pull-from-home [--target all|codex|antigravity] [--no-overwrite] [--dry-run]
+node install.mjs [--target all|codex|antigravity] [--skip <id[,id...]>] [--creatorframework-path <abs>] [--node-bin <abs>] [--bun-bin <abs>] [--no-overwrite] [--dry-run]
+node install.mjs --pull-from-home [--target all|codex|antigravity] [--skip <id[,id...]>] [--no-overwrite] [--dry-run]
 node install.mjs --status [--target all|codex|antigravity] [--node-bin <abs>] [--bun-bin <abs>]
+node install.mjs --doctor [--target all|codex|antigravity] [--json]
 node install.mjs --help | -h
 node scripts/install-external-skills.mjs [--only <a,b>] [--force] [--dry-run]
 ```
@@ -15,9 +16,10 @@ node scripts/install-external-skills.mjs [--only <a,b>] [--force] [--dry-run]
 - `--target`：`all`（默认）、`codex` 或 `antigravity`。`shared/` 层（3 个共用 skills 与可选 `creatorframework.json`）在三种目标下均生效。
 - `--creatorframework-path <abs>`：校验并规范化为目标平台绝对路径（macOS POSIX 路径；Windows 盘符或 UNC 路径），统一写入 `~/.agents/creatorframework.json`，不再写入 `~/.codex/creatorframework.json`。省略时不创建、不修改、不删除已有文件。两端 hook 按 `CREATOR_FRAMEWORK_ROOT` > `~/.agents/creatorframework.json` > `~/.codex/creatorframework.json` > 空串三级回退读取。
 - `--node-bin <abs>` / `--bun-bin <abs>`：显式覆盖渲染 `mcp_config.json`、`hooks.json`、`sidecar.json`、`prompt.md` 时使用的可执行文件绝对路径；与 `--pull-from-home`、`--target codex` 互斥。
+- `--skip <id[,id...]>`：按 `--status` 输出的受管条目 ID 细粒度跳过指定项（支持逗号分隔与重复传参，例如 `--target codex --skip codex:config.toml`）；仅用于 `restore` 与 `--pull-from-home`，与 `--status`、`--doctor` 互斥。传入未知或不属于当前模式与目标的 ID 时以退出码 `2` 中止，零探测、零写入；被跳过项不读取目标文件也不产生备份。跳过 `antigravity:skills.json` 时，遗留 `codex-migrated/skills/` 同样跳过清理。
 - `--dry-run`：仅输出计划，不备份、不写入。
 - `--no-overwrite`：跳过所有已存在目标（受控 JSON 合并目标也不读取、不改写；遗留 `codex-migrated/skills/` 同样跳过并打印重复加载提示）。
-- `--status`：只读差异诊断，零写入、零备份、零网络；与 `--pull-from-home`、`--dry-run`、`--no-overwrite`、`--creatorframework-path` 互斥。
+- `--status`：只读差异诊断，零写入、零备份、零网络；与 `--pull-from-home`、`--dry-run`、`--no-overwrite`、`--skip`、`--creatorframework-path` 互斥。
 
 `install.mjs` 退出码约定（`install-external-skills.mjs` 用法错误返回 `2`，清单异常或安装失败返回 `1`）：
 - `0`：执行成功（含 `--help`、`--dry-run`、`--status`）。
@@ -60,7 +62,7 @@ node scripts/install-external-skills.mjs [--only <a,b>] [--force] [--dry-run]
 - 不存在：无动作。
 - 空目录（忽略 `.DS_Store`、`Thumbs.db`、`desktop.ini`）、自身是指向 `~/.agents/skills` 的软链，或目录内全部直接子项都是严格指向 `~/.agents/skills/<name>` 的软链（含悬空软链与 Windows `\\?\` 前缀）：自动安全卸载软链并移除该目录，不触碰 `~/.agents/skills/` 实体目录。
 - 混入真实文件/子目录，或存在指向 `~/.agents/skills` 之外（含 `.agents/skills-backup` 前缀欺骗）的软链：以退出码 `3` 中止，零备份、零写入，请手工移走无关文件后再重跑。
-- 传入 `--no-overwrite`：跳过清理并提示可能重复加载。
+- 传入 `--no-overwrite` 或 `--skip antigravity:skills.json`：跳过清理并提示确认 `~/.gemini/config/skills.json` 状态。
 
 ## 11 个外部开源 Skills 独立安装
 

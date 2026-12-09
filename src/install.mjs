@@ -437,7 +437,9 @@ export function collectFileState({
     };
   }
 
+  const skipSet = new Set(intent.skipIds ?? []);
   for (const entry of intent.entries) {
+    if (skipSet.has(entry.id)) continue;
     if (entry.source !== null && entry.source !== undefined) {
       sources[entry.source] = readPathSnapshot(fs, entry.source);
     }
@@ -857,8 +859,8 @@ export function runInstall({
 
 export function printUsage(io = console) {
   const usage = `Usage:
-  node install.mjs [--target all|codex|antigravity] [--creatorframework-path <abs>] [--node-bin <abs>] [--bun-bin <abs>] [--no-overwrite] [--dry-run]
-  node install.mjs --pull-from-home [--target all|codex|antigravity] [--no-overwrite] [--dry-run]
+  node install.mjs [--target all|codex|antigravity] [--skip <id[,id...]>] [--creatorframework-path <abs>] [--node-bin <abs>] [--bun-bin <abs>] [--no-overwrite] [--dry-run]
+  node install.mjs --pull-from-home [--target all|codex|antigravity] [--skip <id[,id...]>] [--no-overwrite] [--dry-run]
   node install.mjs --status [--target all|codex|antigravity] [--node-bin <abs>] [--bun-bin <abs>]
   node install.mjs --doctor [--target all|codex|antigravity] [--json]
   node install.mjs --help | -h

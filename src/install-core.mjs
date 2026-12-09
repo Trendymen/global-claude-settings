@@ -67,6 +67,49 @@ function requireString(value, name) {
   return value;
 }
 
+function normalizeSkipList(value) {
+  if (!Array.isArray(value) || value.length === 0) {
+    throw usageError('--skip 至少需要指定一个受管条目 ID');
+  }
+  const seen = new Set();
+  const normalized = [];
+  for (const item of value) {
+    if (typeof item !== 'string') {
+      throw usageError('--skip 条目 ID 必须是字符串');
+    }
+    const trimmed = item.trim();
+    if (trimmed.length === 0 || trimmed.startsWith('-')) {
+      throw usageError(`--skip 包含非法条目: ${item}`);
+    }
+    if (!seen.has(trimmed)) {
+      seen.add(trimmed);
+      normalized.push(trimmed);
+    }
+  }
+  return normalized;
+}
+
+function buildManagedEntries({ platform, homeDir, repoRoot, mode, target, creatorFrameworkPath }) {
+  const includeCodex = target === 'all' || target === 'codex';
+  const includeAntigravity = target === 'all' || target === 'antigravity';
+  const entries = [
+    ...buildSharedEntries({
+      platform,
+      homeDir,
+      repoRoot,
+      mode,
+      creatorFrameworkPath: mode === 'restore' ? creatorFrameworkPath : undefined,
+    }),
+  ];
+  if (includeCodex) {
+    entries.push(...buildCodexEntries({ platform, homeDir, repoRoot, mode }));
+  }
+  if (includeAntigravity) {
+    entries.push(...buildAntigravityEntries({ platform, homeDir, repoRoot, mode }));
+  }
+  return entries;
+}
+
 function normalizeWindowsAbsolutePath(value, name) {
   const isDriveAbsolute = /^[A-Za-z]:[\\/]/.test(value);
   const isUnc = /^(?:\\\\|\/\/)[^\\/]+[\\/][^\\/]+/.test(value);
@@ -135,6 +178,7 @@ function validateInstallArgs(args) {
   if (args.mode === 'status') {
     if (args.dryRun) throw usageError('--status 不能与 --dry-run 同时使用');
     if (args.noOverwrite) throw usageError('--status 不能与 --no-overwrite 同时使用');
+    if (args.skip !== undefined) throw usageError('--status 不能与 --skip 同时使用');
     if (args.creatorFrameworkPath !== undefined) {
       throw usageError('--status 不能与 --creatorframework-path 同时使用');
     }
@@ -142,6 +186,7 @@ function validateInstallArgs(args) {
   if (args.mode === 'doctor') {
     if (args.dryRun) throw usageError('--doctor 不能与 --dry-run 同时使用');
     if (args.noOverwrite) throw usageError('--doctor 不能与 --no-overwrite 同时使用');
+    if (args.skip !== undefined) throw usageError('--doctor 不能与 --skip 同时使用');
     if (args.creatorFrameworkPath !== undefined) {
       throw usageError('--doctor 不能与 --creatorframework-path 同时使用');
     }
@@ -153,7 +198,11 @@ function validateInstallArgs(args) {
     throw usageError('--node-bin / --bun-bin 不能与 --target codex 同时使用');
   }
 
-  return { ...args, target };
+  const normalized = { ...args, target };
+  if (args.skip !== undefined) {
+    normalized.skip = normalizeSkipList(args.skip);
+  }
+  return normalized;
 }
 
 export function validateInstallContext({ platform, homeDir, repoRoot, args }) {
@@ -176,6 +225,26 @@ export function validateInstallContext({ platform, homeDir, repoRoot, args }) {
       ? normalizeAbsolutePath(platform, normalizedArgs.bunBin, '--bun-bin')
       : undefined;
 
+  const entries =
+    normalizedArgs.mode !== 'doctor'
+      ? buildManagedEntries({
+          platform,
+          homeDir: normalizedHome,
+          repoRoot,
+          mode: normalizedArgs.mode,
+          target: normalizedArgs.target,
+          creatorFrameworkPath: normalizedCreatorFrameworkRoot,
+        })
+      : [];
+
+  if (normalizedArgs.skip !== undefined) {
+    const validIds = new Set(entries.map((entry) => entry.id));
+    const invalidIds = normalizedArgs.skip.filter((id) => !validIds.has(id));
+    if (invalidIds.length > 0) {
+      throw usageError(`--skip 包含未知或不适用于当前模式/目标的条目: ${invalidIds.join(', ')}`);
+    }
+  }
+
   return {
     platform,
     args: normalizedArgs,
@@ -184,6 +253,7 @@ export function validateInstallContext({ platform, homeDir, repoRoot, args }) {
     normalizedCreatorFrameworkRoot,
     normalizedNodeBin,
     normalizedBunBin,
+    entries,
   };
 }
 
@@ -647,6 +717,16 @@ export function parseCliArgs(argv) {
         seen.add(arg);
         args.noOverwrite = true;
         break;
+      case '--skip': {
+        const value = readOptionValue(index, '--skip');
+        const parts = value.split(',').map((item) => item.trim());
+        if (parts.some((item) => item.length === 0 || item.startsWith('-'))) {
+          throw usageError(`--skip 包含非法条目: ${value}`);
+        }
+        args.skip = args.skip ? [...args.skip, ...parts] : parts;
+        index += 1;
+        break;
+      }
       case '--creatorframework-path': {
         seen.add(arg);
         args.creatorFrameworkPath = readOptionValue(index, '--creatorframework-path');
@@ -670,8 +750,7 @@ export function parseCliArgs(argv) {
     }
   }
 
-  validateInstallArgs(args);
-  return args;
+  return validateInstallArgs(args);
 }
 
 export function buildInstallIntent({ platform, homeDir, repoRoot, args, runtimeBins = {} }) {
@@ -684,7 +763,6 @@ export function buildInstallIntent({ platform, homeDir, repoRoot, args, runtimeB
   const sharedSkillsDir = joinTargetPath(platform, ctx.normalizedHome, '.agents', 'skills');
   const sourceRoot = joinTargetPath(platform, repoRoot, 'codex');
 
-  const includeCodex = ctx.args.target === 'all' || ctx.args.target === 'codex';
   const includeAntigravity = ctx.args.target === 'all' || ctx.args.target === 'antigravity';
 
   const defaultNodeBin =
@@ -699,23 +777,7 @@ export function buildInstallIntent({ platform, homeDir, repoRoot, args, runtimeB
   const effectiveNodeBin = ctx.normalizedNodeBin ?? runtimeBins.nodeBin ?? defaultNodeBin;
   const effectiveBunBin = ctx.normalizedBunBin ?? runtimeBins.bunBin ?? defaultBunBin;
 
-  const entries = [
-    ...buildSharedEntries({
-      platform,
-      homeDir: ctx.normalizedHome,
-      repoRoot,
-      mode: ctx.args.mode,
-      creatorFrameworkPath: ctx.args.mode === 'restore' ? ctx.normalizedCreatorFrameworkRoot : undefined,
-    }),
-  ];
-
-  if (includeCodex) {
-    entries.push(...buildCodexEntries({ platform, homeDir: ctx.normalizedHome, repoRoot, mode: ctx.args.mode }));
-  }
-
-  if (includeAntigravity) {
-    entries.push(...buildAntigravityEntries({ platform, homeDir: ctx.normalizedHome, repoRoot, mode: ctx.args.mode }));
-  }
+  const entries = ctx.entries;
 
   const diagnosticEntries = includeAntigravity
     ? buildAntigravityDiagnosticEntries({ platform, homeDir: ctx.normalizedHome, repoRoot })
@@ -736,6 +798,7 @@ export function buildInstallIntent({ platform, homeDir, repoRoot, args, runtimeB
     target: ctx.args.target,
     dryRun: ctx.args.dryRun,
     noOverwrite: ctx.args.noOverwrite,
+    skipIds: Object.freeze(ctx.args.skip ? [...ctx.args.skip] : []),
     repoRoot,
     homeDir: normalizedHomePosix,
     codexHome,
@@ -763,8 +826,23 @@ export function resolveFilePlan(intent, fileState = {}) {
   const timestamp = formatBackupTimestamp(fileState?.timestamp);
   const reservedBackups = new Set();
   const hasSourcesMap = fileState?.sources !== undefined;
+  const skipSet = new Set(intent.skipIds ?? []);
 
   for (const entry of intent.entries) {
+    if (skipSet.has(entry.id)) {
+      const action = {
+        type: 'skip',
+        target: entry.target,
+        reason: 'skipped-by-flag',
+        note: entry.id,
+      };
+      if (entry.source !== null && entry.source !== undefined) {
+        action.source = entry.source;
+      }
+      plan.push(action);
+      continue;
+    }
+
     const targetRecord = getPathRecord(fileState?.paths, entry.target);
     const targetExists = Boolean(targetRecord?.exists);
 
@@ -928,7 +1006,14 @@ export function resolveFilePlan(intent, fileState = {}) {
 
   // 5. Antigravity 遗留软链清理（Spec 6）
   if (intent.mode === 'restore' && intent.legacySkillsDir && fileState?.legacySymlinks && fileState.legacySymlinks.kind !== 'missing') {
-    if (intent.noOverwrite) {
+    if (skipSet.has('antigravity:skills.json')) {
+      plan.push({
+        type: 'skip',
+        target: intent.legacySkillsDir,
+        reason: 'skipped-by-flag',
+        note: '已跳过 antigravity:skills.json，遗留 codex-migrated/skills/ 未清理，请确认 ~/.gemini/config/skills.json 状态',
+      });
+    } else if (intent.noOverwrite) {
       plan.push({
         type: 'skip',
         target: intent.legacySkillsDir,

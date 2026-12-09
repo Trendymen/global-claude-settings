@@ -63,6 +63,7 @@ test('parseCliArgs 支持 --doctor 与 --json，并拦截全部互斥参数组�
   for (const invalid of [
     ['--doctor', '--dry-run'],
     ['--doctor', '--no-overwrite'],
+    ['--doctor', '--skip', 'codex:config.toml'],
     ['--doctor', '--status'],
     ['--doctor', '--pull-from-home'],
     ['--doctor', '--node-bin', '/opt/node'],
