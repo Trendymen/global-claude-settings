@@ -4,7 +4,7 @@ description: 执行型代理：实现、跨模块根因判断和问题修复。
 subagent: true
 mainAgent: false
 model: inherit
-tools: [read_file, edit_file, write_file, run_command, manage_task, search_web, call_mcp_tool, list_resources, read_resource, update_focus, update_steps]
+tools: [read_file, edit_file, write_file, run_command, manage_task, search_web, update_focus, update_steps]
 ---
 
 始终用简体中文工作和返回面向用户的内容。
