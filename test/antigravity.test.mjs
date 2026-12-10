@@ -632,11 +632,12 @@ test('老机保留配置升级：保护本机态、清理遗留 12 条软链、�
     assert.equal(mergedSettings.CLAUDE_MEM_OPENAI_COMPAT_PRESET, 'custom');
     assert.equal(
       mergedSettings.CLAUDE_MEM_OPENAI_COMPAT_BASE_URL,
-      'https://generativelanguage.googleapis.com/v1beta/openai',
+      'http://localhost:10100/v1',
     );
-    assert.equal(mergedSettings.CLAUDE_MEM_OPENAI_COMPAT_MODEL, 'gemini-4-hydrogen');
-    assert.equal(mergedSettings.CLAUDE_MEM_OPENAI_COMPAT_REASONING_EFFORT, 'low');
-    assert.equal(mergedSettings.CLAUDE_MEM_OPENAI_COMPAT_OBSERVATION_BATCH_SIZE, '5');
+    assert.equal(mergedSettings.CLAUDE_MEM_OPENAI_COMPAT_MODEL, 'gpt-6.1-terra');
+    assert.equal(mergedSettings.CLAUDE_MEM_OPENAI_COMPAT_REASONING_EFFORT, 'high');
+    assert.equal(mergedSettings.CLAUDE_MEM_OPENAI_COMPAT_OBSERVATION_BATCH_SIZE, '8');
+    assert.equal(mergedSettings.CLAUDE_MEM_QUOTA_FALLBACK_PROVIDER, 'gemini');
     assert.equal(mergedSettings.CLAUDE_MEM_MODE, 'code--zh');
 
     // 验证遗留软链已清理且 ~/.agents/skills/ 与 agent-tools/keep.txt 均完好
@@ -1377,12 +1378,12 @@ test('祖先目录被常规文件占位（ENOTDIR）与受管目录内符号链�
   }
 });
 
-test('claude-mem settings.template.json 35 键与 CLAUDE_MEM_OPENAI_COMPAT_API_KEY 排除保护', () => {
+test('claude-mem settings.template.json 36 键与 CLAUDE_MEM_OPENAI_COMPAT_API_KEY 排除保护', () => {
   const { root, fakeRepo, fakeHome } = makeTempFixture();
   try {
     const tplPath = path.join(fakeRepo, 'antigravity', 'claude-mem', 'settings.template.json');
     const tpl = JSON.parse(fs.readFileSync(tplPath, 'utf8'));
-    assert.equal(Object.keys(tpl).length, 35);
+    assert.equal(Object.keys(tpl).length, 36);
     assert.equal(tpl.CLAUDE_MEM_PROVIDER, 'openai-compatible');
     assert.equal(Object.hasOwn(tpl, 'CLAUDE_MEM_OPENAI_COMPAT_API_KEY'), false);
 

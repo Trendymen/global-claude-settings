@@ -560,21 +560,22 @@ test('Target Adapter 模板白名单与声明精确对齐且不含敏感/设备 
   assert.equal(MANAGED_ANTIGRAVITY_CONFIG_PATHS.length, 15);
   assert.deepEqual(templatePaths, declaredPaths);
 
-  // 2. settings.template.json ↔ CLAUDE_MEM_MANAGED_KEYS (35 项)，零敏感/UUID/项目映射键
+  // 2. settings.template.json ↔ CLAUDE_MEM_MANAGED_KEYS (36 项)，零敏感/UUID/项目映射键
   const settingsTemplate = loadJson('antigravity/claude-mem/settings.template.json');
   const templateKeys = Object.keys(settingsTemplate).sort();
   const declaredKeys = [...CLAUDE_MEM_MANAGED_KEYS].sort();
-  assert.equal(CLAUDE_MEM_MANAGED_KEYS.length, 35);
+  assert.equal(CLAUDE_MEM_MANAGED_KEYS.length, 36);
   assert.deepEqual(templateKeys, declaredKeys);
   assert.equal(settingsTemplate.CLAUDE_MEM_PROVIDER, 'openai-compatible');
   assert.equal(settingsTemplate.CLAUDE_MEM_OPENAI_COMPAT_PRESET, 'custom');
   assert.equal(
     settingsTemplate.CLAUDE_MEM_OPENAI_COMPAT_BASE_URL,
-    'https://generativelanguage.googleapis.com/v1beta/openai',
+    'http://localhost:10100/v1',
   );
-  assert.equal(settingsTemplate.CLAUDE_MEM_OPENAI_COMPAT_MODEL, 'gemini-4-hydrogen');
-  assert.equal(settingsTemplate.CLAUDE_MEM_OPENAI_COMPAT_REASONING_EFFORT, 'low');
-  assert.equal(settingsTemplate.CLAUDE_MEM_OPENAI_COMPAT_OBSERVATION_BATCH_SIZE, '5');
+  assert.equal(settingsTemplate.CLAUDE_MEM_OPENAI_COMPAT_MODEL, 'gpt-6.1-terra');
+  assert.equal(settingsTemplate.CLAUDE_MEM_OPENAI_COMPAT_REASONING_EFFORT, 'high');
+  assert.equal(settingsTemplate.CLAUDE_MEM_OPENAI_COMPAT_OBSERVATION_BATCH_SIZE, '8');
+  assert.equal(settingsTemplate.CLAUDE_MEM_QUOTA_FALLBACK_PROVIDER, 'gemini');
   assert.equal(settingsTemplate.CLAUDE_MEM_GEMINI_MODEL, 'gemini-flash-latest');
   assert.equal(settingsTemplate.CLAUDE_MEM_GEMINI_RATE_LIMITING_ENABLED, 'true');
   assert.equal(CLAUDE_MEM_EXCLUDED_KEYS.includes('CLAUDE_MEM_OPENAI_COMPAT_API_KEY'), true);

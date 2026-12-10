@@ -29,7 +29,7 @@
 | `antigravity/claude-mem/workspaces/general/.claude-mem-project` | 自动回拉 | 原样恢复 | 脚本自动 |
 | `antigravity/skills.json` | **刻意不覆盖** | 幂等确保 `entries` 含 `<homeDir>/.agents/skills` | 模板固定，非必要不动 |
 | `antigravity/config.template.json` | **刻意不覆盖**，仅输出只读漂移键名 | 仅合并 15 个白名单叶路径 | 人工/AI 逐键判定 |
-| `antigravity/claude-mem/settings.template.json` | **刻意不覆盖**，仅输出只读漂移键名（不回拉也不误报 `CLAUDE_MEM_PROJECT_ENVIRONMENTS`） | 仅合并 35 个白名单行为键，并对 `CLAUDE_MEM_PROJECT_ENVIRONMENTS` 按项幂等补全内置 `general` 条目 | 人工/AI 逐键判定 |
+| `antigravity/claude-mem/settings.template.json` | **刻意不覆盖**，仅输出只读漂移键名（不回拉也不误报 `CLAUDE_MEM_PROJECT_ENVIRONMENTS`） | 仅合并 36 个白名单行为键，并对 `CLAUDE_MEM_PROJECT_ENVIRONMENTS` 按项幂等补全内置 `general` 条目 | 人工/AI 逐键判定 |
 
 ## 手工审阅模板的判定边界
 

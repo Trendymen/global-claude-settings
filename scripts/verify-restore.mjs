@@ -375,9 +375,9 @@ function verifyAntigravity(cfg) {
     assert.deepEqual(actual.value, expectedVal, `config.json 受管键 ${segments.join('.')} 与模板不符`);
   }
 
-  // 5. 校验 ~/.claude-mem/settings.json 全部 35 个受管键
+  // 5. 校验 ~/.claude-mem/settings.json 全部 36 个受管键
   const settingsEntries = Object.entries(settingsTemplate);
-  assert.equal(settingsEntries.length, 35, 'settings.template.json 受管键应为 35 项');
+  assert.equal(settingsEntries.length, 36, 'settings.template.json 受管键应为 36 项');
   for (const [key, expectedVal] of settingsEntries) {
     assert.equal(Object.hasOwn(liveSettings, key), true, `claude-mem/settings.json 缺少受管键 ${key}`);
     assert.deepEqual(liveSettings[key], expectedVal, `claude-mem/settings.json 受管键 ${key} 与模板不符`);
