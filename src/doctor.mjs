@@ -30,13 +30,21 @@ function getPathApi(platform) {
   return platform === 'win32' ? path.win32 : path.posix;
 }
 
-function resolveApiKeyName(provider) {
-  if (typeof provider !== 'string') return DEFAULT_CLAUDE_MEM_API_KEY_NAME;
+function resolveKnownApiKeyName(provider) {
+  if (typeof provider !== 'string') return null;
   const normalized = provider.trim().toLowerCase();
-  if (!normalized) return DEFAULT_CLAUDE_MEM_API_KEY_NAME;
+  if (!normalized || normalized === 'none' || normalized === 'off' || normalized === 'false') return null;
   return Object.hasOwn(CLAUDE_MEM_PROVIDER_API_KEY_MAP, normalized)
     ? CLAUDE_MEM_PROVIDER_API_KEY_MAP[normalized]
-    : DEFAULT_CLAUDE_MEM_API_KEY_NAME;
+    : null;
+}
+
+function resolveApiKeyName(provider) {
+  return resolveKnownApiKeyName(provider) ?? DEFAULT_CLAUDE_MEM_API_KEY_NAME;
+}
+
+function hasNonEmptyStringKey(obj, key) {
+  return Object.hasOwn(obj, key) && typeof obj[key] === 'string' && obj[key].trim().length > 0;
 }
 
 export function splitCommandTokens(commandStr) {
@@ -603,17 +611,43 @@ export async function runDoctor({
     if (settingsRes?.status === 'ok') {
       const cfg = settingsRes.data;
       const apiKeyName = resolveApiKeyName(cfg.CLAUDE_MEM_PROVIDER);
-      const configured =
-        Object.hasOwn(cfg, apiKeyName) && typeof cfg[apiKeyName] === 'string' && cfg[apiKeyName].trim().length > 0;
-      if (configured) {
-        addCheck('antigravity:claude-mem-apikey', 'antigravity', 'ok', `${apiKeyName} 已配置（仅校验非空，不回显值）`);
-      } else {
+      const configured = hasNonEmptyStringKey(cfg, apiKeyName);
+      const fallbackProvider =
+        typeof cfg.CLAUDE_MEM_QUOTA_FALLBACK_PROVIDER === 'string'
+          ? cfg.CLAUDE_MEM_QUOTA_FALLBACK_PROVIDER.trim().toLowerCase()
+          : '';
+      const fallbackKeyName = resolveKnownApiKeyName(fallbackProvider);
+      const hasDistinctFallback = Boolean(fallbackKeyName && fallbackKeyName !== apiKeyName);
+      const fallbackConfigured = hasDistinctFallback ? hasNonEmptyStringKey(cfg, fallbackKeyName) : true;
+
+      if (configured && fallbackConfigured) {
+        const detail = hasDistinctFallback
+          ? `${apiKeyName} 与配额回退通道 (${fallbackProvider}) ${fallbackKeyName} 均已配置（仅校验非空，不回显值）`
+          : `${apiKeyName} 已配置（仅校验非空，不回显值）`;
+        addCheck('antigravity:claude-mem-apikey', 'antigravity', 'ok', detail);
+      } else if (!configured && hasDistinctFallback && !fallbackConfigured) {
+        addCheck(
+          'antigravity:claude-mem-apikey',
+          'antigravity',
+          'warn',
+          `~/.claude-mem/settings.json 尚未配置主通道 ${apiKeyName} 与配额回退通道 (${fallbackProvider}) ${fallbackKeyName}`,
+          `请手工在 ~/.claude-mem/settings.json 填入 ${apiKeyName}，并按需补全回退通道 ${fallbackKeyName}。`,
+        );
+      } else if (!configured) {
         addCheck(
           'antigravity:claude-mem-apikey',
           'antigravity',
           'warn',
           `~/.claude-mem/settings.json 尚未配置 ${apiKeyName}`,
           `请手工在 ~/.claude-mem/settings.json 填入 ${apiKeyName}。`,
+        );
+      } else {
+        addCheck(
+          'antigravity:claude-mem-apikey',
+          'antigravity',
+          'warn',
+          `主通道 ${apiKeyName} 已配置，但配额回退通道 (${fallbackProvider}) 尚未配置 ${fallbackKeyName}`,
+          `请手工在 ~/.claude-mem/settings.json 填入 ${fallbackKeyName}，或将 CLAUDE_MEM_QUOTA_FALLBACK_PROVIDER 设为空以关闭回退。`,
         );
       }
 

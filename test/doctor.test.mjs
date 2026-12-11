@@ -95,6 +95,7 @@ test('runCliAsync --doctor 在健康环境下全绿通过，实测回环 TCP 探
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'doctor-healthy-'));
   const server = await startLoopbackServer();
   const secretValue = 'sk-super-secret-never-echo-987654';
+  const fallbackSecret = 'gemini-super-secret-never-echo-123456';
   try {
     const homeDir = path.join(tmp, 'home');
     const cfRoot = path.join(tmp, 'CreatorFramework');
@@ -113,7 +114,7 @@ test('runCliAsync --doctor 在健康环境下全绿通过，实测回环 TCP 探
       io: makeIo(),
     });
 
-    // 补齐 11 个外部 skills 目录、thedotmack 脚本、API Key 与实际监听端口、健康 sidecar 状态
+    // 补齐 11 个外部 skills 目录、thedotmack 脚本、主/回退 API Key 与实际监听端口、健康 sidecar 状态
     const extManifest = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'shared', 'external-skills.json'), 'utf8'));
     for (const group of extManifest.sources) {
       for (const skill of group.skills) {
@@ -128,6 +129,7 @@ test('runCliAsync --doctor 在健康环境下全绿通过，实测回环 TCP 探
     const settingsPath = path.join(homeDir, '.claude-mem', 'settings.json');
     const settingsObj = JSON.parse(fs.readFileSync(settingsPath, 'utf8'));
     settingsObj.CLAUDE_MEM_OPENAI_COMPAT_API_KEY = secretValue;
+    settingsObj.CLAUDE_MEM_GEMINI_API_KEY = fallbackSecret;
     settingsObj.CLAUDE_MEM_WORKER_HOST = '127.0.0.1';
     settingsObj.CLAUDE_MEM_WORKER_PORT = String(server.port);
     fs.writeFileSync(settingsPath, JSON.stringify(settingsObj, null, 2));
@@ -150,6 +152,7 @@ test('runCliAsync --doctor 在健康环境下全绿通过，实测回环 TCP 探
     assert.equal(exitCode, 0, textIo.lines.join('\n'));
     const fullText = [...textIo.lines, ...textIo.errors].join('\n');
     assert.doesNotMatch(fullText, new RegExp(secretValue));
+    assert.doesNotMatch(fullText, new RegExp(fallbackSecret));
     assert.match(fullText, /汇总: ok=\d+, warn=0, error=0/);
 
     const jsonIo = makeIo();
@@ -163,6 +166,7 @@ test('runCliAsync --doctor 在健康环境下全绿通过，实测回环 TCP 探
     assert.equal(jsonCode, 0);
     const jsonOut = jsonIo.lines.join('\n');
     assert.doesNotMatch(jsonOut, new RegExp(secretValue));
+    assert.doesNotMatch(jsonOut, new RegExp(fallbackSecret));
     const parsed = JSON.parse(jsonOut);
     assert.equal(parsed.ok, true);
     assert.equal(parsed.summary.error, 0);
@@ -272,6 +276,59 @@ test('runDoctor 严格只读且 --target codex 不触发 Antigravity 检查与�
       false,
       '--target codex 不得包含 antigravity 检查项',
     );
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('runDoctor 校验 CLAUDE_MEM_QUOTA_FALLBACK_PROVIDER 配额回退密钥就绪态且支持关闭回退', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'doctor-fallback-key-'));
+  try {
+    const homeDir = path.join(tmp, 'home');
+    const settingsDir = path.join(homeDir, '.claude-mem');
+    fs.mkdirSync(settingsDir, { recursive: true });
+    const settingsPath = path.join(settingsDir, 'settings.json');
+
+    // 1. 主通道已配，但配额回退通道 gemini 缺密钥 -> warn
+    fs.writeFileSync(
+      settingsPath,
+      JSON.stringify({
+        CLAUDE_MEM_PROVIDER: 'openai-compatible',
+        CLAUDE_MEM_OPENAI_COMPAT_API_KEY: 'fake-primary-key',
+        CLAUDE_MEM_QUOTA_FALLBACK_PROVIDER: 'gemini',
+      }),
+    );
+    const missingFallback = await runDoctor({
+      platform: HOST,
+      homeDir,
+      repoRoot: REPO_ROOT,
+      target: 'antigravity',
+      probeWorker: async () => ({ reachable: true, reason: 'ok' }),
+    });
+    const missingItem = missingFallback.checks.find((c) => c.id === 'antigravity:claude-mem-apikey');
+    assert.equal(missingItem?.status, 'warn');
+    assert.match(missingItem?.message ?? '', /CLAUDE_MEM_GEMINI_API_KEY/);
+
+    // 2. 明确关闭回退通道（空串或 none）且主通道已配 -> ok
+    for (const disabledVal of ['', 'none']) {
+      fs.writeFileSync(
+        settingsPath,
+        JSON.stringify({
+          CLAUDE_MEM_PROVIDER: 'openai-compatible',
+          CLAUDE_MEM_OPENAI_COMPAT_API_KEY: 'fake-primary-key',
+          CLAUDE_MEM_QUOTA_FALLBACK_PROVIDER: disabledVal,
+        }),
+      );
+      const disabledRes = await runDoctor({
+        platform: HOST,
+        homeDir,
+        repoRoot: REPO_ROOT,
+        target: 'antigravity',
+        probeWorker: async () => ({ reachable: true, reason: 'ok' }),
+      });
+      const okItem = disabledRes.checks.find((c) => c.id === 'antigravity:claude-mem-apikey');
+      assert.equal(okItem?.status, 'ok', `关闭回退 (${disabledVal}) 时不应误告警`);
+    }
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

@@ -53,7 +53,7 @@ function readTailLines(filePath, maxBytes) {
   let fd = null;
   try {
     const stat = statSync(filePath);
-    if (!stat.isFile() || stat.size <= 0) return [];
+    if (!stat.isFile() || stat.size <= 0) return { lines: [], truncated: false };
     const readSize = Math.min(stat.size, maxBytes);
     const startOffset = stat.size - readSize;
     const buf = Buffer.allocUnsafe(readSize);
@@ -62,12 +62,12 @@ function readTailLines(filePath, maxBytes) {
     let slice = buf.subarray(0, bytesRead);
     if (startOffset > 0) {
       const firstNewline = slice.indexOf(0x0a);
-      if (firstNewline === -1) return null;
+      if (firstNewline === -1) return { lines: null, truncated: true };
       slice = slice.subarray(firstNewline + 1);
     }
-    return slice.toString('utf8').split(/\r?\n/);
+    return { lines: slice.toString('utf8').split(/\r?\n/), truncated: startOffset > 0 };
   } catch {
-    return [];
+    return { lines: [], truncated: false };
   } finally {
     if (fd !== null) {
       try {
@@ -89,7 +89,7 @@ export function readLatestPlannerResponse(transcriptPath) {
   if (!trimmed) return null;
 
   for (const windowBytes of TAIL_WINDOW_BYTES) {
-    const lines = readTailLines(trimmed, windowBytes);
+    const { lines, truncated } = readTailLines(trimmed, windowBytes);
     if (lines === null) continue;
 
     for (let i = lines.length - 1; i >= 0; i--) {
@@ -112,6 +112,9 @@ export function readLatestPlannerResponse(transcriptPath) {
       // 遇到用户输入或工具执行结果，说明末步不是纯文本收尾
       return null;
     }
+
+    // 窗口从文件中间切入且只看到被忽略的系统事件时，扩大窗口继续查找
+    if (truncated) continue;
     return null;
   }
 
