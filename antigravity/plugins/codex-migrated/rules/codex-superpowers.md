@@ -55,7 +55,7 @@ trigger: always_on
 
 - 当 skill 要求在 inline execution、subagent-driven 等执行方式之间让用户选择时，在普通可见回复中说明各方式差异后，统一通过 `ask_question` 弹出选项供用户点选并等待明确选择，不得自行决定。说明差异时按 `codex-core.md`「代码审查门禁」如实写明：`Inline Execution` 仅改为由主代理直接实现，L1/L2/L3 Task 仍逐 Task 独立审查，不照搬 `writing-plans` 中“直到最后才独立审查”的文案。
 - “未获 subagent 授权”只表示不得直接调用 `invoke_subagent`，不表示用户已经授权 inline execution，也不得据此自动退化为当前线程执行。
-- 用户回复“继续”只表示通过当前正在等待的 review gate；除非同一条消息明确指定执行方式，否则不能把“继续”解释为选择 inline。需要选择时按「用户提问」规则通过 `ask_question` 发起选择并等待明确答复。“能合理假设就继续推进”不适用于 skill 明确要求的执行方式选择。
+- 用户回复“继续”只表示通过当前正在等待的 review gate；除非同一条消息明确指定执行方式，否则不能把“继续”解释为选择 inline。需要选择时直接调用 `ask_question` 并等待明确答复。“能合理假设就继续推进”不适用于 skill 明确要求的执行方式选择。
 
 ## Visual Companion 与用户可见输出
 
@@ -69,13 +69,6 @@ trigger: always_on
 - 对 skill 中明确写有 checklist、step-by-step 或 “You MUST create a task for each” 的多步骤流程，使用 Artifact（如任务清单文档）或在可见回复中建立并持续更新清单。
 - 清单一次只保留一个 `in_progress`，完成一项及时更新，不要只在最后批量标记。
 - 不适用的步骤在说明里写清跳过原因。
-
-## 用户提问
-
-- 需要用户做多选项选择时（包括需求澄清、方案取舍、偏好选择，以及 `writing-plans` 等 skill 里的执行方式选择），一律使用 Antigravity 原生 `ask_question` 工具弹出选项供点选（把推荐项放第一位并标注 `(Recommended)`），即使原 skill 模板为纯文本；方案要点或差异说明仍先写在普通可见回复中。
-- 仅简单的是非题或路径/URL/数字等开放问题直接用普通文本简短提问；不因 skill 模板为纯文本就退回纯文本多选，也不在普通文本里模拟多选按钮。
-- 提问发出后，需要明确答案或批准的步骤必须等待用户答复，不能把预选选项或未明确同意当作批准。
-- 问题保持简短、自包含，默认一次聚焦核心问题；能根据现有信息合理决定的低风险事项直接推进，不额外打扰。
 
 ## Brainstorming 多方案规则
 

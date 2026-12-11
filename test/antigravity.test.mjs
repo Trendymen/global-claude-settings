@@ -634,8 +634,8 @@ test('老机保留配置升级：保护本机态、清理遗留 12 条软链、�
       mergedSettings.CLAUDE_MEM_OPENAI_COMPAT_BASE_URL,
       'http://localhost:10100/v1',
     );
-    assert.equal(mergedSettings.CLAUDE_MEM_OPENAI_COMPAT_MODEL, 'gpt-6.1-terra');
-    assert.equal(mergedSettings.CLAUDE_MEM_OPENAI_COMPAT_REASONING_EFFORT, 'high');
+    assert.equal(mergedSettings.CLAUDE_MEM_OPENAI_COMPAT_MODEL, 'gpt-6.2-sol');
+    assert.equal(mergedSettings.CLAUDE_MEM_OPENAI_COMPAT_REASONING_EFFORT, 'medium');
     assert.equal(mergedSettings.CLAUDE_MEM_OPENAI_COMPAT_OBSERVATION_BATCH_SIZE, '8');
     assert.equal(mergedSettings.CLAUDE_MEM_QUOTA_FALLBACK_PROVIDER, 'gemini');
     assert.equal(mergedSettings.CLAUDE_MEM_MODE, 'code--zh');

@@ -9,7 +9,7 @@
 ```javascript
 (() => {
     const cache = process.mainModule.require('node:module')._cache;
-    const module = Object.values(cache).find(item => item.filename?.endsWith('/builtin/server/dist/plugin.ccc'));
+    const module = Object.values(cache).find(item => item.filename?.replace(/\\/g, '/').endsWith('/builtin/server/dist/plugin.ccc'));
     const route = module?.exports?.getArray?.find(item => new RegExp(item.regexp).test('/scripting/polyfills/bundle.js'));
     return route ? { plugin: route.name, url: route.url, handler: String(route.handle) } : null;
 })()

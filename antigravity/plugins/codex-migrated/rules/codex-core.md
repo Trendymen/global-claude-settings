@@ -15,6 +15,11 @@ trigger: always_on
 - 仅代码标识符、文件路径、命令和专有名词可保留英文。
 - **严禁语言漂移**：不得因工具名、参数或工具示例为英文，就在进度播报、步骤标题或任务摘要中切换为英文（例如禁止输出 `I have finished...`、`Next, I will...`）。除非用户当前明确要求使用其他语言。
 
+## 选项提问（硬约束）
+
+- 需要用户从多个方案、执行方式或选项中抉择时，正文写完差异要点后直接调用 `ask_question` 收尾（推荐项置顶加 `(Recommended)`），不要在正文末尾手写“选哪个 / 按哪套推进？”这类文本问句结束本轮（由 `codex-migrated-stop-guard` Hook 兜底拦截）。
+- 简单是非题或开放输入（路径、URL、数字）直接文本提问；需要明确批准或选择时必须等用户答复，不把预选项或默认推荐当批准。
+
 ## 说人话（shuorenhua）约束
 
 - AI 新写或修改 README、技术说明、Spec/Plan、issue/PR/release 文案、代码注释与 docstring 时，必须遵循用户级 `shuorenhua` skill（`{{HOME}}/.agents/skills/shuorenhua/SKILL.md`）做 `minimal` 自查：删模板腔、无源权威铺垫、渲染词堆砌和空洞收尾，同时保留事实、条件、术语与责任主体。

@@ -572,8 +572,8 @@ test('Target Adapter 模板白名单与声明精确对齐且不含敏感/设备 
     settingsTemplate.CLAUDE_MEM_OPENAI_COMPAT_BASE_URL,
     'http://localhost:10100/v1',
   );
-  assert.equal(settingsTemplate.CLAUDE_MEM_OPENAI_COMPAT_MODEL, 'gpt-6.1-terra');
-  assert.equal(settingsTemplate.CLAUDE_MEM_OPENAI_COMPAT_REASONING_EFFORT, 'high');
+  assert.equal(settingsTemplate.CLAUDE_MEM_OPENAI_COMPAT_MODEL, 'gpt-6.2-sol');
+  assert.equal(settingsTemplate.CLAUDE_MEM_OPENAI_COMPAT_REASONING_EFFORT, 'medium');
   assert.equal(settingsTemplate.CLAUDE_MEM_OPENAI_COMPAT_OBSERVATION_BATCH_SIZE, '8');
   assert.equal(settingsTemplate.CLAUDE_MEM_QUOTA_FALLBACK_PROVIDER, 'gemini');
   assert.equal(settingsTemplate.CLAUDE_MEM_GEMINI_MODEL, 'gemini-flash-latest');

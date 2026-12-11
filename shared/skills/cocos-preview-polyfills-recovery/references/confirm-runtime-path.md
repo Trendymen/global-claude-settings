@@ -2,7 +2,7 @@
 
 `candidate` 来自时间相关的项目日志。写入前用 Creator 主进程的 `fs.promises.open()` 打开应用包中同一条目，读取错误对象的 `path`。该调用走当前进程的 ASAR 缓存，得到的路径与安装包位置、其他请求的缺失文件都可区分。先用 `cocos-editor-devtools` 技能核对进程。如果版本或请求行为有差别，先核对 `preview` 路由实际发送的文件。 [Electron 31.3.1 ASAR 缓存实现](https://github.com/electron/electron/blob/v31.3.1/shell/common/asar/archive.cc)
 
-将此表达式传给 `creator-debug.mjs --main --expression`。复用已有 Inspector，或沿该技能的临时激活方式连接目标。
+将此表达式传给 `creator-debug.mjs --main --expression`。macOS 可复用已有 Inspector 或传 `--activate` 临时激活；Windows 不支持 `SIGUSR1` 热激活，需目标 `CocosCreator.exe` 启动时已携带 `--inspect` 参数。
 
 ```javascript
 (async () => {

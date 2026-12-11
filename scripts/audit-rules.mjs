@@ -64,7 +64,7 @@ const REQUIRED_PARITY_TOPICS = Object.freeze([
   { id: 'background-task', label: '长任务后台化规则', codexRe: /长任务后台化规则/, agRe: /长任务后台化规则/ },
   { id: 'doc-review', label: 'Superpowers Spec/Plan 审查门禁', codexRe: /Superpowers Spec \/ Plan 审查门禁/, agRe: /Superpowers Spec \/ Plan 审查门禁/ },
   { id: 'sdd-recovery', label: 'Architectural SDD 恢复材料', codexRe: /Architectural 任务的 SDD 恢复材料/, agRe: /Architectural 任务的 SDD 恢复材料/ },
-  { id: 'user-question', label: '用户提问规则', codexRe: /用户提问/, agRe: /用户提问/ },
+  { id: 'user-question', label: '用户提问规则', codexRe: /用户提问|选项提问/, agRe: /用户提问|选项提问/ },
   { id: 'brainstorming-multi', label: 'Brainstorming 多方案规则', codexRe: /Brainstorming 多方案规则/, agRe: /Brainstorming 多方案规则/ },
   { id: 'creatorframework', label: 'CreatorFramework 项目规则', codexRe: /CreatorFramework/, agRe: /CreatorFramework/ },
   { id: 'opencodex-relay', label: 'OpenCodex Relay 项目规则', codexRe: /OpenCodex Relay/, agRe: /OpenCodex Relay/ },

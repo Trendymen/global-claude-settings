@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { detectMissedAskQuestion, readLatestPlannerResponse } from './stop-guard.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const POST_TOOL_SCRIPT = path.join(__dirname, 'post-tool-tracker.mjs');
@@ -307,6 +308,205 @@ test('post-tool + stop-guard: 仅监听 edit_file/write_file，并支持 Subagen
       runHook(
         STOP_SCRIPT,
         { conversationId: 'conv-rereview-done', terminationReason: 'NO_TOOL_CALL', continuationActive: false },
+        env,
+      ),
+      {},
+    );
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('detectMissedAskQuestion: 精准命中纯文本多选提问，放行是非题、步骤清单、陈述收尾与代码块', () => {
+  const positives = [
+    [
+      '- **方案 A（推荐）**：静止态 3ms 预算内最多 4 张，滑动仍锁 1 张。',
+      '- **方案 B（最保守）**：全程仍锁每帧 1 张。',
+      '',
+      '改动完成后会做前后对比验证。你确认按哪套方案推进？',
+    ].join('\n'),
+    [
+      '可选执行方式：',
+      '- Inline Execution：当前会话直接实现，逐 Task 独立审查。',
+      '- Subagent-Driven：按 Task 派子代理执行。',
+      '你想用 Inline Execution 还是 Subagent-Driven 执行？',
+    ].join('\n'),
+    '方式一：只改规则；方式二：规则加 Hook 兜底。\n你倾向哪种方式？',
+    'A. 保留现状\nB. 直接重构\n你选A还是B？',
+    '- **A.** 方案一\n- **B.** 方案二\n选 A 还是 B？（推荐 A）',
+    'Option 1: Keep cache.\nOption 2: Clear cache.\nWhich option do you prefer?',
+  ];
+
+  for (const sample of positives) {
+    assert.equal(detectMissedAskQuestion(sample), true, `应命中漏弹 ask_question：\n${sample}`);
+  }
+
+  const negatives = [
+    // 是非题（哪怕前文提到过方案 A/B）
+    '我对比了方案 A 和方案 B，已按推荐的方案 A 整理好修改点。需要我直接开始改吗？',
+    // 普通步骤编号清单 + 确认
+    '接下来我会按这几步做：\n1. 修改规则文件\n2. 补充测试\n这样可以吗？',
+    // 开放输入问句（无多选项结构）
+    '请告诉我你想修改哪个文件，或者贴一下目标路径？',
+    // 前文设问 + 末尾陈述句（非提问收尾）
+    '为什么选方案 A 还是方案 B？因为方案 A 更稳。\n现在已经按方案 A 改完并验证通过。',
+    // 纯结论汇报无问句
+    '对比了方案 A 和方案 B，最终选定方案 A 并已完成提交。',
+    // 代码块和引用块里的多选与问句不误判
+    '```md\n方案 A / 方案 B\n你确认按哪套方案推进？\n```\n> 方案 A 还是方案 B？\n以上仅为日志示例。',
+    // 空内容
+    '',
+  ];
+
+  for (const sample of negatives) {
+    assert.equal(detectMissedAskQuestion(sample), false, `不应误报：\n${sample}`);
+  }
+});
+
+test('stop-guard: 漏弹 ask_question 触发一次 continue，支持同 step 去重、大文件尾部读取与文档待办优先', () => {
+  const tmp = mkdtempSync(path.join(tmpdir(), 'hook-stop-askq-'));
+  try {
+    const dataDir = path.join(tmp, 'data');
+    const repo = path.join(tmp, 'repo');
+    mkdirSync(repo, { recursive: true });
+    const env = { PLUGIN_DATA: dataDir, CREATOR_FRAMEWORK_ROOT: path.join(tmp, 'cf-none') };
+
+    const transcriptPath = path.join(tmp, 'transcript.jsonl');
+    const missedContent =
+      '方案 A（推荐）：规则提权 + Hook 兜底。\n方案 B：仅加强规则文案。\n你确认按哪套方案推进？';
+
+    // 构造超过 64KB 的历史日志（含中文多字节字符）测试尾部窗口读取
+    const filler = JSON.stringify({
+      step_index: 1,
+      type: 'GENERIC',
+      content: '历史日志填充内容'.repeat(4500),
+    });
+    const lines = [
+      filler,
+      JSON.stringify({ step_index: 109, type: 'USER_INPUT', content: '帮我分析' }),
+      JSON.stringify({ step_index: 110, type: 'PLANNER_RESPONSE', content: missedContent }),
+      JSON.stringify({ step_index: 111, type: 'SYSTEM_MESSAGE', content: '系统状态记录' }),
+    ];
+    writeFileSync(transcriptPath, `${lines.join('\n')}\n`, 'utf8');
+
+    const parsed = readLatestPlannerResponse(transcriptPath);
+    assert.equal(parsed?.stepIndex, 110);
+    assert.equal(parsed?.content, missedContent);
+
+    // 1. 首次 NO_TOOL_CALL 命中拦截
+    const first = runHook(
+      STOP_SCRIPT,
+      {
+        conversationId: 'conv-askq',
+        terminationReason: 'NO_TOOL_CALL',
+        continuationActive: false,
+        transcriptPath,
+      },
+      env,
+    );
+    assert.equal(first.decision, 'continue');
+    assert.match(first.reason, /ask_question/);
+
+    // 2. 相同 step_index 再次触发放行（防死循环）
+    assert.deepEqual(
+      runHook(
+        STOP_SCRIPT,
+        {
+          conversationId: 'conv-askq',
+          terminationReason: 'NO_TOOL_CALL',
+          continuationActive: false,
+          transcriptPath,
+        },
+        env,
+      ),
+      {},
+    );
+
+    // 3. continuationActive=true 与非 NO_TOOL_CALL 均放行
+    assert.deepEqual(
+      runHook(
+        STOP_SCRIPT,
+        {
+          conversationId: 'conv-askq-cont',
+          terminationReason: 'NO_TOOL_CALL',
+          continuationActive: true,
+          transcriptPath,
+        },
+        env,
+      ),
+      {},
+    );
+    assert.deepEqual(
+      runHook(
+        STOP_SCRIPT,
+        {
+          conversationId: 'conv-askq-cancel',
+          terminationReason: 'USER_CANCELED',
+          continuationActive: false,
+          transcriptPath,
+        },
+        env,
+      ),
+      {},
+    );
+
+    // 4. 末尾是工具结果或用户输入时放行
+    const toolTailPath = path.join(tmp, 'tool-tail.jsonl');
+    writeFileSync(
+      toolTailPath,
+      [
+        JSON.stringify({ step_index: 2, type: 'PLANNER_RESPONSE', content: missedContent }),
+        JSON.stringify({ step_index: 3, type: 'GENERIC', content: 'tool output' }),
+      ].join('\n') + '\n',
+      'utf8',
+    );
+    assert.deepEqual(
+      runHook(
+        STOP_SCRIPT,
+        {
+          conversationId: 'conv-tool-tail',
+          terminationReason: 'NO_TOOL_CALL',
+          continuationActive: false,
+          transcriptPath: toolTailPath,
+        },
+        env,
+      ),
+      {},
+    );
+
+    // 5. 同时存在 Spec/Plan 文档待审与漏弹 ask_question 时，文档审查门禁优先
+    runHook(
+      POST_TOOL_SCRIPT,
+      {
+        conversationId: 'conv-priority',
+        cwd: repo,
+        toolCall: { name: 'write_file', args: { Path: path.join(repo, 'docs/superpowers/specs/s.md') } },
+      },
+      env,
+    );
+    const priorityRes = runHook(
+      STOP_SCRIPT,
+      {
+        conversationId: 'conv-priority',
+        terminationReason: 'NO_TOOL_CALL',
+        continuationActive: false,
+        transcriptPath,
+      },
+      env,
+    );
+    assert.equal(priorityRes.decision, 'continue');
+    assert.match(priorityRes.reason, /REVIEW_MODE: SPEC_DOCUMENT/);
+
+    // 6. transcriptPath 缺失或不存在时 fail-open 放行
+    assert.deepEqual(
+      runHook(
+        STOP_SCRIPT,
+        {
+          conversationId: 'conv-missing-tx',
+          terminationReason: 'NO_TOOL_CALL',
+          continuationActive: false,
+          transcriptPath: path.join(tmp, 'not-exist.jsonl'),
+        },
         env,
       ),
       {},

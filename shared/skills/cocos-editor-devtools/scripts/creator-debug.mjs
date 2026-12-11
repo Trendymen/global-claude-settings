@@ -1,11 +1,23 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
-import { activateInspector, inspectorListeners, lockInspector } from './macos-inspector.mjs';
-import { identifyEditor } from './macos-creator.mjs';
-import { connectInspector, waitForEndpoint } from './inspector-client.mjs';
+import { identifyEditor, isSupportedPlatform } from './platform-creator.mjs';
+import {
+    InspectorActivationUnsupportedError,
+    activateInspector,
+    diagnoseUnavailableInspector,
+    discoverPidDebugPorts,
+    inspectorListeners,
+    lockInspector,
+    portListeners,
+    supportsSigusr1Activation,
+} from './platform-inspector.mjs';
+import { connectInspector, evaluateCdpWindow, waitForEndpoint } from './inspector-client.mjs';
 
 const usage = [
-    '用法：node creator-debug.mjs --project <项目> --pid <PID> [--inspect-port <端口>] [--activate]',
+    '用法：node creator-debug.mjs --project <项目> --pid <PID> [--inspect-port <端口>] [--cdp-port <端口>] [--activate]',
     '      [--main --expression <表达式> | --window <main或ID> --expression <表达式>]',
 ].join('\n');
 const closeInspector = "setTimeout(() => process.mainModule.require('node:inspector').close(), 150).unref(); true";
@@ -61,6 +73,10 @@ async function closeOwnedInspector(project, pid, port, editor, state) {
 
 async function inspect(options, pid, port, editor) {
     const owned = inspectorListeners(port).pids.length === 0;
+    if (owned && !supportsSigusr1Activation()) {
+        const diagnostic = await diagnoseUnavailableInspector(pid, port, editor);
+        throw new InspectorActivationUnsupportedError(diagnostic);
+    }
     if (owned && !options.activate) throw new Error('当前端口无 Inspector。需要临时接入时加 --activate');
     const state = { activated: false, endpoint: undefined, session: undefined, watchdog: undefined };
     let failure;
@@ -91,20 +107,92 @@ async function inspect(options, pid, port, editor) {
     }
 }
 
+async function inspectViaCdp(options, pid, cdpPort) {
+    const release = lockInspector(pid, cdpPort);
+    try {
+        const result = await evaluateCdpWindow(cdpPort, pid, options.window, options.expression);
+        console.log(JSON.stringify({ pid, target: options.window ?? 'windows', via: 'cdp', result }));
+    } finally {
+        release();
+    }
+}
+
+// Windows 未开启 Node Inspector 时，如只调试窗口且已携带 CDP 端口则自动走 CDP
+async function findFallbackCdpPort(pid, editor) {
+    if (Number.isInteger(editor.remoteDebuggingPort) && editor.remoteDebuggingPort >= 1 && editor.remoteDebuggingPort <= 65535) {
+        const listener = portListeners(editor.remoteDebuggingPort);
+        if (listener.pids.length === 1 && listener.pids[0] === pid && listener.loopback) {
+            return editor.remoteDebuggingPort;
+        }
+    }
+    try {
+        const { cdpPorts } = await discoverPidDebugPorts(pid);
+        const loopbackCdp = cdpPorts.find(item => item.loopback);
+        return loopbackCdp ? loopbackCdp.port : null;
+    } catch {
+        return null;
+    }
+}
+
+function parsePortOption(rawValue) {
+    if (rawValue === undefined) return null;
+    if (!/^[1-9]\d*$/.test(rawValue)) return NaN;
+    const port = Number(rawValue);
+    return Number.isInteger(port) && port >= 1 && port <= 65535 ? port : NaN;
+}
+
+function isEntrypoint(metaUrl) {
+    const entry = process.argv[1];
+    if (!entry) return false;
+    const normalize = value => (process.platform === 'win32' ? value.toLowerCase() : value);
+    try {
+        return normalize(fs.realpathSync(fileURLToPath(metaUrl))) === normalize(fs.realpathSync(entry));
+    } catch {
+        return normalize(path.resolve(fileURLToPath(metaUrl))) === normalize(path.resolve(entry));
+    }
+}
+
 async function main() {
     const { values: options } = parseArgs({ options: {
-        project: { type: 'string' }, pid: { type: 'string' }, 'inspect-port': { type: 'string', default: '9229' },
-        activate: { type: 'boolean' }, main: { type: 'boolean' }, window: { type: 'string' },
-        expression: { type: 'string' }, help: { type: 'boolean' },
+        project: { type: 'string' }, pid: { type: 'string' }, 'inspect-port': { type: 'string' },
+        'cdp-port': { type: 'string' }, activate: { type: 'boolean' }, main: { type: 'boolean' },
+        window: { type: 'string' }, expression: { type: 'string' }, help: { type: 'boolean' },
     } });
     if (options.help) return console.log(usage);
+    if (!isSupportedPlatform()) throw new Error(`当前仅支持 macOS 与 Windows 环境。\n${usage}`);
     const pid = Number(options.pid);
-    const port = Number(options['inspect-port']);
+    const explicitInspectPort = parsePortOption(options['inspect-port']);
+    const explicitCdpPort = parsePortOption(options['cdp-port']);
     const explicitTarget = Number(!!options.main) + Number(!!options.window);
-    if (process.platform !== 'darwin' || !options.project || !/^[1-9]\d*$/.test(options.pid ?? '') || pid > 2147483647 ||
-        !Number.isInteger(port) || port < 1 || port > 65535 || explicitTarget !== Number(!!options.expression) ||
-        (options.window && !/^(?:main|[1-9]\d*)$/.test(options.window))) throw new Error(usage);
+    const windowPattern = /^(?:main|[1-9]\d*|[A-Fa-f0-9-]{8,64})$/;
+    if (!options.project || !/^[1-9]\d*$/.test(options.pid ?? '') || pid > 2147483647 ||
+        Number.isNaN(explicitInspectPort) || Number.isNaN(explicitCdpPort) ||
+        explicitTarget !== Number(!!options.expression) ||
+        (options.window && !windowPattern.test(options.window))) throw new Error(usage);
+    if (explicitCdpPort !== null && options.main) {
+        throw new Error('CDP 端口只能调试编辑器窗口，主进程求值需要 Node Inspector (--inspect)');
+    }
+
     const editor = identifyEditor(options.project, pid);
+
+    if (explicitCdpPort !== null) {
+        await inspectViaCdp(options, pid, explicitCdpPort);
+        return;
+    }
+
+    const port = explicitInspectPort
+        ?? (process.platform === 'win32' && Number.isInteger(editor.inspectPort) && editor.inspectPort >= 1 && editor.inspectPort <= 65535
+            ? editor.inspectPort
+            : 9229);
+
+    if (process.platform === 'win32' && inspectorListeners(port).pids.length === 0 && !options.main && !options.activate) {
+        const fallbackCdpPort = await findFallbackCdpPort(pid, editor);
+        if (fallbackCdpPort !== null) {
+            await inspectViaCdp(options, pid, fallbackCdpPort);
+            return;
+        }
+    }
+
     const release = lockInspector(pid, port);
     try {
         await inspect(options, pid, port, editor);
@@ -113,7 +201,15 @@ async function main() {
     }
 }
 
-main().catch(error => {
-    console.error(error.message);
-    process.exitCode = 1;
-});
+if (isEntrypoint(import.meta.url)) {
+    main().catch(error => {
+        if (error instanceof InspectorActivationUnsupportedError && error.diagnostic) {
+            console.log(JSON.stringify(error.diagnostic, null, 2));
+            console.error(error.message);
+            process.exitCode = 1;
+            return;
+        }
+        console.error(error.message);
+        process.exitCode = 1;
+    });
+}
