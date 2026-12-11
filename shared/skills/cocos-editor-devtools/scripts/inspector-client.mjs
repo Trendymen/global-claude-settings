@@ -1,10 +1,41 @@
 import { setTimeout as delay } from 'node:timers/promises';
-import { inspectorListeners, portListeners } from './platform-inspector.mjs';
+import { portListeners } from './platform-inspector.mjs';
+
+/**
+ * 按监听摘要选择本机回环连接地址。
+ * @param {{ ipv4Reachable?: boolean }} listener 端口监听摘要
+ * @returns {string} 127.0.0.1 或 [::1]
+ */
+export function selectLoopbackHost(listener) {
+    return listener?.ipv4Reachable === false ? '[::1]' : '127.0.0.1';
+}
+
+/**
+ * 校验并改写本机调试 WebSocket 端点地址。
+ * @param {string} rawUrl 调试端返回的 WebSocket 地址
+ * @param {number} port 预期端口
+ * @param {string} [connectHost='127.0.0.1'] 实际回环连接地址
+ * @returns {URL | null} 合法时返回规范化后的 URL，非法返回 null
+ */
+export function normalizeLocalDebugEndpoint(rawUrl, port, connectHost = '127.0.0.1') {
+    let endpoint;
+    try {
+        endpoint = new URL(rawUrl);
+    } catch {
+        return null;
+    }
+    const isLoopbackHost = endpoint.hostname === '127.0.0.1' || endpoint.hostname === '[::1]' || endpoint.hostname === 'localhost';
+    if (endpoint.protocol !== 'ws:' || !isLoopbackHost || Number(endpoint.port) !== port) {
+        return null;
+    }
+    endpoint.hostname = connectHost.includes(':') && !connectHost.startsWith('[') ? `[${connectHost}]` : connectHost;
+    return endpoint;
+}
 
 export async function waitForEndpoint(port, pid, timeout) {
     const deadline = Date.now() + timeout;
     while (Date.now() < deadline) {
-        const listener = inspectorListeners(port);
+        const listener = portListeners(port);
         if (!listener.pids.length) {
             await delay(120);
             continue;
@@ -12,12 +43,13 @@ export async function waitForEndpoint(port, pid, timeout) {
         if (listener.pids.length !== 1 || listener.pids[0] !== pid || !listener.loopback) {
             throw new Error('Inspector 端口的进程或监听地址与目标不匹配');
         }
-        const response = await fetch(`http://127.0.0.1:${port}/json/list`, { redirect: 'error', signal: AbortSignal.timeout(1500) });
+        const connectHost = selectLoopbackHost(listener);
+        const response = await fetch(`http://${connectHost}:${port}/json/list`, { redirect: 'error', signal: AbortSignal.timeout(1500) });
         if (!response.ok) throw new Error(`Inspector 目标列表请求返回 HTTP ${response.status}`);
         const target = (await response.json()).find(item => item.type === 'node' && item.webSocketDebuggerUrl);
         if (!target) throw new Error('未找到 Electron 主进程的 Node Inspector 目标');
-        const endpoint = new URL(target.webSocketDebuggerUrl);
-        if (endpoint.protocol !== 'ws:' || endpoint.hostname !== '127.0.0.1' || Number(endpoint.port) !== port) {
+        const endpoint = normalizeLocalDebugEndpoint(target.webSocketDebuggerUrl, port, connectHost);
+        if (!endpoint) {
             throw new Error('Inspector 没有返回预期的本机端点');
         }
         return endpoint;
@@ -80,7 +112,8 @@ export async function listCdpTargets(port, pid, timeout = 3000) {
     if (listener.pids.length !== 1 || listener.pids[0] !== pid || !listener.loopback) {
         throw new Error('CDP 端口的进程或监听地址与目标不匹配');
     }
-    const response = await fetch(`http://127.0.0.1:${port}/json/list`, { redirect: 'error', signal: AbortSignal.timeout(timeout) });
+    const connectHost = selectLoopbackHost(listener);
+    const response = await fetch(`http://${connectHost}:${port}/json/list`, { redirect: 'error', signal: AbortSignal.timeout(timeout) });
     if (!response.ok) throw new Error(`CDP 目标列表请求返回 HTTP ${response.status}`);
     const payload = await response.json();
     if (!Array.isArray(payload)) throw new Error('CDP 目标列表格式无效');
@@ -88,12 +121,10 @@ export async function listCdpTargets(port, pid, timeout = 3000) {
     const targets = [];
     for (const item of payload) {
         if (!item?.webSocketDebuggerUrl) continue;
-        const endpoint = new URL(item.webSocketDebuggerUrl);
-        if (endpoint.protocol !== 'ws:' || (endpoint.hostname !== '127.0.0.1' && endpoint.hostname !== 'localhost') || Number(endpoint.port) !== port) {
+        const endpoint = normalizeLocalDebugEndpoint(item.webSocketDebuggerUrl, port, connectHost);
+        if (!endpoint) {
             continue;
         }
-        // 统一改写为 127.0.0.1，避免本机 hosts 差异影响连接
-        endpoint.hostname = '127.0.0.1';
         targets.push({
             id: String(item.id ?? ''),
             type: String(item.type ?? ''),

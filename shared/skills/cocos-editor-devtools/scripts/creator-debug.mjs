@@ -185,7 +185,13 @@ async function main() {
             ? editor.inspectPort
             : 9229);
 
-    if (process.platform === 'win32' && inspectorListeners(port).pids.length === 0 && !options.main && !options.activate) {
+    if (
+        process.platform === 'win32' &&
+        explicitInspectPort === null &&
+        inspectorListeners(port).pids.length === 0 &&
+        !options.main &&
+        !options.activate
+    ) {
         const fallbackCdpPort = await findFallbackCdpPort(pid, editor);
         if (fallbackCdpPort !== null) {
             await inspectViaCdp(options, pid, fallbackCdpPort);
