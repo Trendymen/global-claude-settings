@@ -73,7 +73,7 @@ npm run restore:codex       # 仅恢复 shared + codex
 npm run restore:antigravity # 仅恢复 shared + antigravity
 npm run pull                # 从本机回拉可自动同步项到仓库
 npm run skills:install      # 安装缺失的外部开源 skills
-npm run check               # 36 个脚本语法检查 + 21 个测试文件 + 静态可移植性门禁
+npm run check               # 45 个脚本语法检查 + 22 个测试文件 + 静态可移植性门禁
 ```
 
 ## 验收状态

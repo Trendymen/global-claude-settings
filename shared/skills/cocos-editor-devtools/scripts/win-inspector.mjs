@@ -335,9 +335,10 @@ export function classifyDebugPortProbe(listPayload, versionPayload) {
  * @returns {Promise<{ port: number, kind: 'node-inspector' | 'cdp' | 'unknown', browser: string | null, webSocketDebuggerUrl: string | null, targetCount: number }>} 探测结果
  */
 export async function probeDebugPort(port, host = '127.0.0.1', timeoutMs = 1200) {
+    const urlHost = host.includes(':') && !host.startsWith('[') ? `[${host}]` : host;
     const fetchJson = async pathname => {
         try {
-            const response = await fetch(`http://${host}:${port}${pathname}`, {
+            const response = await fetch(`http://${urlHost}:${port}${pathname}`, {
                 redirect: 'error',
                 signal: AbortSignal.timeout(timeoutMs),
             });
@@ -513,7 +514,8 @@ export async function discoverPidDebugPorts(pid) {
 
     for (const item of listeningPorts) {
         if (!item.loopback && !item.ipv4Reachable) continue;
-        const probe = await probeDebugPort(item.port, '127.0.0.1');
+        const probeHost = item.ipv4Reachable ? '127.0.0.1' : '[::1]';
+        const probe = await probeDebugPort(item.port, probeHost);
         if (probe.kind === 'node-inspector') {
             nodeInspectorPorts.push({ ...item, browser: probe.browser, targetCount: probe.targetCount });
         } else if (probe.kind === 'cdp') {

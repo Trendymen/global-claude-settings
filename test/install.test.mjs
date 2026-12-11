@@ -103,7 +103,7 @@ function install(context, argv = []) {
   });
 }
 
-test('包脚本提供稳定的检查、快捷同步与全部 21 个测试入口', () => {
+test('包脚本提供稳定的检查、快捷同步与全部 22 个测试入口', () => {
   const pkg = JSON.parse(fs.readFileSync(PACKAGE_JSON_PATH, 'utf8'));
 
   const expectedTests = [
@@ -115,6 +115,7 @@ test('包脚本提供稳定的检查、快捷同步与全部 21 个测试入口'
     'test/verify-restore.test.mjs',
     'test/doctor.test.mjs',
     'test/audit-rules.test.mjs',
+    'test/shared-skills.test.mjs',
     'antigravity/claude-mem/scripts/antigravity-hook-wrapper.test.mjs',
     'antigravity/sidecars/claude-mem-personal-distill/scheduler.test.mjs',
     'codex/hooks/creatorframework-agents-reminder.test.mjs',
@@ -143,6 +144,9 @@ test('包脚本提供稳定的检查、快捷同步与全部 21 个测试入口'
   assert.match(pkg.scripts.check, /node --check/);
   assert.match(pkg.scripts.check, /src\/doctor\.mjs/);
   assert.match(pkg.scripts.check, /src\/errors\.mjs/);
+  assert.match(pkg.scripts.check, /win-creator\.mjs/);
+  assert.match(pkg.scripts.check, /win-inspector\.mjs/);
+  assert.match(pkg.scripts.check, /recover-polyfills\.mjs/);
   assert.match(pkg.scripts.check, /antigravity-hook-wrapper\.mjs/);
   assert.match(pkg.scripts.check, /compaction-guard\.mjs/);
   assert.match(pkg.scripts.check, /enforce-plain-comments\.mjs/);

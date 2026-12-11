@@ -315,13 +315,17 @@ export function parseProcessListJson(jsonText) {
  * @returns {Array<{ pid: number, ppid: number, executable: string, commandLine: string, creationDate: string }>} 标准化进程列表
  */
 export function parseWmicProcessOutput(outputText) {
-    const text = String(outputText ?? '').replace(/^\uFEFF/, '');
-    const blocks = text.split(/\r?\n\r?\n+/);
+    // Windows wmic /FORMAT:LIST 使用 \r\r\n 换行，先统一归一化为 \n 再按空行分块
+    const text = String(outputText ?? '')
+        .replace(/^\uFEFF/, '')
+        .replace(/\r+\n/g, '\n')
+        .replace(/\r/g, '\n');
+    const blocks = text.split(/\n{2,}/);
     const result = [];
 
     for (const block of blocks) {
         const record = {};
-        for (const line of block.split(/\r?\n/)) {
+        for (const line of block.split('\n')) {
             const sep = line.indexOf('=');
             if (sep <= 0) continue;
             const key = line.slice(0, sep).trim();
