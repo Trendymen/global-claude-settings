@@ -515,3 +515,58 @@ test('stop-guard: 漏弹 ask_question 触发一次 continue，支持同 step 去
     rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('stop-guard: 识别冒号悬空收尾并在 64KB 窗口被尾部系统事件占满时扩大至 256KB 窗口', () => {
+  const danglingPositives = [
+    '背景已核对完毕。请确认以下两点：',
+    '**下面请先选择方案：**',
+    '目前有两种改法，有以下几个方向需要你拍板：',
+    'Please confirm the next approach:',
+  ];
+  for (const sample of danglingPositives) {
+    assert.equal(detectMissedAskQuestion(sample), true, `应命中冒号悬空收尾：\n${sample}`);
+  }
+
+  const danglingNegatives = [
+    '请确认以下两点：\n- 第一点已完成\n- 第二点已跳过',
+    '请确认以下配置：\n```json\n{"ok": true}\n```',
+    '改动已完成，详见上面的测试结果。',
+  ];
+  for (const sample of danglingNegatives) {
+    assert.equal(detectMissedAskQuestion(sample), false, `不应误报冒号悬空：\n${sample}`);
+  }
+
+  const tmp = mkdtempSync(path.join(tmpdir(), 'hook-stop-window-'));
+  try {
+    const dataDir = path.join(tmp, 'data');
+    const env = { PLUGIN_DATA: dataDir, CREATOR_FRAMEWORK_ROOT: path.join(tmp, 'cf-none') };
+    const transcriptPath = path.join(tmp, 'large-tail.jsonl');
+
+    // 构造：前序日志 + ~55KB PLANNER_RESPONSE（冒号悬空收尾）+ ~20KB 尾部 SYSTEM_MESSAGE
+    // 64KB 窗口会截断 PLANNER_RESPONSE 且只完整读到 SYSTEM_MESSAGE，必须自动扩大到 256KB 窗口
+    const prior = JSON.stringify({ step_index: 1, type: 'GENERIC', content: 'A'.repeat(20 * 1024) });
+    const plannerContent = `${'背景说明。'.repeat(3800)}\n请确认以下两点：`;
+    const planner = JSON.stringify({ step_index: 88, type: 'PLANNER_RESPONSE', content: plannerContent });
+    const trailingSys = JSON.stringify({ step_index: 89, type: 'SYSTEM_MESSAGE', content: 'S'.repeat(20 * 1024) });
+    writeFileSync(transcriptPath, `${[prior, planner, trailingSys].join('\n')}\n`, 'utf8');
+
+    const latest = readLatestPlannerResponse(transcriptPath);
+    assert.equal(latest?.stepIndex, 88);
+    assert.equal(latest?.content, plannerContent);
+
+    const stopRes = runHook(
+      STOP_SCRIPT,
+      {
+        conversationId: 'conv-window-fallback',
+        terminationReason: 'NO_TOOL_CALL',
+        continuationActive: false,
+        transcriptPath,
+      },
+      env,
+    );
+    assert.equal(stopRes.decision, 'continue');
+    assert.match(stopRes.reason, /冒号引出待确认或待选择事项/);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});

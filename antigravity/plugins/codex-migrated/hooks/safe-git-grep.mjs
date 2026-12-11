@@ -183,8 +183,74 @@ function readCommandSubstitution(source, startIndex) {
   return { inner: source.slice(startIndex), nextIndex: source.length };
 }
 
-// 按 Shell 引号、转义和命令分隔符拆出每条简单命令的词元列表，同时递归展开命令替换
-export function splitShellCommands(commandLine) {
+const SUBSHELL_BINARIES = new Set(['sh', 'bash', 'zsh', 'dash']);
+const MAX_NESTED_SHELL_DEPTH = 4;
+
+// 识别 sh/bash/zsh/dash -c <script> 包装并提取内部脚本文本，防止子 Shell 绕过检测
+function extractSubshellScript(rawTokens) {
+  const tokens = stripRedirections(rawTokens);
+  let idx = 0;
+
+  while (idx < tokens.length) {
+    const tok = tokens[idx];
+    if (SHELL_KEYWORDS.has(tok) || ENV_ASSIGN_RE.test(tok)) {
+      idx += 1;
+      continue;
+    }
+    const base = path.posix.basename(tok.replaceAll('\\', '/')).toLowerCase();
+    if (base === 'env') {
+      idx += 1;
+      while (idx < tokens.length) {
+        const next = tokens[idx];
+        if (next === '-u' || next === '-C' || next === '-S') {
+          idx += 2;
+          continue;
+        }
+        if (next.startsWith('-') || ENV_ASSIGN_RE.test(next)) {
+          idx += 1;
+          continue;
+        }
+        break;
+      }
+      continue;
+    }
+    if (base === 'command' || base === 'sudo' || base === 'nice' || base === 'timeout') {
+      idx += 1;
+      while (idx < tokens.length && tokens[idx].startsWith('-')) {
+        const flag = tokens[idx];
+        const takesValue =
+          ((base === 'sudo' || base === 'nice') && (flag === '-u' || flag === '-g' || flag === '-n')) ||
+          (base === 'timeout' && (flag === '-s' || flag === '-k'));
+        idx += takesValue ? 2 : 1;
+      }
+      if (base === 'timeout' && idx < tokens.length) idx += 1;
+      continue;
+    }
+    break;
+  }
+
+  if (idx >= tokens.length) return null;
+  const bin = path.posix.basename(tokens[idx].replaceAll('\\', '/')).toLowerCase().replace(/\.exe$/, '');
+  if (!SUBSHELL_BINARIES.has(bin)) return null;
+  idx += 1;
+
+  while (idx < tokens.length) {
+    const arg = tokens[idx];
+    if (arg === '--' || !arg.startsWith('-') || arg === '-') break;
+    if (arg === '-o' || arg === '+o') {
+      idx += 2;
+      continue;
+    }
+    if (arg === '-c' || /^-[A-Za-z]*c$/.test(arg)) {
+      return idx + 1 < tokens.length ? tokens[idx + 1] : null;
+    }
+    idx += 1;
+  }
+  return null;
+}
+
+// 按 Shell 引号、转义和命令分隔符拆出每条简单命令的词元列表，同时递归展开命令替换与子 Shell -c 包装
+export function splitShellCommands(commandLine, depth = 0) {
   const source = String(commandLine ?? '');
   const commands = [];
   const nestedSources = [];
@@ -262,13 +328,20 @@ export function splitShellCommands(commandLine) {
     }
 
     if (ch === '\\' && i + 1 < source.length) {
-      if (source[i + 1] === '\n') {
+      const next = source[i + 1];
+      if (next === '\n') {
         i += 2;
         continue;
       }
       hasToken = true;
-      token += source[i + 1];
-      i += 2;
+      // 仅在反斜杠紧跟 Shell 元字符、空白或引号时按转义处理，避免吞掉 Windows 路径分隔符
+      if (/[\s"'\\$`|&;()<>*?#~]/.test(next)) {
+        token += next;
+        i += 2;
+        continue;
+      }
+      token += ch;
+      i += 1;
       continue;
     }
 
@@ -346,8 +419,16 @@ export function splitShellCommands(commandLine) {
 
   flushCommand();
 
-  for (const inner of nestedSources) {
-    commands.push(...splitShellCommands(inner));
+  if (depth < MAX_NESTED_SHELL_DEPTH) {
+    for (const cmd of commands) {
+      const subshellScript = extractSubshellScript(cmd);
+      if (subshellScript) {
+        nestedSources.push(subshellScript);
+      }
+    }
+    for (const inner of nestedSources) {
+      commands.push(...splitShellCommands(inner, depth + 1));
+    }
   }
 
   return commands;

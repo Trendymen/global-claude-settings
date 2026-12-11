@@ -105,3 +105,27 @@ test('不误伤普通命令、引号文本、git 非 grep 子命令与其他工�
     { decision: 'allow' },
   );
 });
+
+test('拦截 bash/zsh -c 子 Shell 包装与 Windows 反斜杠 git.exe 调用，同时放行其安全参数形态', () => {
+  const blocked = [
+    "bash -c 'git grep -n -E \"foo|bar\" assets/'",
+    "zsh -lc 'cd /tmp && git grep -n \"foo\"'",
+    "sh -c 'git grep -n \"foo\" -- assets/'",
+    'C:\\Git\\bin\\git.exe grep -n "foo" assets/',
+  ];
+  for (const cmd of blocked) {
+    const res = runHook(cmd);
+    assert.equal(res.decision, 'deny', `预期拦截但被放行: ${cmd}`);
+  }
+
+  const allowed = [
+    "bash -c 'git grep -I -n -E \"foo|bar\" assets/'",
+    "zsh -lc 'LC_ALL=C git grep -n -E \"foo|bar\" assets/'",
+    "bash -c 'echo \"不要直接执行 git grep -E\"'",
+    'C:\\Git\\bin\\git.exe grep -n "foo" -- src\\app.ts',
+  ];
+  for (const cmd of allowed) {
+    const res = runHook(cmd);
+    assert.deepEqual(res, { decision: 'allow' }, `预期放行但被误杀: ${cmd}`);
+  }
+});
