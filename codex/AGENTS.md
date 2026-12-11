@@ -111,8 +111,8 @@
 ### 代码审查门禁
 
 - **L0**：仅一文件、机械、低风险且不涉及公共 API、共享数据、网络、异步、安全、构建或资源路径的变更，可由主线程完成结构化审查，并记录需求核对、变更路径、验证证据与 residual risk。
-- **L1**：满足单模块、最多 2 个代码文件、改动不超过 100 行且不存在前述高风险边界、但不满足 L0 的任务，派 1 个 `reviewer` 执行 `COMBINED_REVIEW`。
-- **L2/L3**：其余实现 Task 分别派 `SPEC_COMPLIANCE` 与 `CODE_QUALITY` 两个独立 `reviewer`，任一 Critical/Important finding 均阻塞后续。
+- **L1**：不满足 L0，但无正式 Spec/Plan 且需求简洁明确、改动不超过 5 个文件且不超过 150 行（或跨多文件的同质机械修复，如批量补参数、统一样式/音效），且不改对外公共 API/契约、共享数据结构、网络协议、持久化、核心构建/发布主链或安全边界的任务（常规 UI 异步、单点工具脚本兼容修复等不改契约的小改动可留在 L1），派 1 个 `reviewer` 执行 `COMBINED_REVIEW`。
+- **L2/L3**：带正式 Spec/Plan 的 Architectural Task、整分支终审，以及超出 L1 规模或触碰上述高危契约边界的其余实现 Task，分别派 `SPEC_COMPLIANCE` 与 `CODE_QUALITY` 两个独立 `reviewer`，任一 Critical/Important finding 均阻塞后续。
 - **适用范围与硬禁令**：`Inline Execution` 与 `SDD` 均执行上述逐 Task 审查门禁与整分支终审（覆盖 `executing-plans` 的 `no reviewer per task`、`writing-plans` 的 `Native` 选项描述及插件默认返修上限）；SDD 及其他流程的 scoped re-review 必须使用 `reviewer` 角色（继承主线程模型与 effort，优先复用原 reviewer thread，不派通用代理）；审查包严禁传入主会话历史、无关 Task、完整 Plan 或预判 verdict。
 - **复审细则**：`RE_REVIEW` 材料清单、`COMBINED_REVIEW -> CODE_QUALITY` 升级、SDD 复审 header 与 Findings 格式、5 轮上限、整分支终审循环及 `Declined to judge` 裁定，统一遵循 `$requesting-code-review`（`{{HOME}}/.agents/skills/requesting-code-review/SKILL.md`）与 reviewer contract。
 

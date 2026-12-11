@@ -12,8 +12,8 @@ description: 实现任务、重大功能或合并候选需要有界代码审查�
 ## 选择审查门禁
 
 1. **L0**——单文件、机械、低风险的改动，不涉及公共 API、共享数据、网络、异步、安全、构建或资源路径：由主线程完成结构化审查。
-2. **L1**——在低风险包络内（单模块、最多两个代码文件、最多 100 行改动、不触碰上述高危边界），但达不到 L0：派一个 `reviewer`，用 `COMBINED_REVIEW`。
-3. **L2/L3**——其余所有实现任务：分别派独立的 `SPEC_COMPLIANCE` 和 `CODE_QUALITY` 两个 reviewer。
+2. **L1**——达不到 L0，但同时满足以下条件的低风险任务：无正式 Spec/Plan 且需求简洁明确；改动不超过 5 个文件且不超过 150 行（或跨多文件的同质机械修复，如批量补参数、统一样式/音效）；不改动对外公共 API/契约、共享数据结构、网络协议、持久化、核心构建/发布主链或安全边界（常规 UI 异步、单点工具脚本兼容修复等不改契约的小改动归入 L1）。派一个 `reviewer`，用 `COMBINED_REVIEW`。
+3. **L2/L3**——带正式 Spec/Plan 的 Architectural Task、整分支终审，以及超出 L1 规模或触碰上述高危契约边界的其余实现任务：分别派独立的 `SPEC_COMPLIANCE` 和 `CODE_QUALITY` 两个 reviewer。
 
 上述逐 Task 门禁同时适用于 Inline Execution 与 SDD，覆盖 `executing-plans` 的 `no reviewer per task` 与 `writing-plans` 的 `Native` 选项描述；选择 Inline Execution 仅代表由主线程直接实现，不跳过 L1/L2/L3 的逐 Task 独立审查。
 
