@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 
+import * as creatorDebug from '../shared/skills/cocos-editor-devtools/scripts/creator-debug.mjs';
 import {
   normalizeLocalDebugEndpoint,
   parseCdpPageName,
@@ -148,6 +149,154 @@ test('win-creator 命令行解析、进程树分类与主进程核对覆盖路�
   assert.throws(() => identifyEditorFromProcesses(processes, 'D:\\Work\\Other', 1000), /项目不匹配/);
 });
 
+test('parseCreatorArgs 支持空格分隔的 --inspect-port 与 --debug-port 且不误吞后续开关', () => {
+  const spacePort = parseCreatorArgs(['CocosCreator.exe', '--project', 'D:\\Work\\Demo', '--inspect-port', '9230']);
+  assert.equal(spacePort.hasInspectOptions, true);
+  assert.equal(spacePort.inspectHost, null);
+  assert.equal(spacePort.inspectPort, 9230);
+
+  const spaceHostPort = parseCreatorArgs(['CocosCreator.exe', '--debug-port', '127.0.0.1:9231']);
+  assert.equal(spaceHostPort.hasInspectOptions, true);
+  assert.equal(spaceHostPort.inspectHost, '127.0.0.1');
+  assert.equal(spaceHostPort.inspectPort, 9231);
+
+  const spaceIpv6 = parseCreatorArgs(['CocosCreator.exe', '--inspect-port', '[::1]:9232']);
+  assert.equal(spaceIpv6.hasInspectOptions, true);
+  assert.equal(spaceIpv6.inspectHost, '::1');
+  assert.equal(spaceIpv6.inspectPort, 9232);
+
+  const spaceRandomPort = parseCreatorArgs(['CocosCreator.exe', '--inspect-port', '0']);
+  assert.equal(spaceRandomPort.hasInspectOptions, true);
+  assert.equal(spaceRandomPort.inspectPort, 0);
+
+  const missingValue = parseCreatorArgs(['CocosCreator.exe', '--inspect-port', '--project', 'D:\\Work\\Demo']);
+  assert.equal(missingValue.hasInspectOptions, true);
+  assert.equal(missingValue.inspectPort, null);
+  assert.equal(missingValue.project, 'D:\\Work\\Demo');
+});
+
+test('creator-debug 显式 --inspect-port 禁止回退 CDP 且支持 --inspect=0 唯一回环端口选择', () => {
+  assert.equal(typeof creatorDebug.shouldFallbackToCdp, 'function');
+  assert.equal(typeof creatorDebug.resolvePreferredInspectPort, 'function');
+  assert.equal(typeof creatorDebug.selectDiscoveredInspectPort, 'function');
+
+  // 显式指定 --inspect-port 时绝不静默改走 CDP
+  assert.equal(
+    creatorDebug.shouldFallbackToCdp({
+      platform: 'win32',
+      explicitInspectPort: 9230,
+      inspectPortOpen: false,
+      main: false,
+      activate: false,
+    }),
+    false,
+  );
+  // 未指定 --inspect-port 且仅调试窗口时允许自动回退 CDP
+  assert.equal(
+    creatorDebug.shouldFallbackToCdp({
+      platform: 'win32',
+      explicitInspectPort: null,
+      inspectPortOpen: false,
+      main: false,
+      activate: false,
+    }),
+    true,
+  );
+  // --main、--activate、端口已监听或非 Windows 均不回退 CDP
+  assert.equal(
+    creatorDebug.shouldFallbackToCdp({
+      platform: 'win32',
+      explicitInspectPort: null,
+      inspectPortOpen: false,
+      main: true,
+      activate: false,
+    }),
+    false,
+  );
+  assert.equal(
+    creatorDebug.shouldFallbackToCdp({
+      platform: 'win32',
+      explicitInspectPort: null,
+      inspectPortOpen: false,
+      main: false,
+      activate: true,
+    }),
+    false,
+  );
+  assert.equal(
+    creatorDebug.shouldFallbackToCdp({
+      platform: 'win32',
+      explicitInspectPort: null,
+      inspectPortOpen: true,
+      main: false,
+      activate: false,
+    }),
+    false,
+  );
+  assert.equal(
+    creatorDebug.shouldFallbackToCdp({
+      platform: 'darwin',
+      explicitInspectPort: null,
+      inspectPortOpen: false,
+      main: false,
+      activate: false,
+    }),
+    false,
+  );
+
+  // 静态条件不满足时惰性回调不得被执行，满足时按真实监听状态判断
+  let probeCalls = 0;
+  assert.equal(
+    creatorDebug.shouldFallbackToCdp({
+      platform: 'win32',
+      explicitInspectPort: 9230,
+      inspectPortOpen: () => {
+        probeCalls += 1;
+        return false;
+      },
+      main: false,
+      activate: false,
+    }),
+    false,
+  );
+  assert.equal(probeCalls, 0);
+  assert.equal(
+    creatorDebug.shouldFallbackToCdp({
+      platform: 'win32',
+      explicitInspectPort: null,
+      inspectPortOpen: () => {
+        probeCalls += 1;
+        return true;
+      },
+      main: false,
+      activate: false,
+    }),
+    false,
+  );
+  assert.equal(probeCalls, 1);
+
+  // 端口解析与 --inspect=0 随机端口采用策略（忽略 undefined 或超范围显式端口）
+  assert.equal(creatorDebug.resolvePreferredInspectPort(9235, { inspectPort: 9230 }, 'win32'), 9235);
+  assert.equal(creatorDebug.resolvePreferredInspectPort(undefined, { inspectPort: 9230 }, 'win32'), 9230);
+  assert.equal(creatorDebug.resolvePreferredInspectPort(0, { inspectPort: 9230 }, 'win32'), 9230);
+  assert.equal(creatorDebug.resolvePreferredInspectPort(null, { inspectPort: 9230 }, 'win32'), 9230);
+  assert.equal(creatorDebug.resolvePreferredInspectPort(null, { inspectPort: 0 }, 'win32', 54321), 54321);
+  assert.equal(creatorDebug.resolvePreferredInspectPort(null, { inspectPort: 0 }, 'win32', null), 9229);
+  assert.equal(creatorDebug.resolvePreferredInspectPort(null, { inspectPort: 9230 }, 'darwin'), 9229);
+
+  // 仅当发现唯一回环 Node Inspector 端口时才自动采用，多端口或非回环不猜测
+  assert.equal(creatorDebug.selectDiscoveredInspectPort([{ port: 54321, loopback: true }]), 54321);
+  assert.equal(creatorDebug.selectDiscoveredInspectPort([{ port: 54321, loopback: false }]), null);
+  assert.equal(
+    creatorDebug.selectDiscoveredInspectPort([
+      { port: 54321, loopback: true },
+      { port: 54322, loopback: true },
+    ]),
+    null,
+  );
+  assert.equal(creatorDebug.selectDiscoveredInspectPort([]), null);
+});
+
 test('win-inspector 端口解析、Fuse 流式扫描与诊断命令构造准确处理中英文 netstat 与 IPv6', () => {
   const netstatText = [
     '  TCP    127.0.0.1:9229         0.0.0.0:0              LISTENING       1000',
@@ -228,7 +377,7 @@ test('win-inspector 端口解析、Fuse 流式扫描与诊断命令构造准确�
   assert.ok(diag.hints.some((hint) => hint.includes('EnableNodeCliInspectArguments')));
 });
 
-test('inspector-client 与 probeDebugPort 兼容 IPv4 与纯 IPv6 回环地址并拒绝非回环端点', async () => {
+test('inspector-client 与 probeDebugPort 兼容 IPv4 与纯 IPv6 回环地址并拒绝非回环端点', async (t) => {
   assert.equal(selectLoopbackHost({ ipv4Reachable: true }), '127.0.0.1');
   assert.equal(selectLoopbackHost({ ipv4Reachable: false }), '[::1]');
 
@@ -242,6 +391,7 @@ test('inspector-client 与 probeDebugPort 兼容 IPv4 与纯 IPv6 回环地址�
   assert.equal(normalizeLocalDebugEndpoint('ws://192.168.1.10:9229/x', 9229, '127.0.0.1'), null);
   assert.equal(normalizeLocalDebugEndpoint('ws://127.0.0.1:9230/x', 9229, '127.0.0.1'), null);
   assert.equal(normalizeLocalDebugEndpoint('http://127.0.0.1:9229/x', 9229, '127.0.0.1'), null);
+  assert.equal(normalizeLocalDebugEndpoint('ws://[::1]:9229/x', 9229, 'evil.example'), null);
 
   assert.equal(parseCdpPageName('file:///app/main.html?foo=1#bar'), 'main.html');
   assert.equal(
@@ -270,24 +420,59 @@ test('inspector-client 与 probeDebugPort 兼容 IPv4 与纯 IPv6 回环地址�
     'cdp',
   );
 
-  // 实测 probeDebugPort 支持不带方括号的 ::1 或 127.0.0.1 回环 HTTP 探测
-  const server = http.createServer((req, res) => {
-    res.setHeader('Content-Type', 'application/json');
-    if (req.url === '/json/list') {
-      res.end(JSON.stringify([{ type: 'node', webSocketDebuggerUrl: 'ws://127.0.0.1:9999/id' }]));
-      return;
-    }
-    res.end(JSON.stringify({ Browser: 'node.js/v22.0.0' }));
-  });
-  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  // 实测 probeDebugPort 支持 127.0.0.1 与纯 IPv6 回环（含不带方括号 ::1 与带方括号 [::1]）HTTP 探测
+  const createProbeServer = (wsHost) =>
+    http.createServer((req, res) => {
+      res.setHeader('Content-Type', 'application/json');
+      if (req.url === '/json/list') {
+        res.end(JSON.stringify([{ type: 'node', webSocketDebuggerUrl: `ws://${wsHost}:9999/id` }]));
+        return;
+      }
+      res.end(JSON.stringify({ Browser: 'node.js/v22.0.0' }));
+    });
+
+  const ipv4Server = createProbeServer('127.0.0.1');
+  await new Promise((resolve) => ipv4Server.listen(0, '127.0.0.1', resolve));
   try {
-    const addr = server.address();
+    const addr = ipv4Server.address();
     const probe = await probeDebugPort(addr.port, '127.0.0.1', 1500);
     assert.equal(probe.kind, 'node-inspector');
     assert.equal(probe.targetCount, 1);
   } finally {
-    await new Promise((resolve) => server.close(resolve));
+    await new Promise((resolve) => ipv4Server.close(resolve));
   }
+
+  await t.test('probeDebugPort 实测纯 IPv6 回环 ::1 与 [::1] 探测', async (sub) => {
+    const ipv6Server = createProbeServer('[::1]');
+    try {
+      await new Promise((resolve, reject) => {
+        ipv6Server.once('error', reject);
+        ipv6Server.listen(0, '::1', () => {
+          ipv6Server.off('error', reject);
+          resolve();
+        });
+      });
+    } catch (error) {
+      if (error?.code === 'EAFNOSUPPORT' || error?.code === 'EADDRNOTAVAIL') {
+        sub.skip(`当前宿主机未启用 IPv6 回环栈 (${error.code})`);
+        return;
+      }
+      throw error;
+    }
+
+    try {
+      const addr = ipv6Server.address();
+      const rawProbe = await probeDebugPort(addr.port, '::1', 1500);
+      assert.equal(rawProbe.kind, 'node-inspector');
+      assert.equal(rawProbe.targetCount, 1);
+
+      const bracketProbe = await probeDebugPort(addr.port, '[::1]', 1500);
+      assert.equal(bracketProbe.kind, 'node-inspector');
+      assert.equal(bracketProbe.targetCount, 1);
+    } finally {
+      await new Promise((resolve) => ipv6Server.close(resolve));
+    }
+  });
 });
 
 test('platform 分发与 recover-polyfills 跨平台路径和 ENOENT 日志提取准确且拦截路径穿越', () => {
@@ -338,4 +523,39 @@ test('platform 分发与 recover-polyfills 跨平台路径和 ENOENT 日志提�
     { tempDir: 'D:\\CustomTmp' },
   );
   assert.deepEqual(extracted, ['D:\\CustomTmp\\asa1.tmp']);
+
+  // 自定义 TEMP 遇到 Windows 8.3 短路径名时，借助 resolvePath 归一化后应能命中且仍拦截路径穿越
+  const resolveShortAlias = (dirPath) => {
+    if (dirPath.toLowerCase() === 'd:\\custom~1\\sub') return 'D:\\Custom Temp Dir\\Sub';
+    if (dirPath.toLowerCase() === 'd:\\broken~1') throw new Error('ENOENT');
+    return dirPath;
+  };
+  assert.equal(
+    extractMissingTempPathFromLine("Error: ENOENT, open 'D:\\CUSTOM~1\\Sub\\asa999.tmp'", {
+      tempDir: 'D:\\Custom Temp Dir\\Sub',
+      resolvePath: resolveShortAlias,
+    }),
+    'D:\\CUSTOM~1\\Sub\\asa999.tmp',
+  );
+  assert.equal(
+    extractMissingTempPathFromLine("Error: ENOENT, open 'D:\\Custom Temp Dir\\Sub\\asa999.tmp'", {
+      tempDir: 'D:\\CUSTOM~1\\Sub',
+      resolvePath: resolveShortAlias,
+    }),
+    'D:\\Custom Temp Dir\\Sub\\asa999.tmp',
+  );
+  assert.equal(
+    extractMissingTempPathFromLine("Error: ENOENT, open 'D:\\CUSTOM~1\\Sub\\..\\evil.tmp'", {
+      tempDir: 'D:\\Custom Temp Dir\\Sub',
+      resolvePath: resolveShortAlias,
+    }),
+    null,
+  );
+  assert.equal(
+    extractMissingTempPathFromLine("Error: ENOENT, open 'D:\\BROKEN~1\\asa999.tmp'", {
+      tempDir: 'D:\\Custom Temp Dir\\Sub',
+      resolvePath: resolveShortAlias,
+    }),
+    null,
+  );
 });

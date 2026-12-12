@@ -29,7 +29,7 @@ REVIEW_SCOPE_ID: <稳定的任务或分支标识>
 - 审查范围包含 working-tree 改动时，提供真实的 staged / unstaged diff，并在审查包中包含相关未跟踪文件内容；不能用空的 `BASE..HEAD` diff 代替未提交改动。
 - 从目标工作树用 `bash <脚本绝对路径>` 运行 `review-package`、`task-brief`、`sdd-workspace`，`PLAN_FILE` 使用绝对路径。Superpowers 从 `v7.0.2` 起支持 `-C <目标工作树>`，可从其他目录调用。生成审查材料时应以目标工作树为操作目录。
 - `sdd-workspace` 缺少执行权限时，在目标工作树用 `bash <sdd-workspace 绝对路径> <PLAN_FILE>` 获取工作区目录。给 `review-package` 和 `task-brief` 显式传入该目录下的绝对 `OUTFILE`，避免旧版本在省略该参数时直接执行 `sdd-workspace`。
-- Windows 环境运行 `review-package`、`task-brief`、`sdd-workspace` 时，优先使用 Git Bash 执行 `bash <脚本绝对路径>`；若无可用的 `bash`，直接运行等价只读 `git merge-base`、`git diff`、`git status` 命令获取审查基准、diff 与未跟踪文件清单。
+- Windows 环境运行 `review-package`、`task-brief`、`sdd-workspace` 时，优先使用 Git Bash 执行 `bash <脚本绝对路径>`（同时装有 WSL 时确认 `bash` 指向 Git Bash 而非 `System32\bash.exe`，或显式调用 Git 的 `bash.exe`）；若无可用的 `bash`，直接运行等价只读 `git merge-base`、`git diff`、`git status` 命令获取审查基准、diff 与未跟踪文件清单。
 - 非 Git 文件以真实的修改前快照或备份为基准，提供其路径、内容哈希及相对当前文件的限定范围 diff；Git SHA 不适用，不得伪造 `HEAD`。
 
 ## Mode 选择

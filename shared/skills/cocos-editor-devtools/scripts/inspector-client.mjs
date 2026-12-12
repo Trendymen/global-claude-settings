@@ -28,7 +28,12 @@ export function normalizeLocalDebugEndpoint(rawUrl, port, connectHost = '127.0.0
     if (endpoint.protocol !== 'ws:' || !isLoopbackHost || Number(endpoint.port) !== port) {
         return null;
     }
-    endpoint.hostname = connectHost.includes(':') && !connectHost.startsWith('[') ? `[${connectHost}]` : connectHost;
+    const normalizedHost = String(connectHost ?? '').trim();
+    const targetHost = normalizedHost.includes(':') && !normalizedHost.startsWith('[') ? `[${normalizedHost}]` : normalizedHost;
+    if (targetHost !== '127.0.0.1' && targetHost !== '[::1]') {
+        return null;
+    }
+    endpoint.hostname = targetHost;
     return endpoint;
 }
 

@@ -53,7 +53,7 @@ export function samePlatformPath(left, right, platform = process.platform) {
 /**
  * 从单行 ENOENT 日志提取 Creator ASAR 临时副本路径。
  * @param {string} line 单行日志
- * @param {{ tempDir?: string }} [options] 可选，提供系统临时目录用于兜底比对
+ * @param {{ tempDir?: string, resolvePath?: (filePath: string) => string }} [options] 可选，提供系统临时目录及路径解析函数用于兜底比对
  * @returns {string | null} 提取到的缺失临时路径
  */
 export function extractMissingTempPathFromLine(line, options = {}) {
@@ -68,10 +68,19 @@ export function extractMissingTempPathFromLine(line, options = {}) {
     if (creatorTempPathPattern.test(candidate)) return candidate;
     if (winAppDataTempPattern.test(candidate)) return candidate;
 
-    // 兼容自定义 TEMP/TMP 目录（如 <盘符>\Temp\asa1234.tmp）
+    // 兼容自定义 TEMP/TMP 目录（含 Windows 8.3 短路径名）
     if (options.tempDir && isWindowsAbsolutePath(candidate)) {
         const candidateDir = path.win32.dirname(candidate);
         if (sameWindowsPath(candidateDir, options.tempDir)) return candidate;
+        if (typeof options.resolvePath === 'function') {
+            try {
+                const resolvedCandidateDir = options.resolvePath(candidateDir);
+                const resolvedTempDir = options.resolvePath(options.tempDir);
+                if (sameWindowsPath(resolvedCandidateDir, resolvedTempDir)) return candidate;
+            } catch {
+                return null;
+            }
+        }
     }
     return null;
 }
@@ -79,7 +88,7 @@ export function extractMissingTempPathFromLine(line, options = {}) {
 /**
  * 从日志片段中提取去重后的缺失临时文件路径列表。
  * @param {string} logText 新增日志文本（兼容 LF 与 CRLF）
- * @param {{ tempDir?: string }} [options] 可选配置
+ * @param {{ tempDir?: string, resolvePath?: (filePath: string) => string }} [options] 可选配置
  * @returns {string[]} 缺失路径列表
  */
 export function extractMissingTempPaths(logText, options = {}) {
@@ -94,6 +103,15 @@ export function extractMissingTempPaths(logText, options = {}) {
 // 在 Windows 上优先走 native realpath，避免 8.3 短路径或盘符大小写不一致
 function resolveRealPath(filePath) {
     return typeof fs.realpathSync.native === 'function' ? fs.realpathSync.native(filePath) : fs.realpathSync(filePath);
+}
+
+// 解析真实路径失败时保留原值，避免不存在的路径中断比对
+function tryResolveRealPath(filePath) {
+    try {
+        return resolveRealPath(filePath);
+    } catch {
+        return filePath;
+    }
 }
 
 function identifyPreview(project, pid, port) {
@@ -149,7 +167,7 @@ async function missingPath(log, before) {
             if (before.ino !== after.ino || length < 0 || length > 256 * 1024) throw new Error('项目日志已轮转或追加内容过多');
             const bytes = Buffer.alloc(length);
             const count = fs.readSync(fd, bytes, 0, length, before.size);
-            const matches = extractMissingTempPaths(bytes.subarray(0, count).toString(), { tempDir });
+            const matches = extractMissingTempPaths(bytes.subarray(0, count).toString(), { tempDir, resolvePath: tryResolveRealPath });
             if (matches.length > 1) throw new Error('这次请求期间日志出现多个缺失路径');
             if (matches.length === 1) return matches[0];
         } finally {

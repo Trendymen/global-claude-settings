@@ -238,6 +238,14 @@ export function parseCreatorArgs(args) {
             inspectPort = 9229;
             continue;
         }
+        if ((arg === '--inspect-port' || arg === '--debug-port') && i + 1 < list.length && !list[i + 1].startsWith('-')) {
+            hasInspectOptions = true;
+            const parsed = parseInspectEndpoint(list[i + 1], 9229);
+            inspectHost = parsed.host;
+            inspectPort = parsed.port;
+            i += 1;
+            continue;
+        }
         if (arg.startsWith('--inspect=') || arg.startsWith('--inspect-brk=') ||
             arg.startsWith('--inspect-port=') || arg.startsWith('--debug=') ||
             arg.startsWith('--debug-brk=') || arg.startsWith('--debug-port=')) {

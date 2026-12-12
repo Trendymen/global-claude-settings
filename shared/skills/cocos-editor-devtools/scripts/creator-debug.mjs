@@ -117,6 +117,64 @@ async function inspectViaCdp(options, pid, cdpPort) {
     }
 }
 
+const isValidPort = port => Number.isInteger(port) && port >= 1 && port <= 65535;
+
+/**
+ * 判断 Windows 下是否允许自动改走 CDP 窗口调试。
+ * @param {{ platform?: string, explicitInspectPort?: number | null, inspectPortOpen?: boolean | (() => boolean), main?: boolean, activate?: boolean }} options 判断条件
+ * @returns {boolean} 是否允许改走 CDP
+ */
+export function shouldFallbackToCdp({
+    platform = process.platform,
+    explicitInspectPort = null,
+    inspectPortOpen = false,
+    main = false,
+    activate = false,
+}) {
+    if (platform !== 'win32' || explicitInspectPort !== null || main || activate) {
+        return false;
+    }
+    const open = typeof inspectPortOpen === 'function' ? Boolean(inspectPortOpen()) : Boolean(inspectPortOpen);
+    return !open;
+}
+
+/**
+ * 从已探测的 Node Inspector 端口中选出唯一的本机回环端口。
+ * @param {Array<{ port: number, loopback?: boolean }>} nodeInspectorPorts 已探测的端口列表
+ * @returns {number | null} 唯一可用端口，不唯一或无可用端口时返回 null
+ */
+export function selectDiscoveredInspectPort(nodeInspectorPorts) {
+    const loopbackPorts = (Array.isArray(nodeInspectorPorts) ? nodeInspectorPorts : [])
+        .filter(item => item?.loopback && isValidPort(item.port));
+    return loopbackPorts.length === 1 ? loopbackPorts[0].port : null;
+}
+
+/**
+ * 按显式参数、启动参数和探测结果确定优先连接的 Inspector 端口。
+ * @param {number | null} explicitInspectPort 命令行显式指定的端口
+ * @param {{ inspectPort?: number | null }} editor 编辑器元数据
+ * @param {string} [platform=process.platform] 平台标识
+ * @param {number | null} [discoveredPort=null] 为 --inspect=0 探测到的唯一回环端口
+ * @returns {number} 目标 Inspector 端口
+ */
+export function resolvePreferredInspectPort(
+    explicitInspectPort,
+    editor,
+    platform = process.platform,
+    discoveredPort = null,
+) {
+    if (isValidPort(explicitInspectPort)) return explicitInspectPort;
+    if (platform === 'win32') {
+        if (isValidPort(editor?.inspectPort)) {
+            return editor.inspectPort;
+        }
+        if (editor?.inspectPort === 0 && isValidPort(discoveredPort)) {
+            return discoveredPort;
+        }
+    }
+    return 9229;
+}
+
 // Windows 未开启 Node Inspector 时，如只调试窗口且已携带 CDP 端口则自动走 CDP
 async function findFallbackCdpPort(pid, editor) {
     if (Number.isInteger(editor.remoteDebuggingPort) && editor.remoteDebuggingPort >= 1 && editor.remoteDebuggingPort <= 65535) {
@@ -180,17 +238,26 @@ async function main() {
         return;
     }
 
-    const port = explicitInspectPort
-        ?? (process.platform === 'win32' && Number.isInteger(editor.inspectPort) && editor.inspectPort >= 1 && editor.inspectPort <= 65535
-            ? editor.inspectPort
-            : 9229);
+    let discoveredInspectPort = null;
+    if (process.platform === 'win32' && explicitInspectPort === null && editor.inspectPort === 0) {
+        try {
+            const { nodeInspectorPorts } = await discoverPidDebugPorts(pid);
+            discoveredInspectPort = selectDiscoveredInspectPort(nodeInspectorPorts);
+        } catch {
+            discoveredInspectPort = null;
+        }
+    }
+
+    const port = resolvePreferredInspectPort(explicitInspectPort, editor, process.platform, discoveredInspectPort);
 
     if (
-        process.platform === 'win32' &&
-        explicitInspectPort === null &&
-        inspectorListeners(port).pids.length === 0 &&
-        !options.main &&
-        !options.activate
+        shouldFallbackToCdp({
+            platform: process.platform,
+            explicitInspectPort,
+            inspectPortOpen: () => inspectorListeners(port).pids.length > 0,
+            main: Boolean(options.main),
+            activate: Boolean(options.activate),
+        })
     ) {
         const fallbackCdpPort = await findFallbackCdpPort(pid, editor);
         if (fallbackCdpPort !== null) {
