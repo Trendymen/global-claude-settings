@@ -305,7 +305,7 @@
 
 ### 加载顺序（从高到低）
 
-1. `<当前 worktree 根>/AGENTS.local.md`：用户私人扩展规则，由 aigit 单独追踪，不入主仓库。必须主动读取；与团队规则冲突时以它为准。
+1. `<当前 worktree 根>/AGENTS.local.md`：用户私人扩展规则，由独立仓库 `CreatorFramework-ai` 同步托管，不入主仓库。必须主动读取；与团队规则冲突时以它为准。
 2. `<当前 worktree 根>/AGENTS.md`：团队公共规范。在不与 `AGENTS.local.md` 冲突时遵守。
 3. 本文件其他段落：全局基线。
 
