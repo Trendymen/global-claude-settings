@@ -24,7 +24,14 @@ function writeCreatorFrameworkRoot(homeDir, root) {
 function cleanSubprocessEnv(globalConfigPath) {
   const env = { ...process.env };
   for (const key of Object.keys(env)) {
-    if (/^GIT_/i.test(key) || /^CREATOR_FRAMEWORK_ROOT$/i.test(key)) delete env[key];
+    if (
+      /^GIT_/i.test(key) ||
+      /^CREATOR_FRAMEWORK_ROOT$/i.test(key) ||
+      /^CODEX_HOOK_STATE_DIR$/i.test(key) ||
+      /^CF_CODEX_HOOK_STATE_DIR$/i.test(key)
+    ) {
+      delete env[key];
+    }
   }
   env.GIT_CONFIG_NOSYSTEM = '1';
   if (globalConfigPath) {
@@ -39,7 +46,13 @@ function runHook({ homeDir, cwd, input }) {
     cwd,
     encoding: 'utf8',
     input: JSON.stringify(input),
-    env: { ...env, HOME: homeDir, USERPROFILE: homeDir },
+    env: {
+      ...env,
+      HOME: homeDir,
+      USERPROFILE: homeDir,
+      CODEX_HOOK_STATE_DIR: path.join(homeDir, '.codex', 'hook-state'),
+      CF_CODEX_HOOK_STATE_DIR: path.join(homeDir, '.codex', 'cf-hook-state'),
+    },
   });
 }
 

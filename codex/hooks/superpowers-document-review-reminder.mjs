@@ -1,13 +1,20 @@
 #!/usr/bin/env node
-import { appendFileSync, chmodSync, mkdirSync, readFileSync } from 'node:fs';
+import { appendFileSync, chmodSync, mkdirSync, readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import path from 'node:path';
 
-import { isDirectExecution } from './creatorframework-root.mjs';
+import { isDirectExecution, normalizeFsPath } from './creatorframework-root.mjs';
+import { getSessionId, updateSessionState, writeJson } from './lib/hook-utils.mjs';
 
 const docPattern = /(?:^|\/)docs\/superpowers\/(specs|plans)\/.+\.md$/i;
-const auditLogPath = process.env.CODEX_SUPERPOWERS_DOCUMENT_REVIEW_LOG
-  ?? path.join(homedir(), '.codex', 'logs', 'superpowers-document-review-hook.jsonl');
+const MODE_ORDER = ['SPEC_DOCUMENT', 'PLAN_DOCUMENT'];
+
+function getAuditLogPath() {
+  return (
+    process.env.CODEX_SUPERPOWERS_DOCUMENT_REVIEW_LOG ??
+    path.join(homedir(), '.codex', 'logs', 'superpowers-document-review-hook.jsonl')
+  );
+}
 
 function collectPaths(value, key = '', paths = []) {
   if (typeof value === 'string') {
@@ -52,12 +59,73 @@ function inspectDocumentReview(input) {
   return { paths: [...documents.keys()], modes };
 }
 
+function readTranscriptFileMeta(input) {
+  const raw = input?.transcript_path ?? input?.transcriptPath;
+  if (typeof raw !== 'string' || !raw.trim()) {
+    return { provided: false, transcriptPath: '', offset: 0 };
+  }
+  const normalizedPath = normalizeFsPath(raw);
+  if (!normalizedPath) {
+    return { provided: true, transcriptPath: '', offset: 0 };
+  }
+  try {
+    const fileStat = statSync(normalizedPath);
+    return {
+      provided: true,
+      transcriptPath: normalizedPath,
+      offset: fileStat.isFile() && Number.isSafeInteger(fileStat.size) ? fileStat.size : 0,
+    };
+  } catch {
+    return { provided: true, transcriptPath: normalizedPath, offset: 0 };
+  }
+}
+
+// 合并去重待审文档列表并更新日志偏移，防止连续编辑覆盖先前的待审记录
+function recordPendingStopDocReview(input, { paths, modes }) {
+  if (modes.length === 0) return;
+  const sessionId = getSessionId(input);
+  const txMeta = readTranscriptFileMeta(input);
+
+  updateSessionState(sessionId, (state) => {
+    const prev =
+      state.pendingStopDocReview && typeof state.pendingStopDocReview === 'object'
+        ? state.pendingStopDocReview
+        : null;
+    const prevPaths = Array.isArray(prev?.paths) ? prev.paths : [];
+    const prevModes = Array.isArray(prev?.modes) ? prev.modes : [];
+
+    const mergedPaths = [...new Set([...prevPaths, ...paths])];
+    const modeSet = new Set([...prevModes, ...modes]);
+    const mergedModes = MODE_ORDER.filter((mode) => modeSet.has(mode));
+
+    const transcriptOffsetAtWrite = txMeta.provided
+      ? txMeta.offset
+      : Number.isSafeInteger(prev?.transcriptOffsetAtWrite) && prev.transcriptOffsetAtWrite >= 0
+        ? prev.transcriptOffsetAtWrite
+        : 0;
+    const transcriptPath = txMeta.provided
+      ? txMeta.transcriptPath
+      : typeof prev?.transcriptPath === 'string'
+        ? prev.transcriptPath
+        : '';
+
+    state.pendingStopDocReview = {
+      paths: mergedPaths,
+      modes: mergedModes,
+      updatedAt: new Date().toISOString(),
+      transcriptOffsetAtWrite,
+      transcriptPath,
+    };
+  });
+}
+
+/** 构造 Spec 或 Plan 编辑后的文档审查提醒文案。 */
 export function buildReminder(input) {
   const { modes } = inspectDocumentReview(input);
 
   if (modes.length === 0) return '';
 
-  const reviewModes = modes.map(mode => `REVIEW_MODE: ${mode}`);
+  const reviewModes = modes.map((mode) => `REVIEW_MODE: ${mode}`);
 
   return [
     '[Superpowers 文档审查提醒]',
@@ -67,6 +135,7 @@ export function buildReminder(input) {
   ].join('\n');
 }
 
+/** 构造文档审查审计事件元数据。 */
 export function buildAuditEvent(input) {
   const { paths, modes } = inspectDocumentReview(input);
   const event = {
@@ -83,22 +152,35 @@ export function buildAuditEvent(input) {
 function appendAuditEvent(event) {
   if (!event.emitted) return;
   try {
+    const auditLogPath = getAuditLogPath();
     mkdirSync(path.dirname(auditLogPath), { recursive: true, mode: 0o700 });
-    chmodSync(path.dirname(auditLogPath), 0o700);
+    if (process.platform !== 'win32') chmodSync(path.dirname(auditLogPath), 0o700);
     appendFileSync(auditLogPath, `${JSON.stringify({ timestamp: new Date().toISOString(), ...event })}\n`);
-    chmodSync(auditLogPath, 0o600);
+    if (process.platform !== 'win32') chmodSync(auditLogPath, 0o600);
   } catch {
-    // 审计失败不能阻断正常工具调用。
+    // 审计失败不能阻断正常工具调用
   }
+}
+
+/** 处理 PostToolUse 事件，登记待审状态、写审计日志并返回提醒。 */
+export function handleDocumentReviewPostTool(input) {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) return null;
+  const inspected = inspectDocumentReview(input);
+  if (inspected.modes.length === 0) return null;
+
+  recordPendingStopDocReview(input, inspected);
+  appendAuditEvent(buildAuditEvent(input));
+
+  const systemMessage = buildReminder(input);
+  return systemMessage ? { systemMessage } : null;
 }
 
 if (isDirectExecution(import.meta.url)) {
   try {
     const input = JSON.parse(readFileSync(0, 'utf8') || '{}');
-    const systemMessage = buildReminder(input);
-    appendAuditEvent(buildAuditEvent(input));
-    if (systemMessage) process.stdout.write(JSON.stringify({ systemMessage }));
+    const output = handleDocumentReviewPostTool(input);
+    if (output) writeJson(output);
   } catch {
-    // Hook 输入异常时静默退出，不能阻断正常工具调用。
+    // Hook 输入异常时静默退出，不能阻断正常工具调用
   }
 }

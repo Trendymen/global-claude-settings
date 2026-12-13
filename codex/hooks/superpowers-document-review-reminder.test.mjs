@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, rm, stat } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -142,10 +142,22 @@ test('审计事件只记录触发元数据，不记录 patch 内容', () => {
   assert.doesNotMatch(JSON.stringify(event), /secret-content/);
 });
 
-test('CLI 写入可审计的文档审查事件', async () => {
+test('CLI 写入可审计的文档审查事件并记录 pendingStopDocReview', async () => {
   const directory = await mkdtemp(path.join(tmpdir(), 'codex-doc-review-'));
   const logPath = path.join(directory, 'audit.jsonl');
+  const stateDir = path.join(directory, 'hook-state');
+  const transcriptPath = path.join(directory, 'transcript.jsonl');
   try {
+    const firstChunk = `${JSON.stringify({ type: 'session_meta', payload: { id: 's1' } })}\n`;
+    await writeFile(transcriptPath, firstChunk, 'utf8');
+    const firstOffset = Buffer.byteLength(firstChunk, 'utf8');
+
+    const baseEnv = {
+      ...process.env,
+      CODEX_SUPERPOWERS_DOCUMENT_REVIEW_LOG: logPath,
+      CODEX_HOOK_STATE_DIR: stateDir,
+    };
+
     const result = spawnSync(
       process.execPath,
       [DOCUMENT_REVIEW_HOOK_PATH],
@@ -153,12 +165,13 @@ test('CLI 写入可审计的文档审查事件', async () => {
         input: JSON.stringify({
           tool_name: 'exec',
           session_id: 'session-audit',
+          transcript_path: transcriptPath,
           tool_input: {
             source: 'const patch = "*** Begin Patch\\n*** Add File: /tmp/docs/superpowers/specs/audit-cli.md\\n+secret-content";',
           },
         }),
         encoding: 'utf8',
-        env: { ...process.env, CODEX_SUPERPOWERS_DOCUMENT_REVIEW_LOG: logPath },
+        env: baseEnv,
       },
     );
 
@@ -173,6 +186,51 @@ test('CLI 写入可审计的文档审查事件', async () => {
     if (process.platform !== 'win32') {
       assert.equal(logStat.mode & 0o777, 0o600);
     }
+
+    const statePath = path.join(stateDir, 'session-audit.json');
+    const firstState = JSON.parse(await readFile(statePath, 'utf8'));
+    assert.deepEqual(firstState.pendingStopDocReview?.paths, ['/tmp/docs/superpowers/specs/audit-cli.md']);
+    assert.deepEqual(firstState.pendingStopDocReview?.modes, ['SPEC_DOCUMENT']);
+    assert.equal(firstState.pendingStopDocReview?.transcriptOffsetAtWrite, firstOffset);
+
+    // 追加 transcript 并连续写入 Spec（重复路径）与 Plan，验证合并去重与刷新偏移
+    const secondChunk = `${firstChunk}${JSON.stringify({ type: 'response_item', payload: { type: 'message' } })}\n`;
+    await writeFile(transcriptPath, secondChunk, 'utf8');
+    const secondOffset = Buffer.byteLength(secondChunk, 'utf8');
+
+    const secondRes = spawnSync(
+      process.execPath,
+      [DOCUMENT_REVIEW_HOOK_PATH],
+      {
+        input: JSON.stringify({
+          tool_name: 'apply_patch',
+          session_id: 'session-audit',
+          transcript_path: transcriptPath,
+          tool_input: {
+            command: [
+              '*** Begin Patch',
+              '*** Update File: /tmp/docs/superpowers/specs/audit-cli.md',
+              '+updated',
+              '*** Add File: docs/superpowers/plans/audit-plan.md',
+              '+plan',
+              '*** End Patch',
+            ].join('\n'),
+          },
+        }),
+        encoding: 'utf8',
+        env: baseEnv,
+      },
+    );
+
+    assert.equal(secondRes.status, 0, secondRes.stderr);
+    const mergedState = JSON.parse(await readFile(statePath, 'utf8'));
+    assert.deepEqual(mergedState.pendingStopDocReview?.paths, [
+      '/tmp/docs/superpowers/specs/audit-cli.md',
+      'docs/superpowers/plans/audit-plan.md',
+    ]);
+    assert.deepEqual(mergedState.pendingStopDocReview?.modes, ['SPEC_DOCUMENT', 'PLAN_DOCUMENT']);
+    assert.equal(mergedState.pendingStopDocReview?.transcriptOffsetAtWrite, secondOffset);
+    assert.ok(mergedState.pendingStopDocReview?.transcriptPath);
   } finally {
     await rm(directory, { recursive: true, force: true });
   }
