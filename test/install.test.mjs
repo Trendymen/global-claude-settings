@@ -15,6 +15,7 @@ import {
   renderCodexConfig,
   resolveFilePlan,
   resolvePullDiagnostics,
+  resolveStatusReport,
 } from '../src/install-core.mjs';
 import { executePlan, runCli, runInstall } from '../src/install.mjs';
 import { isInsideCreatorFramework } from '../codex/hooks/creatorframework-root.mjs';
@@ -1664,3 +1665,188 @@ test('codex:config.toml 缺少模板内容时拒绝降级并明确提示受控 T
     (err) => err instanceof ConfigMergeError && err.exitCode === 3 && /受控 TOML/.test(err.message),
   );
 });
+
+test('resolveStatusReport 校验 codex:config.toml 仓库模板异常状态并抛出指向仓库路径的 ConfigMergeError', () => {
+  const intent = buildInstallIntent({
+    platform: 'darwin',
+    homeDir: '/Users/name',
+    repoRoot: '/repo',
+    args: parseCliArgs(['--status', '--target', 'codex']),
+  });
+  const repoPath = '/repo/codex/config.toml';
+  const homePath = '/Users/name/.codex/config.toml';
+  const validHome = { exists: true, isDirectory: false, raw: '[features]\nhooks = true\n' };
+
+  for (const [label, badRepoEntry] of [
+    ['仓库模板是目录', { exists: true, isDirectory: true }],
+    ['仓库模板是悬空符号链接', { exists: true, isDirectory: false, isDanglingSymlink: true }],
+    ['仓库模板缺少 raw 字符串', { exists: true, isDirectory: false }],
+  ]) {
+    assert.throws(
+      () =>
+        resolveStatusReport(intent, {
+          repoEntries: { [repoPath]: badRepoEntry },
+          homeEntries: { [homePath]: validHome },
+        }),
+      (err) =>
+        err instanceof ConfigMergeError &&
+        err.exitCode === 3 &&
+        err.message.includes(repoPath) &&
+        !err.message.includes(homePath),
+      `${label} 应抛指向仓库路径的 ConfigMergeError`,
+    );
+  }
+});
+
+test('codex:config.toml 仓库模板语法损坏时三处入口均精准报仓库模板路径而非本机路径', () => {
+  const repoPath = '/repo/codex/config.toml';
+  const homePath = '/Users/name/.codex/config.toml';
+  const brokenTemplate = '[unclosed\n[features]\nhooks = true\n';
+  const validHomeRaw = '[features]\nhooks = true\n';
+
+  const assertRepoPathError = (err) =>
+    err instanceof ConfigMergeError &&
+    err.exitCode === 3 &&
+    err.message.includes(repoPath) &&
+    !err.message.includes(homePath);
+
+  // 1. resolveFilePlan（restore 入口）
+  const restoreIntent = buildInstallIntent({
+    platform: 'darwin',
+    homeDir: '/Users/name',
+    repoRoot: '/repo',
+    args: parseCliArgs(['--target', 'codex']),
+  });
+  assert.throws(
+    () =>
+      resolveFilePlan(restoreIntent, {
+        timestamp: '20260819000000000',
+        sources: { [repoPath]: { exists: true, isDirectory: false, raw: brokenTemplate } },
+        paths: { [homePath]: { exists: true, isDirectory: false, raw: validHomeRaw } },
+      }),
+    assertRepoPathError,
+    'resolveFilePlan 模板损坏时应报仓库模板路径',
+  );
+
+  // 2. resolvePullDiagnostics（pull 诊断入口）
+  const pullIntent = buildInstallIntent({
+    platform: 'darwin',
+    homeDir: '/Users/name',
+    repoRoot: '/repo',
+    args: parseCliArgs(['--pull-from-home', '--target', 'codex']),
+  });
+  assert.throws(
+    () =>
+      resolvePullDiagnostics(pullIntent, {
+        diagnostics: {
+          [homePath]: {
+            exists: true,
+            isDirectory: false,
+            raw: validHomeRaw,
+            repoExists: true,
+            repoRaw: brokenTemplate,
+          },
+        },
+      }),
+    assertRepoPathError,
+    'resolvePullDiagnostics 模板损坏时应报仓库模板路径',
+  );
+
+  // 3. resolveStatusReport（status 入口）
+  const statusIntent = buildInstallIntent({
+    platform: 'darwin',
+    homeDir: '/Users/name',
+    repoRoot: '/repo',
+    args: parseCliArgs(['--status', '--target', 'codex']),
+  });
+  assert.throws(
+    () =>
+      resolveStatusReport(statusIntent, {
+        repoEntries: { [repoPath]: { exists: true, isDirectory: false, raw: brokenTemplate } },
+        homeEntries: { [homePath]: { exists: true, isDirectory: false, raw: validHomeRaw } },
+      }),
+    assertRepoPathError,
+    'resolveStatusReport 模板损坏时应报仓库模板路径',
+  );
+});
+
+test('--pull-from-home 默认 --target all 同步输出 Codex 与 Antigravity 联合漂移且互不覆写模板', () => withFixture(({ repoRoot, homeDir, codexHome }) => {
+  const repoCodexConfigPath = path.join(repoRoot, 'codex', 'config.toml');
+  const repoAgConfigPath = path.join(repoRoot, 'antigravity', 'config.template.json');
+  const repoSettingsPath = path.join(repoRoot, 'antigravity', 'claude-mem', 'settings.template.json');
+  fs.mkdirSync(path.dirname(repoAgConfigPath), { recursive: true });
+  fs.mkdirSync(path.dirname(repoSettingsPath), { recursive: true });
+
+  const agConfigTpl = fs.readFileSync(path.join(REPO_ROOT, 'antigravity', 'config.template.json'), 'utf8');
+  const settingsTpl = fs.readFileSync(
+    path.join(REPO_ROOT, 'antigravity', 'claude-mem', 'settings.template.json'),
+    'utf8',
+  );
+  fs.writeFileSync(repoCodexConfigPath, CONTROLLED_CODEX_TEMPLATE);
+  fs.writeFileSync(repoAgConfigPath, agConfigTpl);
+  fs.writeFileSync(repoSettingsPath, settingsTpl);
+
+  const normalizedCodexHome = codexHome.replaceAll('\\', '/');
+  const codexSecret = 'sk-codex-joint-secret-111';
+  const claudeMemSecret = 'sk-claudemem-joint-secret-222';
+
+  fs.mkdirSync(codexHome, { recursive: true });
+  fs.writeFileSync(
+    path.join(codexHome, 'config.toml'),
+    [
+      '[model_providers.custom]',
+      `experimental_bearer_token = "${codexSecret}"`,
+      '',
+      '[features]',
+      'hooks = false',
+      '',
+      '[[hooks.UserPromptSubmit]]',
+      'matcher = ".*"',
+      '[[hooks.UserPromptSubmit.hooks]]',
+      'type = "command"',
+      `command = 'node "${normalizedCodexHome}/hooks/a.mjs"'`,
+      '',
+    ].join('\n'),
+  );
+
+  const agConfigDir = path.join(homeDir, '.gemini', 'config');
+  const claudeMemDir = path.join(homeDir, '.claude-mem');
+  fs.mkdirSync(agConfigDir, { recursive: true });
+  fs.mkdirSync(claudeMemDir, { recursive: true });
+
+  const agHomeObj = JSON.parse(agConfigTpl);
+  agHomeObj.userSettings.themeMode =
+    agHomeObj.userSettings.themeMode === 'THEME_MODE_DARK' ? 'THEME_MODE_LIGHT' : 'THEME_MODE_DARK';
+  fs.writeFileSync(path.join(agConfigDir, 'config.json'), JSON.stringify(agHomeObj, null, 2));
+
+  const settingsHomeObj = JSON.parse(settingsTpl);
+  settingsHomeObj.CLAUDE_MEM_MODE =
+    settingsHomeObj.CLAUDE_MEM_MODE === 'code--en' ? 'code' : 'code--en';
+  settingsHomeObj.CLAUDE_MEM_OPENAI_COMPAT_API_KEY = claudeMemSecret;
+  fs.writeFileSync(path.join(claudeMemDir, 'settings.json'), JSON.stringify(settingsHomeObj, null, 2));
+
+  const io = makeIo();
+  const code = runCli({
+    argv: ['--pull-from-home'],
+    platform: HOST,
+    homeDir,
+    repoRoot,
+    io,
+    fs,
+    now: FIXED_NOW,
+  });
+  assert.equal(code, 0, io.errors.join('\n'));
+
+  // 三份仓库模板均不得被覆写
+  assert.equal(fs.readFileSync(repoCodexConfigPath, 'utf8'), CONTROLLED_CODEX_TEMPLATE);
+  assert.equal(fs.readFileSync(repoAgConfigPath, 'utf8'), agConfigTpl);
+  assert.equal(fs.readFileSync(repoSettingsPath, 'utf8'), settingsTpl);
+
+  // 三份只读漂移摘要同步输出且零敏感值泄露
+  const output = io.lines.join('\n');
+  assert.match(output, /\[drift\] codex:config\.toml .*features\.hooks/);
+  assert.match(output, /\[drift\] antigravity:config\.json .*userSettings\.themeMode/);
+  assert.match(output, /\[drift\] antigravity:claude-mem\/settings\.json .*CLAUDE_MEM_MODE/);
+  assert.equal(output.includes(codexSecret), false);
+  assert.equal(output.includes(claudeMemSecret), false);
+}));

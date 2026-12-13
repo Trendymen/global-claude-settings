@@ -912,25 +912,29 @@ export function resolveFilePlan(intent, fileState = {}) {
       if (targetExists && targetRecord?.isDanglingSymlink) {
         throw new ConfigMergeError(`${configLabel} 目标是悬空符号链接: ${entry.target}`);
       }
-      if (entry.mergeSpec.type !== 'skills-json' && sourceRecord?.raw === undefined) {
+      if (entry.mergeSpec.type !== 'skills-json' && typeof sourceRecord?.raw !== 'string') {
         throw new ConfigMergeError(`${configLabel} 合并缺少模板内容，拒绝降级为整文件覆盖: ${entry.source}`);
       }
-      const mergeResult =
-        entry.mergeSpec.type === 'codex-toml'
-          ? mergeCodexConfigToml({
-              existingRaw: targetExists ? targetRecord.raw : undefined,
-              templateRendered: renderCodexConfig(sourceRecord.raw, intent.codexHome),
-              codexHome: intent.codexHome,
-              tableKeys: entry.mergeSpec.tableKeys,
-              mcpServers: entry.mergeSpec.mcpServers,
-              filePath: entry.homePath ?? entry.target,
-            })
-          : runControlledJsonMerge(
-              entry,
-              targetExists ? targetRecord.raw : undefined,
-              sourceRecord?.raw,
-              intent,
-            );
+      let mergeResult;
+      if (entry.mergeSpec.type === 'codex-toml') {
+        const templateRendered = renderCodexConfig(sourceRecord.raw, intent.codexHome);
+        parseTomlBlocks(templateRendered, entry.repoPath ?? entry.source);
+        mergeResult = mergeCodexConfigToml({
+          existingRaw: targetExists ? targetRecord.raw : undefined,
+          templateRendered,
+          codexHome: intent.codexHome,
+          tableKeys: entry.mergeSpec.tableKeys,
+          mcpServers: entry.mergeSpec.mcpServers,
+          filePath: entry.homePath ?? entry.target,
+        });
+      } else {
+        mergeResult = runControlledJsonMerge(
+          entry,
+          targetExists ? targetRecord.raw : undefined,
+          sourceRecord?.raw,
+          intent,
+        );
+      }
       if (targetExists && !mergeResult.changed) {
         plan.push({ type: 'skip', source: entry.source, target: entry.target, reason: 'unchanged' });
         continue;
@@ -1009,7 +1013,7 @@ export function resolveFilePlan(intent, fileState = {}) {
       continue;
     }
 
-    // 普通文件（含 codex-config / home-text / sidecar-json / none）
+    // 普通文件（含 home-text / sidecar-json / sidecar-prompt / none；下方 transform 仅兼容无 mergeSpec 手动条目）
     const renderedContent =
       sourceRecord?.raw !== undefined ? renderFileByMode(entry, sourceRecord.raw, intent) : undefined;
     if (targetExists && renderedContent !== undefined && targetRecord?.raw !== undefined && targetRecord.raw === renderedContent) {
@@ -1093,7 +1097,11 @@ export function resolvePullDiagnostics(intent, fileState = {}) {
       // 先校验本机 TOML 合法性，即使仓库模板缺失也不漏拦损坏文件
       parseTomlBlocks(homeRecord.raw, diag.homePath);
       if (repoRaw === undefined) continue;
+      if (typeof repoRaw !== 'string') {
+        throw new ConfigMergeError(`${configLabel} 合并缺少模板内容: ${diag.repoPath}`);
+      }
       const templateRendered = renderCodexConfig(repoRaw, intent.codexHome);
+      parseTomlBlocks(templateRendered, diag.repoPath);
       const drift = diagnoseCodexConfigTomlDrift({
         existingRaw: homeRecord.raw,
         templateRendered,
@@ -1158,7 +1166,17 @@ export function resolveStatusReport(intent, statusState = {}) {
         throw new ConfigMergeError(`${configLabel} 目标是悬空符号链接: ${entry.homePath}`);
       }
       if (entry.mergeSpec.type === 'codex-toml') {
+        if (repoInfo.isDirectory) {
+          throw new ConfigMergeError(`${configLabel} 模板预期为文件但实际是目录: ${entry.repoPath}`);
+        }
+        if (repoInfo.isDanglingSymlink) {
+          throw new ConfigMergeError(`${configLabel} 模板是悬空符号链接: ${entry.repoPath}`);
+        }
+        if (typeof repoInfo.raw !== 'string') {
+          throw new ConfigMergeError(`${configLabel} 合并缺少模板内容: ${entry.repoPath}`);
+        }
         const templateRendered = renderCodexConfig(repoInfo.raw, intent.codexHome);
+        parseTomlBlocks(templateRendered, entry.repoPath);
         const mergeResult = mergeCodexConfigToml({
           existingRaw: homeInfo.raw,
           templateRendered,
