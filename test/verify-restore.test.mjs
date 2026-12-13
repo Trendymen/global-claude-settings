@@ -362,21 +362,43 @@ test('VERIFY_TARGET=antigravity（无需 CODEX_HOME）与 VERIFY_TARGET=all 覆�
       });
       assert.equal(ok.status, 0, ok.stderr);
 
-      // 删除老机 Codex config.toml 保留哨兵项、受管段或 hooks/lib/hook-utils.mjs 时应返回退出码 1
+      // 删除老机 Codex config.toml 保留哨兵项、受管段、或构造假通过变异时均应返回退出码 1
       const codexConfigPath = path.join(codexHome, 'config.toml');
       const origCodexConfig = fs.readFileSync(codexConfigPath, 'utf8');
+      const modelMovedIntoFeatures = origCodexConfig
+        .replace(/^model\s*=\s*"gpt-6\.2-sol"\r?\n/m, '')
+        .replace(/^\[features\]$/m, '[features]\nmodel = "gpt-6.2-sol"');
+      const withoutPostCompactHooks = origCodexConfig.replace(
+        /\[\[hooks\.PostCompact\.hooks\]\][\s\S]*?(?=\r?\n\[\[|\r?\n\[|$)/,
+        '',
+      );
+      const workspaceOnlyInComment = origCodexConfig.replace(
+        ', "--workspace=/"]',
+        ']\n# "--workspace=/"',
+      );
+      const duplicatedFeaturesTable = `${origCodexConfig}\n[features]\nfoo = true\n`;
+      const deprecatedTimeoutKey = origCodexConfig.replace(/^timeout\s*=\s*(\d+)/m, 'timeoutSec = $1');
+
       for (const [label, mutated] of [
         ['model', origCodexConfig.replace('model = "gpt-6.2-sol"', 'model = "gpt-5.6-terra"')],
+        ['model-moved-into-features', modelMovedIntoFeatures],
         ['model_providers.custom', origCodexConfig.replace('[model_providers.custom]', '[model_providers.other]')],
         ['base_url', origCodexConfig.replace('base_url = "https://ci.example/v1"', 'base_url = "https://other.example/v1"')],
         ['projects', origCodexConfig.replace('[projects."/ci/kept-project"]', '[projects."/other"]')],
         ['hooks.state', origCodexConfig.replace('[hooks.state."ci:key"]', '[hooks.state."other"]')],
         ['workspace', origCodexConfig.replace('"--workspace=/"', '')],
+        ['workspace-only-in-comment', workspaceOnlyInComment],
         ['node_repl', origCodexConfig.replace('[mcp_servers.node_repl]', '[mcp_servers.other_repl]')],
         ['playwright', origCodexConfig.replace('[mcp_servers.playwright]', '[mcp_servers.other_pw]')],
         ['ben-cocos-mcp', origCodexConfig.replace('[mcp_servers.ben-cocos-mcp]', '[mcp_servers.other_cocos]')],
-        ['hooks.Stop', origCodexConfig.replace('[[hooks.Stop]]', '[[hooks.OtherStop]]')],
+        ['features.hooks=false', origCodexConfig.replace(/^hooks\s*=\s*true$/m, 'hooks = false')],
+        ['duplicated-features', duplicatedFeaturesTable],
+        ['hooks.Stop-renamed', origCodexConfig.replace('[[hooks.Stop]]', '[[hooks.OtherStop]]')],
+        ['hooks.Stop-commented', origCodexConfig.replace('[[hooks.Stop]]', '# [[hooks.Stop]]')],
+        ['hooks.PostCompact.hooks-deleted', withoutPostCompactHooks],
+        ['hooks-deprecated-timeoutSec', deprecatedTimeoutKey],
       ]) {
+        assert.notEqual(mutated, origCodexConfig, `变异用例 ${label} 未改动配置文本`);
         fs.writeFileSync(codexConfigPath, mutated, 'utf8');
         const badCodexCfg = runVerify({
           VERIFY_TARGET: 'codex',
@@ -386,6 +408,32 @@ test('VERIFY_TARGET=antigravity（无需 CODEX_HOME）与 VERIFY_TARGET=all 覆�
         });
         assert.equal(badCodexCfg.status, 1, `老机保留态破坏 ${label} 应返回退出码 1`);
       }
+
+      // 正向边界：表头带行尾注释且 chrome-devtools args 为多行数组时仍通过
+      const validWithCommentsAndMultilineArgs = origCodexConfig
+        .replace(/^\[features\]$/m, '[features] # 特性开关')
+        .replace(
+          /^args\s*=\s*\["-y", "chrome-devtools-mcp@latest", "--autoConnect", "--no-usage-statistics", "--workspace=\/"\]$/m,
+          [
+            'args = [',
+            '  "-y",',
+            '  "chrome-devtools-mcp@latest",',
+            '  "--autoConnect",',
+            '  "--no-usage-statistics",',
+            '  "--workspace=/", # macOS 定制',
+            ']',
+          ].join('\n'),
+        );
+      assert.notEqual(validWithCommentsAndMultilineArgs, origCodexConfig);
+      fs.writeFileSync(codexConfigPath, validWithCommentsAndMultilineArgs, 'utf8');
+      const okWithComments = runVerify({
+        VERIFY_TARGET: 'codex',
+        VERIFY_HOME: homeDir,
+        VERIFY_CREATORFRAMEWORK_ROOT: cfRoot,
+        VERIFY_EXPECT_PRESERVED_CONFIG: '1',
+      });
+      assert.equal(okWithComments.status, 0, okWithComments.stderr);
+
       fs.writeFileSync(codexConfigPath, origCodexConfig, 'utf8');
 
       const codexHookUtilsPath = path.join(codexHome, 'hooks', 'lib', 'hook-utils.mjs');

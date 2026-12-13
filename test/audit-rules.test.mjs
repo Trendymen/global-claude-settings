@@ -222,15 +222,29 @@ test('auditRepositoryRules 拦截白名单漂移、敏感键入库、双端角�
     );
     assert.ok(ids.has('codex-config-whitelist-missing'), `缺少 codex-config-whitelist-missing: ${[...ids]}`);
 
-    // 7. codex/config.toml 单向存在性检查允许非受控默认段，语法损坏时报错
+    // 7. codex/config.toml 单向存在性检查允许非受控默认段，语法损坏或误用 timeoutSec 时报错
     const extraTableRepo = makeRepoFixture();
     try {
       const extraCfgPath = path.join(extraTableRepo, 'codex', 'config.toml');
-      fs.appendFileSync(extraCfgPath, '\n[custom_unmanaged_defaults]\nfoo = "bar"\n');
+      const originalToml = fs.readFileSync(extraCfgPath, 'utf8');
+      fs.appendFileSync(extraCfgPath, '\n# timeoutSec = 5\n[custom_unmanaged_defaults]\nfoo = "bar"\n');
       const extraReport = auditRepositoryRules({ repoRoot: extraTableRepo });
       assert.equal(extraReport.ok, true, JSON.stringify(extraReport.findings, null, 2));
 
-      fs.appendFileSync(extraCfgPath, '\n[unclosed\n');
+      // 非注释行使用旧键名 timeoutSec 必须拦截
+      const withDeprecatedTimeout = originalToml.replace(/^timeout\s*=\s*(\d+)/m, 'timeoutSec = $1');
+      assert.notEqual(withDeprecatedTimeout, originalToml, '模板应使用 timeout 键名');
+      fs.writeFileSync(extraCfgPath, withDeprecatedTimeout);
+      const deprecatedTimeoutReport = auditRepositoryRules({ repoRoot: extraTableRepo });
+      assert.equal(deprecatedTimeoutReport.ok, false);
+      assert.ok(
+        deprecatedTimeoutReport.findings.some(
+          (f) => f.severity === 'error' && f.ruleId === 'codex-hook-deprecated-timeout-key',
+        ),
+        `缺少 codex-hook-deprecated-timeout-key: ${JSON.stringify(deprecatedTimeoutReport.findings)}`,
+      );
+
+      fs.writeFileSync(extraCfgPath, `${originalToml}\n[unclosed\n`);
       const invalidReport = auditRepositoryRules({ repoRoot: extraTableRepo });
       assert.equal(invalidReport.ok, false);
       assert.ok(

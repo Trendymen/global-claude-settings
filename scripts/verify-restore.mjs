@@ -31,9 +31,25 @@ const EXPECTED_CODEX_HOOK_FILES = [
 
 const EXPECTED_CODEX_HOOK_LIBS = ['compaction-guard.mjs', 'hook-utils.mjs'];
 
-const EXPECTED_CODEX_REGISTERED_HOOKS = EXPECTED_CODEX_HOOK_FILES.filter(
-  (name) => name !== 'creatorframework-root.mjs',
-);
+const EXPECTED_CODEX_HOOK_BINDINGS = [
+  ['SessionStart', 'session-compaction-reinject.mjs'],
+  ['PostCompact', 'session-compaction-reinject.mjs'],
+  ['UserPromptSubmit', 'session-context-guard.mjs'],
+  ['UserPromptSubmit', 'superpowers-reminder.mjs'],
+  ['UserPromptSubmit', 'creatorframework-agents-reminder.mjs'],
+  ['PreToolUse', 'safe-git-grep.mjs'],
+  ['PreToolUse', 'creatorframework-pre-tool-guard.mjs'],
+  ['PreToolUse', 'enforce-plain-comments.mjs'],
+  ['PreToolUse', 'no-chrome-bring-to-front.mjs'],
+  ['PreToolUse', 'prefer-node-script.mjs'],
+  ['PreToolUse', 'ask-user-question-validator.mjs'],
+  ['PostToolUse', 'creatorframework-rule-sync-reminder.mjs'],
+  ['PostToolUse', 'creatorframework-tscheck-reminder.mjs'],
+  ['PostToolUse', 'superpowers-document-review-reminder.mjs'],
+  ['PostToolUse', 'creatorframework-post-tool-tracker.mjs'],
+  ['SubagentStart', 'subagent-review-tracker.mjs'],
+  ['Stop', 'stop-guard.mjs'],
+];
 
 const EXPECTED_CODEX_AGENTS = ['architect.toml', 'explorer.toml', 'general.toml', 'reviewer.toml'];
 
@@ -293,18 +309,179 @@ function verifyShared(cfg) {
   }
 }
 
-function extractTomlTableSection(config, exactHeader) {
-  const lines = config.split(/\r?\n/);
-  const startIdx = lines.findIndex((line) => line.trim() === exactHeader);
-  if (startIdx === -1) return null;
-  let endIdx = lines.length;
-  for (let i = startIdx + 1; i < lines.length; i += 1) {
-    if (lines[i].trim().startsWith('[')) {
-      endIdx = i;
+// 剥离单行 TOML 行尾注释，保留引号里的 # 字符
+function stripTomlLineComment(line) {
+  let quote = null;
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line[i];
+    if (quote === '"') {
+      if (ch === '\\') {
+        i += 1;
+        continue;
+      }
+      if (ch === '"') quote = null;
+      continue;
+    }
+    if (quote === "'") {
+      if (ch === "'") quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (ch === '#') return line.slice(0, i);
+  }
+  return line;
+}
+
+// 扫描单行 TOML，更新多行引号与数组括号深度并返回去注释后的文本
+function scanTomlLine(line, state) {
+  let idx = 0;
+  let codeEnd = line.length;
+
+  while (idx < line.length) {
+    if (state.multilineQuote === '"""') {
+      if (line[idx] === '\\') {
+        idx += 2;
+        continue;
+      }
+      if (line.startsWith('"""', idx)) {
+        state.multilineQuote = null;
+        idx += 3;
+        continue;
+      }
+      idx += 1;
+      continue;
+    }
+    if (state.multilineQuote === "'''") {
+      if (line.startsWith("'''", idx)) {
+        state.multilineQuote = null;
+        idx += 3;
+        continue;
+      }
+      idx += 1;
+      continue;
+    }
+
+    const ch = line[idx];
+    if (ch === '#') {
+      codeEnd = idx;
       break;
     }
+    if (line.startsWith('"""', idx)) {
+      state.multilineQuote = '"""';
+      idx += 3;
+      continue;
+    }
+    if (line.startsWith("'''", idx)) {
+      state.multilineQuote = "'''";
+      idx += 3;
+      continue;
+    }
+    if (ch === '"') {
+      idx += 1;
+      while (idx < line.length) {
+        if (line[idx] === '\\') {
+          idx += 2;
+          continue;
+        }
+        if (line[idx] === '"') {
+          idx += 1;
+          break;
+        }
+        idx += 1;
+      }
+      continue;
+    }
+    if (ch === "'") {
+      idx += 1;
+      while (idx < line.length && line[idx] !== "'") idx += 1;
+      if (idx < line.length) idx += 1;
+      continue;
+    }
+    if (ch === '[') {
+      state.bracketDepth += 1;
+    } else if (ch === ']' && state.bracketDepth > 0) {
+      state.bracketDepth -= 1;
+    }
+    idx += 1;
   }
-  return lines.slice(startIdx, endIdx).join('\n');
+
+  return line.slice(0, codeEnd);
+}
+
+// 按顶层区与节块拆分 TOML，避免注释、多行字符串或多行数组干扰
+function parseCodexConfigSections(config) {
+  const preambleStatements = [];
+  const sections = [];
+  let currentSection = null;
+  const state = { multilineQuote: null, bracketDepth: 0 };
+
+  for (const line of config.split(/\r?\n/)) {
+    const wasContinuation = state.multilineQuote !== null || state.bracketDepth > 0;
+    if (!wasContinuation) {
+      const headerCandidate = stripTomlLineComment(line).trim();
+      if (headerCandidate.startsWith('[[') && headerCandidate.endsWith(']]') && headerCandidate.length > 4) {
+        currentSection = {
+          kind: 'array-table',
+          name: headerCandidate.slice(2, -2).trim(),
+          statements: [],
+        };
+        sections.push(currentSection);
+        continue;
+      }
+      if (headerCandidate.startsWith('[') && headerCandidate.endsWith(']') && headerCandidate.length > 2) {
+        currentSection = {
+          kind: 'table',
+          name: headerCandidate.slice(1, -1).trim(),
+          statements: [],
+        };
+        sections.push(currentSection);
+        continue;
+      }
+    }
+
+    const codePart = scanTomlLine(line, state);
+    const targetStatements = currentSection ? currentSection.statements : preambleStatements;
+    if (wasContinuation) {
+      if (targetStatements.length > 0) {
+        targetStatements[targetStatements.length - 1] += `\n${codePart}`;
+      }
+    } else {
+      const trimmed = codePart.trim();
+      if (trimmed !== '') targetStatements.push(trimmed);
+    }
+  }
+
+  return { preambleStatements, sections };
+}
+
+function getUniqueTableSection(sections, tableName) {
+  const matches = sections.filter((sec) => sec.kind === 'table' && sec.name === tableName);
+  assert.equal(
+    matches.length,
+    1,
+    `预期 config.toml 包含且仅包含 1 个 [${tableName}] 节，实际找到 ${matches.length} 个`,
+  );
+  return matches[0];
+}
+
+// 提取单行 TOML 字符串值，支持单引号字面量与双引号转义
+function parseTomlSingleLineString(rawValue) {
+  const trimmed = rawValue.trim();
+  if (trimmed.length < 2) return null;
+  if (trimmed.startsWith("'") && trimmed.endsWith("'")) {
+    return trimmed.slice(1, -1);
+  }
+  if (trimmed.startsWith('"') && trimmed.endsWith('"')) {
+    try {
+      return JSON.parse(trimmed);
+    } catch {
+      return null;
+    }
+  }
+  return null;
 }
 
 function verifyCodex(cfg) {
@@ -333,59 +510,93 @@ function verifyCodex(cfg) {
   assert.ok(config.includes(hooksPrefix), 'config.toml 应包含渲染后的 hook 路径前缀: ' + hooksPrefix);
 
   if (cfg.expectPreservedConfig) {
-    // 校验老机个人配置哨兵项完整保留
-    assert.match(config, /^model\s*=\s*"gpt-6\.2-sol"/m, '预期保留老机 config.toml 的 model = "gpt-6.2-sol"');
-    const providerSection = extractTomlTableSection(config, '[model_providers.custom]');
-    assert.ok(
-      providerSection && /^base_url\s*=\s*"https:\/\/ci\.example\/v1"/m.test(providerSection),
-      '预期保留老机 config.toml 的 [model_providers.custom] 与 base_url = "https://ci.example/v1"',
-    );
-    assert.match(
-      config,
-      /^\[projects\."\/ci\/kept-project"\]/m,
-      '预期保留老机 config.toml 的 [projects."/ci/kept-project"]',
-    );
-    assert.match(
-      config,
-      /^\[hooks\.state\."ci:key"\]/m,
-      '预期保留老机 config.toml 的 [hooks.state."ci:key"]',
-    );
-    const chromeMcpSection = extractTomlTableSection(config, '[mcp_servers.chrome-devtools]');
-    assert.ok(
-      chromeMcpSection && chromeMcpSection.includes('"--workspace=/"'),
-      '预期保留老机 config.toml 的 chrome-devtools "--workspace=/" 参数',
-    );
-    assert.match(
-      config,
-      /^\[mcp_servers\.node_repl\]/m,
-      '预期保留老机 config.toml 的 [mcp_servers.node_repl]',
+    const { preambleStatements, sections } = parseCodexConfigSections(config);
+
+    // 校验顶层 model 位于首个表头之前的非注释区域
+    assert.equal(
+      preambleStatements.some((stmt) => /^model\s*=\s*"gpt-6\.2-sol"$/.test(stmt)),
+      true,
+      '预期在顶层区域保留老机 config.toml 的 model = "gpt-6.2-sol"',
     );
 
-    // 校验受控表键、受管 Hooks 与缺失受控 MCP 已合并生效
-    const featuresSection = extractTomlTableSection(config, '[features]');
+    // 校验关键老机保留单表节唯一存在且关键值完好
+    const providerSection = getUniqueTableSection(sections, 'model_providers.custom');
+    assert.equal(
+      providerSection.statements.some((stmt) => /^base_url\s*=\s*"https:\/\/ci\.example\/v1"$/.test(stmt)),
+      true,
+      '预期保留老机 config.toml 的 [model_providers.custom] 与 base_url = "https://ci.example/v1"',
+    );
+    getUniqueTableSection(sections, 'projects."/ci/kept-project"');
+    getUniqueTableSection(sections, 'hooks.state."ci:key"');
+    getUniqueTableSection(sections, 'mcp_servers.node_repl');
+
+    const chromeMcpSection = getUniqueTableSection(sections, 'mcp_servers.chrome-devtools');
+    const chromeArgsStmt = chromeMcpSection.statements.find((stmt) => /^args\s*=/.test(stmt));
     assert.ok(
-      featuresSection && /^hooks\s*=\s*true/m.test(featuresSection),
+      chromeArgsStmt &&
+        /(?:^|[\[,]\s*)(?:"--workspace=\/"|'--workspace=\/')\s*(?:,|\]|$)/.test(
+          chromeArgsStmt.replace(/^args\s*=\s*/, ''),
+        ),
+      '预期保留老机 config.toml 的 chrome-devtools 非注释 args "--workspace=/" 参数',
+    );
+
+    // 校验受控表键与缺失受控 MCP 已合并且不重复定义表头
+    const featuresSection = getUniqueTableSection(sections, 'features');
+    assert.equal(
+      featuresSection.statements.some((stmt) => /^hooks\s*=\s*true$/.test(stmt)),
+      true,
       '预期合并受控开关 features.hooks = true',
     );
-    for (const hookTable of [
-      '[[hooks.SessionStart]]',
-      '[[hooks.PostCompact]]',
-      '[[hooks.UserPromptSubmit]]',
-      '[[hooks.PreToolUse]]',
-      '[[hooks.PostToolUse]]',
-      '[[hooks.SubagentStart]]',
-      '[[hooks.Stop]]',
-    ]) {
-      assert.ok(config.includes(hookTable), `预期老机合并后的 config.toml 包含 ${hookTable}`);
+    getUniqueTableSection(sections, 'mcp_servers.playwright');
+    getUniqueTableSection(sections, 'mcp_servers.ben-cocos-mcp');
+
+    // 按 [[hooks.<Event>]] 与紧随其后的 [[hooks.<Event>.hooks]] 提取真实绑定
+    const actualManagedBindings = [];
+    let currentHookEvent = null;
+    for (const sec of sections) {
+      if (sec.kind === 'array-table') {
+        const eventMatch = sec.name.match(/^hooks\.([^.]+)$/);
+        if (eventMatch) {
+          currentHookEvent = eventMatch[1];
+          continue;
+        }
+        if (currentHookEvent !== null && sec.name === `hooks.${currentHookEvent}.hooks`) {
+          const cmdStmt = sec.statements.find((stmt) => /^command\s*=/.test(stmt));
+          const cmdVal = cmdStmt ? parseTomlSingleLineString(cmdStmt.replace(/^command\s*=\s*/, '')) : null;
+          if (cmdVal && cmdVal.startsWith(hooksPrefix)) {
+            const tail = cmdVal.slice(hooksPrefix.length);
+            const endQuote = tail.indexOf('"');
+            const scriptName = endQuote === -1 ? '' : tail.slice(0, endQuote);
+            assert.equal(
+              sec.statements.some((stmt) => /^timeoutSec\s*=/.test(stmt)),
+              false,
+              `受管 Hook ${currentHookEvent} -> ${scriptName} 不应使用无效键名 timeoutSec`,
+            );
+            assert.equal(
+              sec.statements.some((stmt) => /^timeout\s*=\s*[1-9]\d*$/.test(stmt)),
+              true,
+              `受管 Hook ${currentHookEvent} -> ${scriptName} 缺少有效 timeout 键`,
+            );
+            actualManagedBindings.push(`${currentHookEvent} -> ${scriptName}`);
+          }
+          continue;
+        }
+      }
+      currentHookEvent = null;
     }
-    for (const scriptName of EXPECTED_CODEX_REGISTERED_HOOKS) {
+
+    const expectedBindings = EXPECTED_CODEX_HOOK_BINDINGS.map(([event, script]) => `${event} -> ${script}`);
+    assert.equal(
+      actualManagedBindings.length,
+      expectedBindings.length,
+      `预期老机合并后的 config.toml 包含 ${expectedBindings.length} 组受管 Hook 绑定，实际为 ${actualManagedBindings.length}`,
+    );
+    for (const binding of expectedBindings) {
       assert.ok(
-        config.includes(hooksPrefix + scriptName + '"'),
-        `预期老机合并后的 config.toml 已注册 ${scriptName}`,
+        actualManagedBindings.includes(binding),
+        `预期老机合并后的 config.toml 包含受管 Hook 绑定: ${binding}`,
       );
     }
-    assert.match(config, /^\[mcp_servers\.playwright\]/m, '预期合并补齐 [mcp_servers.playwright]');
-    assert.match(config, /^\[mcp_servers\.ben-cocos-mcp\]/m, '预期合并补齐 [mcp_servers.ben-cocos-mcp]');
   }
 
   assertNoPlaceholdersInFile(path.join(codexHome, 'AGENTS.md'), 'CODEX_HOME/AGENTS.md');

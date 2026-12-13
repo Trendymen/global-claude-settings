@@ -225,6 +225,83 @@ function formatSize(bytes) {
   return `${(bytes / 1024).toFixed(1)} KB (${bytes} B)`;
 }
 
+// 找出 TOML 非注释且非多行字符串区域中使用 timeoutSec 键的行号
+function findDeprecatedCodexTimeoutLines(raw) {
+  const lines = raw.split(/\r?\n/);
+  const hitLines = [];
+  let multilineQuote = null;
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    if (multilineQuote === null && /^\s*(?:[A-Za-z0-9_.-]+\.)?timeoutSec\s*=/.test(line)) {
+      hitLines.push(i + 1);
+    }
+
+    let idx = 0;
+    while (idx < line.length) {
+      if (multilineQuote === '"""') {
+        if (line[idx] === '\\') {
+          idx += 2;
+          continue;
+        }
+        if (line.startsWith('"""', idx)) {
+          multilineQuote = null;
+          idx += 3;
+          continue;
+        }
+        idx += 1;
+        continue;
+      }
+      if (multilineQuote === "'''") {
+        if (line.startsWith("'''", idx)) {
+          multilineQuote = null;
+          idx += 3;
+          continue;
+        }
+        idx += 1;
+        continue;
+      }
+
+      const ch = line[idx];
+      if (ch === '#') break;
+      if (line.startsWith('"""', idx)) {
+        multilineQuote = '"""';
+        idx += 3;
+        continue;
+      }
+      if (line.startsWith("'''", idx)) {
+        multilineQuote = "'''";
+        idx += 3;
+        continue;
+      }
+      if (ch === '"') {
+        idx += 1;
+        while (idx < line.length) {
+          if (line[idx] === '\\') {
+            idx += 2;
+            continue;
+          }
+          if (line[idx] === '"') {
+            idx += 1;
+            break;
+          }
+          idx += 1;
+        }
+        continue;
+      }
+      if (ch === "'") {
+        idx += 1;
+        while (idx < line.length && line[idx] !== "'") idx += 1;
+        if (idx < line.length) idx += 1;
+        continue;
+      }
+      idx += 1;
+    }
+  }
+
+  return hitLines;
+}
+
 export function auditRepositoryRules({
   repoRoot = DEFAULT_REPO_ROOT,
   fsImpl = fs,
@@ -400,6 +477,16 @@ export function auditRepositoryRules({
         'error',
         'codex-config-invalid-toml',
         `${codexConfigRel} 不是合法 TOML: ${err.message}`,
+        codexConfigRel,
+      );
+    }
+
+    const deprecatedTimeoutLines = findDeprecatedCodexTimeoutLines(codexConfigRaw);
+    if (deprecatedTimeoutLines.length > 0) {
+      addFinding(
+        'error',
+        'codex-hook-deprecated-timeout-key',
+        `${codexConfigRel} 使用了无效 Hook 键名 timeoutSec（第 ${deprecatedTimeoutLines.join(', ')} 行），请改用 timeout`,
         codexConfigRel,
       );
     }

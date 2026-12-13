@@ -49,7 +49,7 @@ matcher = "compact"
 type = "command"
 command = 'node "{{CODEX_HOME}}/hooks/session-compaction-reinject.mjs"'
 async = false
-timeoutSec = 10
+timeout = 10
 statusMessage = "重注压缩后的会话边界与早期指令"
 
 [[hooks.PostCompact]]
@@ -58,7 +58,7 @@ matcher = "auto|manual"
 type = "command"
 command = 'node "{{CODEX_HOME}}/hooks/session-compaction-reinject.mjs"'
 async = false
-timeoutSec = 10
+timeout = 10
 statusMessage = "记录上下文压缩状态锚点"
 
 [[hooks.UserPromptSubmit]]
@@ -67,7 +67,7 @@ matcher = ".*"
 type = "command"
 command = 'node "{{CODEX_HOME}}/hooks/session-context-guard.mjs"'
 async = false
-timeoutSec = 10
+timeout = 10
 statusMessage = "记录会话输入与检查防压缩边界"
 
 [[hooks.UserPromptSubmit]]
@@ -76,7 +76,7 @@ matcher = ".*"
 type = "command"
 command = 'node "{{CODEX_HOME}}/hooks/superpowers-reminder.mjs"'
 async = false
-timeoutSec = 5
+timeout = 5
 statusMessage = "检查 Superpowers 提醒"
 
 [[hooks.UserPromptSubmit]]
@@ -85,7 +85,7 @@ matcher = ".*"
 type = "command"
 command = 'node "{{CODEX_HOME}}/hooks/creatorframework-agents-reminder.mjs"'
 async = false
-timeoutSec = 10
+timeout = 10
 statusMessage = "提醒当前项目 AGENTS.local 优先级"
 
 [[hooks.PreToolUse]]
@@ -94,7 +94,7 @@ matcher = "^(Bash|exec_command|shell|shell_command)$"
 type = "command"
 command = 'node "{{CODEX_HOME}}/hooks/safe-git-grep.mjs"'
 async = false
-timeoutSec = 5
+timeout = 5
 statusMessage = "检查 git grep 二进制安全参数"
 
 [[hooks.PreToolUse]]
@@ -103,7 +103,7 @@ matcher = "^(Bash|exec_command|shell|shell_command|apply_patch|Write|Edit|create
 type = "command"
 command = 'node "{{CODEX_HOME}}/hooks/creatorframework-pre-tool-guard.mjs"'
 async = false
-timeoutSec = 10
+timeout = 10
 statusMessage = "检查 CreatorFramework 写前规则与提交门禁"
 
 [[hooks.PreToolUse]]
@@ -112,7 +112,7 @@ matcher = "^(apply_patch|Write|Edit|create_file_code|replace_lines_code|copy_fil
 type = "command"
 command = 'node "{{CODEX_HOME}}/hooks/enforce-plain-comments.mjs"'
 async = false
-timeoutSec = 5
+timeout = 5
 statusMessage = "检查新增代码注释说人话规范"
 
 [[hooks.PreToolUse]]
@@ -121,7 +121,7 @@ matcher = "^mcp__chrome[-_]devtools__(select_page|new_page)$"
 type = "command"
 command = 'node "{{CODEX_HOME}}/hooks/no-chrome-bring-to-front.mjs"'
 async = false
-timeoutSec = 5
+timeout = 5
 statusMessage = "检查 chrome-devtools 后台焦点参数"
 
 [[hooks.PreToolUse]]
@@ -130,7 +130,7 @@ matcher = "^(Bash|exec_command|shell|shell_command|apply_patch|Write|Edit|create
 type = "command"
 command = 'node "{{CODEX_HOME}}/hooks/prefer-node-script.mjs"'
 async = false
-timeoutSec = 5
+timeout = 5
 statusMessage = "检查脚本语言偏好"
 
 [[hooks.PreToolUse]]
@@ -139,7 +139,7 @@ matcher = "^(request_user_input|functions\\.request_user_input|request_user_inpu
 type = "command"
 command = 'node "{{CODEX_HOME}}/hooks/ask-user-question-validator.mjs"'
 async = false
-timeoutSec = 5
+timeout = 5
 statusMessage = "检查结构化提问质量"
 
 [[hooks.PostToolUse]]
@@ -148,7 +148,7 @@ matcher = "^(apply_patch|Write|Edit|create_file_code|replace_lines_code|copy_fil
 type = "command"
 command = 'node "{{CODEX_HOME}}/hooks/creatorframework-rule-sync-reminder.mjs"'
 async = false
-timeoutSec = 5
+timeout = 5
 statusMessage = "提醒 CreatorFramework AI 规则同步"
 
 [[hooks.PostToolUse]]
@@ -157,7 +157,7 @@ matcher = "^(apply_patch|Write|Edit|create_file_code|replace_lines_code|copy_fil
 type = "command"
 command = 'node "{{CODEX_HOME}}/hooks/creatorframework-tscheck-reminder.mjs"'
 async = false
-timeoutSec = 10
+timeout = 10
 statusMessage = "提醒 CreatorFramework TypeScript 类型检查"
 
 [[hooks.PostToolUse]]
@@ -166,7 +166,7 @@ matcher = "^(exec|functions\\.exec|apply_patch|Write|Edit|create_file_code|repla
 type = "command"
 command = 'node "{{CODEX_HOME}}/hooks/superpowers-document-review-reminder.mjs"'
 async = false
-timeoutSec = 5
+timeout = 5
 statusMessage = "提醒 Superpowers 文档审查"
 
 [[hooks.PostToolUse]]
@@ -175,7 +175,7 @@ matcher = "^(Bash|exec_command|shell|shell_command)$"
 type = "command"
 command = 'node "{{CODEX_HOME}}/hooks/creatorframework-post-tool-tracker.mjs"'
 async = false
-timeoutSec = 10
+timeout = 10
 statusMessage = "追踪 CreatorFramework tscheck 与规则已读状态"
 
 [[hooks.SubagentStart]]
@@ -184,7 +184,7 @@ matcher = "reviewer"
 type = "command"
 command = 'node "{{CODEX_HOME}}/hooks/subagent-review-tracker.mjs"'
 async = false
-timeoutSec = 5
+timeout = 5
 statusMessage = "记录 reviewer 派发并核销待审文档"
 
 [[hooks.Stop]]
@@ -192,7 +192,7 @@ statusMessage = "记录 reviewer 派发并核销待审文档"
 type = "command"
 command = 'node "{{CODEX_HOME}}/hooks/stop-guard.mjs"'
 async = false
-timeoutSec = 10
+timeout = 10
 statusMessage = "执行 Stop 门禁与输出完整性检查"
 
 [desktop]
