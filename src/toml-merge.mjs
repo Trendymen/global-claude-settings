@@ -6,6 +6,19 @@ import { toPosixPath } from './placeholders.mjs';
 const BARE_KEY_RE = /^[A-Za-z0-9_-]+$/;
 const HOOK_GROUP_NAME_RE = /^hooks\.([^.]+)$/;
 const SHELL_META_RE = /[|&;`<>\r\n]/;
+const INLINE_TABLE_BRAND = Symbol('tomlInlineTable');
+
+const DEC_INT_RE = /^[+-]?(?:0|[1-9](?:_?\d)*)$/;
+const HEX_INT_RE = /^0x[0-9a-fA-F](?:_?[0-9a-fA-F])*$/;
+const OCT_INT_RE = /^0o[0-7](?:_?[0-7])*$/;
+const BIN_INT_RE = /^0b[01](?:_?[01])*$/;
+const FLOAT_RE =
+  /^[+-]?(?:0|[1-9](?:_?\d)*)(?:\.\d(?:_?\d)*(?:[eE][+-]?\d(?:_?\d)*)?|[eE][+-]?\d(?:_?\d)*)$/;
+const OFFSET_DATETIME_RE =
+  /^(\d{4})-(\d{2})-(\d{2})[Tt ](\d{2}):(\d{2}):(\d{2})(?:\.\d+)?(?:[Zz]|[+-](\d{2}):(\d{2}))$/;
+const LOCAL_DATETIME_RE = /^(\d{4})-(\d{2})-(\d{2})[Tt ](\d{2}):(\d{2}):(\d{2})(?:\.\d+)?$/;
+const LOCAL_DATE_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
+const LOCAL_TIME_RE = /^(\d{2}):(\d{2}):(\d{2})(?:\.\d+)?$/;
 
 function throwTomlError(detail, filePath, lineNo) {
   const target = filePath || '<toml>';
@@ -58,7 +71,11 @@ function decodeBasicEscape(text, idx, filePath, lineNo) {
       if (!/^[0-9a-fA-F]{4}$/.test(hex)) {
         throwTomlError('无效的 \\u 转义序列', filePath, lineNo);
       }
-      return { value: String.fromCodePoint(parseInt(hex, 16)), nextIdx: idx + 5 };
+      const codePoint = parseInt(hex, 16);
+      if (codePoint >= 0xd800 && codePoint <= 0xdfff) {
+        throwTomlError('无效的 Unicode 代理码点', filePath, lineNo);
+      }
+      return { value: String.fromCodePoint(codePoint), nextIdx: idx + 5 };
     }
     case 'U': {
       const hex = text.slice(idx + 1, idx + 9);
@@ -168,7 +185,12 @@ function parseTableHeader(line, startIdx, filePath, lineNo) {
   const openLen = isArrayTable ? 2 : 1;
   const closeToken = isArrayTable ? ']]' : ']';
 
-  const { canonicalName, nextIdx } = readKeyPath(line, startIdx + openLen, filePath, lineNo);
+  const { segments, canonicalName, nextIdx } = readKeyPath(
+    line,
+    startIdx + openLen,
+    filePath,
+    lineNo,
+  );
   const afterKey = skipHorizontalSpace(line, nextIdx);
   if (!line.startsWith(closeToken, afterKey)) {
     throwTomlError('表头括号未正确闭合', filePath, lineNo);
@@ -182,6 +204,7 @@ function parseTableHeader(line, startIdx, filePath, lineNo) {
   return {
     kind: isArrayTable ? 'array-table' : 'table',
     name: canonicalName,
+    segments,
     rawHeader: line,
   };
 }
@@ -205,7 +228,8 @@ function scanValueLine(line, startIdx, state, filePath, lineNo) {
         if (afterSlash >= line.length) {
           return;
         }
-        idx += 2;
+        const decoded = decodeBasicEscape(line, idx + 1, filePath, lineNo);
+        idx = decoded.nextIdx;
         continue;
       }
       if (ch === '"') {
@@ -325,6 +349,171 @@ function splitLinesPreservingTrailingFlag(raw) {
   };
 }
 
+function createTableScopeNode(
+  definedBy,
+  { lineNo = null, ownerScopeId = null, containerType = null, blockIndex = null } = {},
+) {
+  return {
+    kind: 'table',
+    definedBy,
+    lineNo,
+    ownerScopeId,
+    containerType,
+    blockIndex,
+    children: new Map(),
+  };
+}
+
+function createArrayTableScopeNode(lineNo) {
+  return {
+    kind: 'array-table',
+    lineNo,
+    elements: [],
+  };
+}
+
+function createValueScopeNode(value, meta = {}) {
+  return {
+    kind: 'value',
+    value,
+    lineNo: meta.lineNo ?? null,
+    containerType: meta.containerType ?? null,
+    blockIndex: meta.blockIndex ?? null,
+    startLine: meta.startLine ?? null,
+    endLine: meta.endLine ?? null,
+  };
+}
+
+function isInlineTableObject(value) {
+  return typeof value === 'object' && value !== null && Boolean(value[INLINE_TABLE_BRAND]);
+}
+
+function convertInlineObjectToScopeNode(obj, meta) {
+  const tableNode = createTableScopeNode('inline', {
+    lineNo: meta.lineNo,
+    ownerScopeId: meta.ownerScopeId,
+    containerType: meta.containerType,
+    blockIndex: meta.blockIndex,
+  });
+  for (const key of Object.keys(obj)) {
+    const val = obj[key];
+    if (isInlineTableObject(val)) {
+      tableNode.children.set(key, convertInlineObjectToScopeNode(val, meta));
+    } else {
+      tableNode.children.set(key, createValueScopeNode(val, meta));
+    }
+  }
+  return tableNode;
+}
+
+// 按 TOML 1.0 作用域规则注册表头并拦截重复表与表/数组表冲突
+function defineTableHeaderInScope(root, segments, kind, meta, filePath) {
+  let cursor = root;
+  for (let i = 0; i < segments.length - 1; i += 1) {
+    const seg = segments[i];
+    const existing = cursor.children.get(seg);
+    if (!existing) {
+      const implicit = createTableScopeNode('implicit', { lineNo: meta.lineNo });
+      cursor.children.set(seg, implicit);
+      cursor = implicit;
+      continue;
+    }
+    if (existing.kind === 'array-table') {
+      cursor = existing.elements[existing.elements.length - 1];
+      continue;
+    }
+    if (existing.kind === 'table') {
+      if (existing.definedBy === 'inline') {
+        throwTomlError('不能在内联表下定义子表', filePath, meta.lineNo);
+      }
+      cursor = existing;
+      continue;
+    }
+    throwTomlError('键已被值占用，不能定义子表', filePath, meta.lineNo);
+  }
+
+  const lastSeg = segments[segments.length - 1];
+  const existing = cursor.children.get(lastSeg);
+
+  if (kind === 'table') {
+    if (!existing) {
+      const node = createTableScopeNode('explicit-header', meta);
+      cursor.children.set(lastSeg, node);
+      return node;
+    }
+    if (existing.kind === 'table' && existing.definedBy === 'implicit') {
+      existing.definedBy = 'explicit-header';
+      existing.lineNo = meta.lineNo;
+      existing.ownerScopeId = meta.ownerScopeId;
+      existing.containerType = meta.containerType;
+      existing.blockIndex = meta.blockIndex;
+      return existing;
+    }
+    if (existing.kind === 'array-table') {
+      throwTomlError('标准表头与数组表头同名冲突', filePath, meta.lineNo);
+    }
+    throwTomlError('重复定义表头或与已有键冲突', filePath, meta.lineNo);
+  }
+
+  if (!existing) {
+    const arrNode = createArrayTableScopeNode(meta.lineNo);
+    const elem = createTableScopeNode('explicit-header', meta);
+    arrNode.elements.push(elem);
+    cursor.children.set(lastSeg, arrNode);
+    return elem;
+  }
+  if (existing.kind === 'array-table') {
+    const elem = createTableScopeNode('explicit-header', meta);
+    existing.elements.push(elem);
+    return elem;
+  }
+  throwTomlError('数组表头与已有表或键同名冲突', filePath, meta.lineNo);
+}
+
+// 在当前作用域注册点分键路径并校验重复键与作用域冲突
+function defineKeyPathInScope(scopeNode, segments, parsedValue, meta, filePath) {
+  let cursor = scopeNode;
+  for (let i = 0; i < segments.length - 1; i += 1) {
+    const seg = segments[i];
+    const existing = cursor.children.get(seg);
+    if (!existing) {
+      const dotted = createTableScopeNode('dotted', {
+        lineNo: meta.lineNo,
+        ownerScopeId: meta.ownerScopeId,
+        containerType: meta.containerType,
+        blockIndex: meta.blockIndex,
+      });
+      cursor.children.set(seg, dotted);
+      cursor = dotted;
+      continue;
+    }
+    if (existing.kind === 'table') {
+      if (existing.definedBy === 'inline') {
+        throwTomlError('不能通过点分键修改内联表', filePath, meta.lineNo);
+      }
+      if (existing.definedBy === 'explicit-header') {
+        throwTomlError('不能通过点分键向已显式定义的表追加键', filePath, meta.lineNo);
+      }
+      if (existing.definedBy === 'dotted' && existing.ownerScopeId !== meta.ownerScopeId) {
+        throwTomlError('不能跨作用域追加点分表键', filePath, meta.lineNo);
+      }
+      cursor = existing;
+      continue;
+    }
+    throwTomlError('点分键中间路径已被非表值占用', filePath, meta.lineNo);
+  }
+
+  const lastSeg = segments[segments.length - 1];
+  if (cursor.children.has(lastSeg)) {
+    throwTomlError('存在重复键名或与子表冲突', filePath, meta.lineNo);
+  }
+  if (isInlineTableObject(parsedValue)) {
+    cursor.children.set(lastSeg, convertInlineObjectToScopeNode(parsedValue, meta));
+  } else {
+    cursor.children.set(lastSeg, createValueScopeNode(parsedValue, meta));
+  }
+}
+
 function parseTomlDocument(raw, filePath = '<toml>') {
   if (typeof raw !== 'string') {
     throw new ConfigMergeError(`TOML 内容必须是字符串: ${filePath}`);
@@ -333,8 +522,40 @@ function parseTomlDocument(raw, filePath = '<toml>') {
   const { allLines, eol, hasTrailingNewline } = splitLinesPreservingTrailingFlag(raw);
   const headerLines = [];
   const blocks = [];
+  const scopeRoot = createTableScopeNode('explicit-header', {
+    lineNo: 1,
+    ownerScopeId: 0,
+    containerType: 'header',
+    blockIndex: null,
+  });
+
   const state = { multilineQuote: null, bracketDepth: 0, braceDepth: 0 };
   let currentBlock = null;
+  let currentScope = scopeRoot;
+  let currentScopeId = 0;
+  let nextScopeId = 1;
+  let pendingEntry = null;
+
+  const finalizePendingEntry = () => {
+    if (!pendingEntry) return;
+    const rawValueText = pendingEntry.valueChunks.join('\n');
+    const parsedValue = parseTomlValue(rawValueText, filePath, pendingEntry.lineNo);
+    defineKeyPathInScope(
+      currentScope,
+      pendingEntry.segments,
+      parsedValue,
+      {
+        lineNo: pendingEntry.lineNo,
+        ownerScopeId: currentScopeId,
+        containerType: pendingEntry.containerType,
+        blockIndex: pendingEntry.blockIndex,
+        startLine: pendingEntry.startLine,
+        endLine: pendingEntry.endLine,
+      },
+      filePath,
+    );
+    pendingEntry = null;
+  };
 
   for (let i = 0; i < allLines.length; i += 1) {
     const line = allLines[i];
@@ -343,7 +564,12 @@ function parseTomlDocument(raw, filePath = '<toml>') {
 
     if (state.multilineQuote !== null || state.bracketDepth > 0 || state.braceDepth > 0) {
       targetLines.push(line);
+      pendingEntry.valueChunks.push(line);
+      pendingEntry.endLine = targetLines.length - 1;
       scanValueLine(line, 0, state, filePath, lineNo);
+      if (state.multilineQuote === null && state.bracketDepth === 0 && state.braceDepth === 0) {
+        finalizePendingEntry();
+      }
       continue;
     }
 
@@ -355,6 +581,22 @@ function parseTomlDocument(raw, filePath = '<toml>') {
 
     if (line[firstNonSpace] === '[') {
       const header = parseTableHeader(line, firstNonSpace, filePath, lineNo);
+      const blockIndex = blocks.length;
+      const scopeId = nextScopeId;
+      nextScopeId += 1;
+      currentScope = defineTableHeaderInScope(
+        scopeRoot,
+        header.segments,
+        header.kind,
+        {
+          lineNo,
+          ownerScopeId: scopeId,
+          containerType: 'block',
+          blockIndex,
+        },
+        filePath,
+      );
+      currentScopeId = scopeId;
       currentBlock = {
         kind: header.kind,
         name: header.name,
@@ -365,7 +607,7 @@ function parseTomlDocument(raw, filePath = '<toml>') {
       continue;
     }
 
-    const { nextIdx } = readKeyPath(line, firstNonSpace, filePath, lineNo);
+    const { segments, nextIdx } = readKeyPath(line, firstNonSpace, filePath, lineNo);
     const eqIdx = skipHorizontalSpace(line, nextIdx);
     if (eqIdx >= line.length || line[eqIdx] !== '=') {
       throwTomlError('键值行缺少等号', filePath, lineNo);
@@ -377,7 +619,20 @@ function parseTomlDocument(raw, filePath = '<toml>') {
     }
 
     targetLines.push(line);
+    const lineIdxInContainer = targetLines.length - 1;
+    pendingEntry = {
+      segments,
+      lineNo,
+      containerType: currentBlock ? 'block' : 'header',
+      blockIndex: currentBlock ? blocks.length - 1 : null,
+      startLine: lineIdxInContainer,
+      endLine: lineIdxInContainer,
+      valueChunks: [line.slice(valueStart)],
+    };
     scanValueLine(line, valueStart, state, filePath, lineNo);
+    if (state.multilineQuote === null && state.bracketDepth === 0 && state.braceDepth === 0) {
+      finalizePendingEntry();
+    }
   }
 
   if (state.multilineQuote !== null) {
@@ -389,8 +644,9 @@ function parseTomlDocument(raw, filePath = '<toml>') {
   if (state.braceDepth !== 0) {
     throwTomlError('内联表括号未闭合', filePath);
   }
+  finalizePendingEntry();
 
-  return { headerLines, blocks, eol, hasTrailingNewline };
+  return { headerLines, blocks, eol, hasTrailingNewline, scopeRoot };
 }
 
 function serializeTomlDocument(doc) {
@@ -423,7 +679,7 @@ function skipWsAndComments(text, startIdx) {
   return idx;
 }
 
-function readMultilineBasicString(text, startIdx, filePath) {
+function readMultilineBasicString(text, startIdx, filePath, lineNo) {
   let idx = startIdx + 3;
   if (text.startsWith('\r\n', idx)) {
     idx += 2;
@@ -443,7 +699,7 @@ function readMultilineBasicString(text, startIdx, filePath) {
         }
         continue;
       }
-      const decoded = decodeBasicEscape(text, idx + 1, filePath);
+      const decoded = decodeBasicEscape(text, idx + 1, filePath, lineNo);
       value += decoded.value;
       idx = decoded.nextIdx;
       continue;
@@ -451,7 +707,7 @@ function readMultilineBasicString(text, startIdx, filePath) {
     if (ch === '"') {
       const run = countConsecutiveChars(text, idx, '"');
       if (run >= 6) {
-        throwTomlError('多行双引号字符串结尾引号过多', filePath);
+        throwTomlError('多行双引号字符串结尾引号过多', filePath, lineNo);
       }
       if (run >= 3) {
         value += '"'.repeat(run - 3);
@@ -464,10 +720,10 @@ function readMultilineBasicString(text, startIdx, filePath) {
     value += ch;
     idx += 1;
   }
-  throwTomlError('多行双引号字符串未闭合', filePath);
+  throwTomlError('多行双引号字符串未闭合', filePath, lineNo);
 }
 
-function readMultilineLiteralString(text, startIdx, filePath) {
+function readMultilineLiteralString(text, startIdx, filePath, lineNo) {
   let idx = startIdx + 3;
   if (text.startsWith('\r\n', idx)) {
     idx += 2;
@@ -480,7 +736,7 @@ function readMultilineLiteralString(text, startIdx, filePath) {
     if (text[idx] === "'") {
       const run = countConsecutiveChars(text, idx, "'");
       if (run >= 6) {
-        throwTomlError('多行单引号字符串结尾引号过多', filePath);
+        throwTomlError('多行单引号字符串结尾引号过多', filePath, lineNo);
       }
       if (run >= 3) {
         value += "'".repeat(run - 3);
@@ -493,57 +749,124 @@ function readMultilineLiteralString(text, startIdx, filePath) {
     value += text[idx];
     idx += 1;
   }
-  throwTomlError('多行单引号字符串未闭合', filePath);
+  throwTomlError('多行单引号字符串未闭合', filePath, lineNo);
 }
 
-function parseScalarToken(token) {
+function isValidCalendarDate(year, month, day) {
+  if (month < 1 || month > 12 || day < 1) return false;
+  const isLeap = (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
+  const maxDays = [31, isLeap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][month - 1];
+  return day <= maxDays;
+}
+
+function isValidClockTime(hour, minute, second) {
+  return hour >= 0 && hour <= 23 && minute >= 0 && minute <= 59 && second >= 0 && second <= 60;
+}
+
+function parseDateTimeToken(token) {
+  const offsetMatch = token.match(OFFSET_DATETIME_RE);
+  if (offsetMatch) {
+    const [, y, m, d, hh, mm, ss, oh, om] = offsetMatch;
+    if (!isValidCalendarDate(Number(y), Number(m), Number(d))) return null;
+    if (!isValidClockTime(Number(hh), Number(mm), Number(ss))) return null;
+    if (oh !== undefined && (Number(oh) > 23 || Number(om) > 59)) return null;
+    return { __tomlDateTime: token };
+  }
+
+  const localDtMatch = token.match(LOCAL_DATETIME_RE);
+  if (localDtMatch) {
+    const [, y, m, d, hh, mm, ss] = localDtMatch;
+    if (!isValidCalendarDate(Number(y), Number(m), Number(d))) return null;
+    if (!isValidClockTime(Number(hh), Number(mm), Number(ss))) return null;
+    return { __tomlDateTime: token };
+  }
+
+  const dateMatch = token.match(LOCAL_DATE_RE);
+  if (dateMatch) {
+    const [, y, m, d] = dateMatch;
+    if (!isValidCalendarDate(Number(y), Number(m), Number(d))) return null;
+    return { __tomlDateTime: token };
+  }
+
+  const timeMatch = token.match(LOCAL_TIME_RE);
+  if (timeMatch) {
+    const [, hh, mm, ss] = timeMatch;
+    if (!isValidClockTime(Number(hh), Number(mm), Number(ss))) return null;
+    return { __tomlDateTime: token };
+  }
+
+  return null;
+}
+
+function parseScalarToken(token, filePath, lineNo) {
+  if (!token) {
+    throwTomlError('缺少值表达式', filePath, lineNo);
+  }
   if (token === 'true') return true;
   if (token === 'false') return false;
   if (/^[+-]?(?:inf|nan)$/.test(token)) {
     if (token.endsWith('nan')) return Number.NaN;
     return token.startsWith('-') ? Number.NEGATIVE_INFINITY : Number.POSITIVE_INFINITY;
   }
-  if (/^0x[0-9a-fA-F_]+$/.test(token)) {
+  if (HEX_INT_RE.test(token)) {
     return parseInt(token.slice(2).replaceAll('_', ''), 16);
   }
-  if (/^0o[0-7_]+$/.test(token)) {
+  if (OCT_INT_RE.test(token)) {
     return parseInt(token.slice(2).replaceAll('_', ''), 8);
   }
-  if (/^0b[01_]+$/.test(token)) {
+  if (BIN_INT_RE.test(token)) {
     return parseInt(token.slice(2).replaceAll('_', ''), 2);
   }
-  if (/^[+-]?\d[\d_]*$/.test(token)) {
+  if (DEC_INT_RE.test(token)) {
     return Number(token.replaceAll('_', ''));
   }
-  if (/^[+-]?\d[\d_]*(?:\.\d[\d_]*)?(?:[eE][+-]?\d[\d_]*)?$/.test(token)) {
+  if (FLOAT_RE.test(token)) {
     return Number(token.replaceAll('_', ''));
   }
-  return { __tomlRaw: token };
+  const dateTime = parseDateTimeToken(token);
+  if (dateTime) return dateTime;
+
+  throwTomlError('不支持或非法的标量字面量', filePath, lineNo);
 }
 
-function parseValueAt(text, startIdx, filePath) {
-  const idx = skipWsAndComments(text, startIdx);
+function materializeInlineScopeToObject(scopeNode) {
+  const obj = Object.create(null);
+  Object.defineProperty(obj, INLINE_TABLE_BRAND, { value: true, enumerable: false });
+  for (const [key, child] of scopeNode.children.entries()) {
+    if (child.kind === 'table') {
+      obj[key] = materializeInlineScopeToObject(child);
+    } else {
+      obj[key] = child.value;
+    }
+  }
+  return obj;
+}
+
+function parseValueAt(text, startIdx, filePath, lineNo, allowNewlines = true) {
+  const idx = allowNewlines
+    ? skipWsAndComments(text, startIdx)
+    : skipHorizontalSpace(text, startIdx);
   if (idx >= text.length) {
-    throwTomlError('缺少值表达式', filePath);
+    throwTomlError('缺少值表达式', filePath, lineNo);
   }
 
   if (text.startsWith('"""', idx)) {
-    return readMultilineBasicString(text, idx, filePath);
+    return readMultilineBasicString(text, idx, filePath, lineNo);
   }
   if (text.startsWith("'''", idx)) {
-    return readMultilineLiteralString(text, idx, filePath);
+    return readMultilineLiteralString(text, idx, filePath, lineNo);
   }
   if (text[idx] === '"') {
-    return readSingleBasicString(text, idx, filePath);
+    return readSingleBasicString(text, idx, filePath, lineNo);
   }
   if (text[idx] === "'") {
-    return readSingleLiteralString(text, idx, filePath);
+    return readSingleLiteralString(text, idx, filePath, lineNo);
   }
   if (text[idx] === '[') {
     const items = [];
     let cursor = skipWsAndComments(text, idx + 1);
     while (cursor < text.length && text[cursor] !== ']') {
-      const item = parseValueAt(text, cursor, filePath);
+      const item = parseValueAt(text, cursor, filePath, lineNo, true);
       items.push(item.value);
       cursor = skipWsAndComments(text, item.nextIdx);
       if (text[cursor] === ',') {
@@ -551,38 +874,47 @@ function parseValueAt(text, startIdx, filePath) {
         continue;
       }
       if (text[cursor] !== ']') {
-        throwTomlError('数组元素之间缺少逗号', filePath);
+        throwTomlError('数组元素之间缺少逗号', filePath, lineNo);
       }
     }
     if (text[cursor] !== ']') {
-      throwTomlError('数组括号未闭合', filePath);
+      throwTomlError('数组括号未闭合', filePath, lineNo);
     }
     return { value: items, nextIdx: cursor + 1 };
   }
   if (text[idx] === '{') {
-    const table = Object.create(null);
+    const inlineScope = createTableScopeNode('inline', { lineNo, ownerScopeId: 'inline' });
     let cursor = skipHorizontalSpace(text, idx + 1);
     while (cursor < text.length && text[cursor] !== '}') {
-      const keyRes = readKeyPath(text, cursor, filePath);
+      const keyRes = readKeyPath(text, cursor, filePath, lineNo);
       cursor = skipHorizontalSpace(text, keyRes.nextIdx);
       if (text[cursor] !== '=') {
-        throwTomlError('内联表键值缺少等号', filePath);
+        throwTomlError('内联表键值缺少等号', filePath, lineNo);
       }
-      const valRes = parseValueAt(text, cursor + 1, filePath);
-      table[keyRes.canonicalName] = valRes.value;
+      const valRes = parseValueAt(text, cursor + 1, filePath, lineNo, false);
+      defineKeyPathInScope(
+        inlineScope,
+        keyRes.segments,
+        valRes.value,
+        { lineNo, ownerScopeId: 'inline' },
+        filePath,
+      );
       cursor = skipHorizontalSpace(text, valRes.nextIdx);
       if (text[cursor] === ',') {
         cursor = skipHorizontalSpace(text, cursor + 1);
+        if (cursor >= text.length || text[cursor] === '}') {
+          throwTomlError('内联表不允许尾随逗号', filePath, lineNo);
+        }
         continue;
       }
       if (text[cursor] !== '}') {
-        throwTomlError('内联表项之间缺少逗号', filePath);
+        throwTomlError('内联表项之间缺少逗号', filePath, lineNo);
       }
     }
     if (text[cursor] !== '}') {
-      throwTomlError('内联表括号未闭合', filePath);
+      throwTomlError('内联表括号未闭合', filePath, lineNo);
     }
-    return { value: table, nextIdx: cursor + 1 };
+    return { value: materializeInlineScopeToObject(inlineScope), nextIdx: cursor + 1 };
   }
 
   let end = idx;
@@ -590,20 +922,16 @@ function parseValueAt(text, startIdx, filePath) {
     end += 1;
   }
   const rawToken = text.slice(idx, end).trim();
-  return { value: parseScalarToken(rawToken), nextIdx: end };
+  return { value: parseScalarToken(rawToken, filePath, lineNo), nextIdx: end };
 }
 
-function parseTomlValue(rawValueText, filePath) {
-  try {
-    const { value, nextIdx } = parseValueAt(rawValueText, 0, filePath);
-    const tail = skipWsAndComments(rawValueText, nextIdx);
-    if (tail === rawValueText.length) {
-      return value;
-    }
-  } catch {
-    // 非标准字面量回退到去空白原文比对
+function parseTomlValue(rawValueText, filePath, lineNo) {
+  const { value, nextIdx } = parseValueAt(rawValueText, 0, filePath, lineNo, true);
+  const tail = skipWsAndComments(rawValueText, nextIdx);
+  if (tail !== rawValueText.length) {
+    throwTomlError('键值末尾存在非法尾随内容', filePath, lineNo);
   }
-  return { __tomlRaw: rawValueText.trim() };
+  return value;
 }
 
 function deepEqualTomlValues(a, b) {
@@ -645,7 +973,7 @@ function parseBlockEntries(lines, filePath) {
       continue;
     }
 
-    const { canonicalName, nextIdx } = readKeyPath(line, firstNonSpace, filePath);
+    const { segments, canonicalName, nextIdx } = readKeyPath(line, firstNonSpace, filePath);
     const eqIdx = skipHorizontalSpace(line, nextIdx);
     const valueStart = skipHorizontalSpace(line, eqIdx + 1);
     const startLine = i;
@@ -666,8 +994,10 @@ function parseBlockEntries(lines, filePath) {
     const rawValueText = valueChunks.join('\n');
     entries.push({
       key: canonicalName,
+      segments,
       startLine,
       endLine,
+      valueStartInFirstLine: valueStart,
       rawLines: lines.slice(startLine, endLine + 1),
       parsedValue: parseTomlValue(rawValueText, filePath),
     });
@@ -740,15 +1070,27 @@ function tokenizeHookCommand(command) {
       const ch = command[idx];
       if (ch === '"') {
         idx += 1;
+        const quoteContentStart = idx;
         let closed = false;
         while (idx < command.length) {
-          if (command[idx] === '\\' && idx + 1 < command.length) {
-            const nextCh = command[idx + 1];
-            if (nextCh === '"' || nextCh === '\\') {
-              token += nextCh;
+          // 保留 Windows UNC 开头 \\，仅将转义后的 4 反斜杠 \\\\ 归一为 \\
+          if (idx === quoteContentStart && token.length === 0 && command[idx] === '\\') {
+            const run = countConsecutiveChars(command, idx, '\\');
+            if (run === 4 && command[idx + 4] !== '"') {
+              token += '\\\\';
+              idx += 4;
+              continue;
+            }
+            if (run === 2 && command[idx + 2] !== '"') {
+              token += '\\\\';
               idx += 2;
               continue;
             }
+          }
+          if (command[idx] === '\\' && idx + 1 < command.length && command[idx + 1] === '"') {
+            token += '"';
+            idx += 2;
+            continue;
           }
           if (command[idx] === '"') {
             closed = true;
@@ -1028,52 +1370,256 @@ function replaceManagedHooksInDoc(doc, existingManagedGroups, templateManagedGro
   doc.blocks = nextBlocks;
 }
 
+function parseKeyPathSegments(keyPathText, filePath) {
+  const { segments, nextIdx } = readKeyPath(keyPathText, 0, filePath);
+  if (skipHorizontalSpace(keyPathText, nextIdx) !== keyPathText.length) {
+    throwTomlError('表名或键路径无效', filePath);
+  }
+  return segments;
+}
+
+function resolveScopePath(scopeRoot, segments) {
+  let cursor = scopeRoot;
+  for (let i = 0; i < segments.length; i += 1) {
+    const seg = segments[i];
+    if (!cursor || cursor.kind !== 'table') {
+      return {
+        node: null,
+        blockedAncestor: {
+          path: formatCanonicalPath(segments.slice(0, i)),
+          node: cursor,
+        },
+      };
+    }
+    const next = cursor.children.get(seg);
+    if (!next) {
+      if (i > 0 && cursor.definedBy === 'inline') {
+        return {
+          node: null,
+          blockedAncestor: {
+            path: formatCanonicalPath(segments.slice(0, i)),
+            node: cursor,
+          },
+        };
+      }
+      return { node: null, blockedAncestor: null };
+    }
+    if (i < segments.length - 1) {
+      if (next.kind !== 'table' || next.definedBy === 'inline') {
+        return {
+          node: null,
+          blockedAncestor: {
+            path: formatCanonicalPath(segments.slice(0, i + 1)),
+            node: next,
+          },
+        };
+      }
+    }
+    cursor = next;
+  }
+  return { node: cursor, blockedAncestor: null };
+}
+
+// 展开当前表自身及点分/内联子对象，跳过独立子表头与子数组表
+function materializeScopeTableObject(tableNode) {
+  const obj = Object.create(null);
+  for (const [key, child] of tableNode.children.entries()) {
+    if (child.kind === 'value') {
+      obj[key] = child.value;
+      continue;
+    }
+    if (child.kind === 'table') {
+      if (child.definedBy === 'explicit-header' || child.definedBy === 'implicit') {
+        continue;
+      }
+      obj[key] = materializeScopeTableObject(child);
+    }
+  }
+  return obj;
+}
+
+function buildDottedReplacementLines(existingEntry, templateEntry) {
+  const existingFirst = existingEntry.rawLines[0];
+  const prefix = existingFirst.slice(0, existingEntry.valueStartInFirstLine);
+  const templateValueFirst = templateEntry.rawLines[0].slice(templateEntry.valueStartInFirstLine);
+  return [`${prefix}${templateValueFirst}`, ...templateEntry.rawLines.slice(1)];
+}
+
+function buildDottedNewLines(relativeKey, templateEntry) {
+  const templateValueFirst = templateEntry.rawLines[0].slice(templateEntry.valueStartInFirstLine);
+  return [`${relativeKey} = ${templateValueFirst}`, ...templateEntry.rawLines.slice(1)];
+}
+
+function getTemplateManagedEntries(templateDoc, tableName, keys, filePath) {
+  const tableSegments = parseKeyPathSegments(tableName, filePath);
+  const templateBlock = findTableBlock(templateDoc.blocks, tableName);
+  if (templateBlock) {
+    const templateEntryMap = buildEntryMap(parseBlockEntries(templateBlock.lines, filePath));
+    const availableKeys = keys.filter((key) => templateEntryMap.has(key));
+    return { tableSegments, templateBlock, templateEntryMap, availableKeys };
+  }
+  return { tableSegments, templateBlock: null, templateEntryMap: null, availableKeys: [] };
+}
+
 function mergeTableKeysIntoDoc(doc, templateDoc, tableKeys, filePath, changedKeys) {
   for (const [tableName, keys] of Object.entries(tableKeys ?? {})) {
     if (!Array.isArray(keys) || keys.length === 0) continue;
-    const templateBlock = findTableBlock(templateDoc.blocks, tableName);
-    if (!templateBlock) continue;
-
-    const templateEntryMap = buildEntryMap(parseBlockEntries(templateBlock.lines, filePath));
-    const availableKeys = keys.filter((key) => templateEntryMap.has(key));
+    const { tableSegments, templateEntryMap, availableKeys } = getTemplateManagedEntries(
+      templateDoc,
+      tableName,
+      keys,
+      filePath,
+    );
     if (availableKeys.length === 0) continue;
 
+    const { node: existingNode, blockedAncestor } = resolveScopePath(doc.scopeRoot, tableSegments);
+    if (blockedAncestor) {
+      throwTomlError(
+        `祖先路径 ${blockedAncestor.path} 已被内联表或非表值占用，无法合并 ${tableName}`,
+        filePath,
+        blockedAncestor.node?.lineNo ?? undefined,
+      );
+    }
+
     const existingBlock = findTableBlock(doc.blocks, tableName);
-    if (!existingBlock) {
-      const newLines = [];
+    if (existingBlock && existingNode?.definedBy === 'explicit-header') {
       for (const key of availableKeys) {
-        newLines.push(...templateEntryMap.get(key).rawLines);
-        changedKeys.push(`${tableName}.${key}`);
+        const templateEntry = templateEntryMap.get(key);
+        const childInScope = existingNode.children.get(key);
+        if (childInScope && childInScope.kind !== 'value') {
+          throwTomlError(
+            `键 ${tableName}.${key} 已被子表或数组表占用`,
+            filePath,
+            childInScope.lineNo ?? undefined,
+          );
+        }
+
+        const currentEntries = parseBlockEntries(existingBlock.lines, filePath);
+        const existingEntry = currentEntries.find((entry) => entry.key === key);
+        if (existingEntry) {
+          if (deepEqualTomlValues(existingEntry.parsedValue, templateEntry.parsedValue)) {
+            continue;
+          }
+          const replaceCount = existingEntry.endLine - existingEntry.startLine + 1;
+          existingBlock.lines.splice(
+            existingEntry.startLine,
+            replaceCount,
+            ...templateEntry.rawLines,
+          );
+          changedKeys.push(`${tableName}.${key}`);
+        } else {
+          const insertAt =
+            currentEntries.length > 0 ? currentEntries[currentEntries.length - 1].endLine + 1 : 0;
+          existingBlock.lines.splice(insertAt, 0, ...templateEntry.rawLines);
+          changedKeys.push(`${tableName}.${key}`);
+        }
       }
-      ensureTrailingBlankLineBeforeAppend(doc);
-      doc.blocks.push({
-        kind: 'table',
-        name: tableName,
-        rawHeader: `[${tableName}]`,
-        lines: newLines,
-      });
       continue;
     }
 
-    for (const key of availableKeys) {
-      const templateEntry = templateEntryMap.get(key);
-      const currentEntries = parseBlockEntries(existingBlock.lines, filePath);
-      const existingEntry = currentEntries.find((entry) => entry.key === key);
+    if (existingNode) {
+      if (existingNode.kind !== 'table') {
+        throwTomlError(
+          `路径 ${tableName} 已被非表类型占用，无法合并受控键`,
+          filePath,
+          existingNode.lineNo ?? undefined,
+        );
+      }
 
-      if (existingEntry) {
-        if (deepEqualTomlValues(existingEntry.parsedValue, templateEntry.parsedValue)) {
-          continue;
+      if (existingNode.definedBy === 'inline') {
+        for (const key of availableKeys) {
+          const templateEntry = templateEntryMap.get(key);
+          const child = existingNode.children.get(key);
+          if (
+            !child ||
+            child.kind !== 'value' ||
+            !deepEqualTomlValues(child.value, templateEntry.parsedValue)
+          ) {
+            throwTomlError(
+              `表 ${tableName} 由内联表定义且存在待更新键 ${key}，无法安全追加或原位改写`,
+              filePath,
+              existingNode.lineNo ?? undefined,
+            );
+          }
         }
-        const replaceCount = existingEntry.endLine - existingEntry.startLine + 1;
-        existingBlock.lines.splice(existingEntry.startLine, replaceCount, ...templateEntry.rawLines);
-        changedKeys.push(`${tableName}.${key}`);
-      } else {
-        const insertAt =
-          currentEntries.length > 0 ? currentEntries[currentEntries.length - 1].endLine + 1 : 0;
-        existingBlock.lines.splice(insertAt, 0, ...templateEntry.rawLines);
-        changedKeys.push(`${tableName}.${key}`);
+        continue;
+      }
+
+      if (existingNode.definedBy === 'dotted') {
+        const ownerLines =
+          existingNode.containerType === 'header'
+            ? doc.headerLines
+            : doc.blocks[existingNode.blockIndex].lines;
+        const ownerSegments =
+          existingNode.containerType === 'header'
+            ? []
+            : parseKeyPathSegments(doc.blocks[existingNode.blockIndex].name, filePath);
+        const relPrefix = tableSegments.slice(ownerSegments.length);
+        const relPrefixKey = formatCanonicalPath(relPrefix);
+
+        for (const key of availableKeys) {
+          const templateEntry = templateEntryMap.get(key);
+          const keySegments = parseKeyPathSegments(key, filePath);
+          const targetRelKey = formatCanonicalPath([...relPrefix, ...keySegments]);
+          const childInScope = existingNode.children.get(key);
+          if (childInScope && childInScope.kind !== 'value') {
+            throwTomlError(
+              `点分表键 ${tableName}.${key} 已被子表或内联表占用`,
+              filePath,
+              childInScope.lineNo ?? undefined,
+            );
+          }
+
+          const ownerEntries = parseBlockEntries(ownerLines, filePath);
+          const existingEntry = ownerEntries.find((entry) => entry.key === targetRelKey);
+          if (existingEntry) {
+            if (deepEqualTomlValues(existingEntry.parsedValue, templateEntry.parsedValue)) {
+              continue;
+            }
+            const replaceCount = existingEntry.endLine - existingEntry.startLine + 1;
+            const replacement = buildDottedReplacementLines(existingEntry, templateEntry);
+            ownerLines.splice(existingEntry.startLine, replaceCount, ...replacement);
+            changedKeys.push(`${tableName}.${key}`);
+          } else {
+            const siblingEntries = ownerEntries.filter(
+              (entry) =>
+                entry.key === relPrefixKey || entry.key.startsWith(`${relPrefixKey}.`),
+            );
+            const anchorList = siblingEntries.length > 0 ? siblingEntries : ownerEntries;
+            const insertAt =
+              anchorList.length > 0 ? anchorList[anchorList.length - 1].endLine + 1 : 0;
+            const newLines = buildDottedNewLines(targetRelKey, templateEntry);
+            ownerLines.splice(insertAt, 0, ...newLines);
+            changedKeys.push(`${tableName}.${key}`);
+          }
+        }
+        continue;
+      }
+
+      // existingNode.definedBy === 'implicit'：校验待写键不与已有子表冲突后安全追加超表
+      for (const key of availableKeys) {
+        if (existingNode.children.has(key)) {
+          throwTomlError(
+            `键 ${tableName}.${key} 与已有子表或键冲突`,
+            filePath,
+            existingNode.children.get(key)?.lineNo ?? undefined,
+          );
+        }
       }
     }
+
+    const newLines = [];
+    for (const key of availableKeys) {
+      newLines.push(...templateEntryMap.get(key).rawLines);
+      changedKeys.push(`${tableName}.${key}`);
+    }
+    ensureTrailingBlankLineBeforeAppend(doc);
+    doc.blocks.push({
+      kind: 'table',
+      name: tableName,
+      rawHeader: `[${tableName}]`,
+      lines: newLines,
+    });
   }
 }
 
@@ -1081,7 +1627,29 @@ function mergeMcpServersIntoDoc(doc, templateDoc, mcpServers, filePath, changedK
   for (const mcpTableName of mcpServers ?? []) {
     const templateBlock = findTableBlock(templateDoc.blocks, mcpTableName);
     if (!templateBlock) continue;
-    if (findTableBlock(doc.blocks, mcpTableName)) continue;
+
+    const mcpSegments = parseKeyPathSegments(mcpTableName, filePath);
+    const { node: existingNode, blockedAncestor } = resolveScopePath(doc.scopeRoot, mcpSegments);
+    if (blockedAncestor) {
+      throwTomlError(
+        `祖先路径 ${blockedAncestor.path} 已被内联表或非表值占用，无法补齐 ${mcpTableName}`,
+        filePath,
+        blockedAncestor.node?.lineNo ?? undefined,
+      );
+    }
+
+    if (existingNode) {
+      if (existingNode.kind !== 'table') {
+        throwTomlError(
+          `路径 ${mcpTableName} 已被非表类型占用`,
+          filePath,
+          existingNode.lineNo ?? undefined,
+        );
+      }
+      if (existingNode.definedBy !== 'implicit') {
+        continue;
+      }
+    }
 
     const contentLines = trimTrailingEmptyLines(
       splitBlockContentAndTrailing(templateBlock, filePath).contentLines,
@@ -1095,14 +1663,6 @@ function mergeMcpServersIntoDoc(doc, templateDoc, mcpServers, filePath, changedK
     });
     changedKeys.push(mcpTableName);
   }
-}
-
-function buildTableValueObject(block, filePath) {
-  const obj = Object.create(null);
-  for (const entry of parseBlockEntries(block.lines, filePath)) {
-    obj[entry.key] = entry.parsedValue;
-  }
-  return obj;
 }
 
 function collectFreshChangedKeys(templateDoc, codexHome, tableKeys, mcpServers, filePath) {
@@ -1219,8 +1779,12 @@ export function mergeCodexConfigToml({
     doc.hasTrailingNewline = true;
   }
 
+  const nextContent = serializeTomlDocument(doc);
+  // 合并产物自检，杜绝写出非法 TOML
+  parseTomlDocument(nextContent, filePath);
+
   return {
-    content: serializeTomlDocument(doc),
+    content: nextContent,
     changed: true,
     changedKeys,
   };
@@ -1255,20 +1819,41 @@ export function diagnoseCodexConfigTomlDrift({
 
   for (const [tableName, keys] of Object.entries(tableKeys ?? {})) {
     if (!Array.isArray(keys) || keys.length === 0) continue;
-    const templateBlock = findTableBlock(templateDoc.blocks, tableName);
-    if (!templateBlock) continue;
+    const { tableSegments, templateEntryMap, availableKeys } = getTemplateManagedEntries(
+      templateDoc,
+      tableName,
+      keys,
+      filePath,
+    );
+    if (availableKeys.length === 0) continue;
 
-    const templateEntryMap = buildEntryMap(parseBlockEntries(templateBlock.lines, filePath));
-    const existingBlock = findTableBlock(existingDoc.blocks, tableName);
-    const existingEntryMap = existingBlock
-      ? buildEntryMap(parseBlockEntries(existingBlock.lines, filePath))
-      : null;
+    const { node: existingNode, blockedAncestor } = resolveScopePath(
+      existingDoc.scopeRoot,
+      tableSegments,
+    );
+    if (blockedAncestor) {
+      throwTomlError(
+        `祖先路径 ${blockedAncestor.path} 已被内联表或非表值占用，无法诊断 ${tableName}`,
+        filePath,
+        blockedAncestor.node?.lineNo ?? undefined,
+      );
+    }
+    if (existingNode && existingNode.kind !== 'table') {
+      throwTomlError(
+        `路径 ${tableName} 已被非表类型占用`,
+        filePath,
+        existingNode.lineNo ?? undefined,
+      );
+    }
 
-    for (const key of keys) {
+    for (const key of availableKeys) {
       const templateEntry = templateEntryMap.get(key);
-      if (!templateEntry) continue;
-      const existingEntry = existingEntryMap?.get(key);
-      if (!existingEntry || !deepEqualTomlValues(existingEntry.parsedValue, templateEntry.parsedValue)) {
+      const existingChild = existingNode?.children.get(key);
+      if (
+        !existingChild ||
+        existingChild.kind !== 'value' ||
+        !deepEqualTomlValues(existingChild.value, templateEntry.parsedValue)
+      ) {
         changedKeys.push(`${tableName}.${key}`);
       }
     }
@@ -1285,15 +1870,37 @@ export function diagnoseCodexConfigTomlDrift({
   }
 
   for (const mcpTableName of mcpServers ?? []) {
-    const templateBlock = findTableBlock(templateDoc.blocks, mcpTableName);
-    if (!templateBlock) continue;
-    const existingBlock = findTableBlock(existingDoc.blocks, mcpTableName);
-    if (!existingBlock) {
+    const mcpSegments = parseKeyPathSegments(mcpTableName, filePath);
+    const { node: templateNode } = resolveScopePath(templateDoc.scopeRoot, mcpSegments);
+    if (!templateNode || templateNode.kind !== 'table' || templateNode.definedBy === 'implicit') {
+      continue;
+    }
+
+    const { node: existingNode, blockedAncestor } = resolveScopePath(
+      existingDoc.scopeRoot,
+      mcpSegments,
+    );
+    if (blockedAncestor) {
+      throwTomlError(
+        `祖先路径 ${blockedAncestor.path} 已被内联表或非表值占用，无法诊断 ${mcpTableName}`,
+        filePath,
+        blockedAncestor.node?.lineNo ?? undefined,
+      );
+    }
+    if (!existingNode || (existingNode.kind === 'table' && existingNode.definedBy === 'implicit')) {
       changedKeys.push(mcpTableName);
       continue;
     }
-    const existingValues = buildTableValueObject(existingBlock, filePath);
-    const templateValues = buildTableValueObject(templateBlock, filePath);
+    if (existingNode.kind !== 'table') {
+      throwTomlError(
+        `路径 ${mcpTableName} 已被非表类型占用`,
+        filePath,
+        existingNode.lineNo ?? undefined,
+      );
+    }
+
+    const existingValues = materializeScopeTableObject(existingNode);
+    const templateValues = materializeScopeTableObject(templateNode);
     if (!deepEqualTomlValues(existingValues, templateValues)) {
       mcpDiffKeys.push(mcpTableName);
     }

@@ -766,3 +766,388 @@ test('仓库现有 codex/config.toml 模板可无损解析且自合并严格幂�
   assert.equal(selfMerged.content, rendered);
 });
 
+test('Finding 1: 拦截重复表头、表与数组表冲突及顶层/同表重复键，并放行不同数组表元素下的同名子表', () => {
+  const conflictSamples = [
+    // 重复标准表头
+    '[features]\nhooks = true\n\n[features]\ngoals = false\n',
+    // 标准表与数组表冲突（先表后数组表 / 先数组表后表）
+    '[hooks.Stop]\nenabled = true\n\n[[hooks.Stop]]\nmatcher = ".*"\n',
+    '[[hooks.Stop]]\nmatcher = ".*"\n\n[hooks.Stop]\nenabled = true\n',
+    // 顶层重复键（含秘密值确保不泄露）
+    'api_key = "SECRET_DUP_VAL"\napi_key = "OTHER"\n',
+    // 同表重复键
+    '[features]\nhooks = true\nhooks = false\n',
+    // 同数组表元素下重复子表
+    '[[products]]\nname = "A"\n[products.meta]\nweight = 1\n[products.meta]\nweight = 2\n',
+    // 点分键创建的表被标准表头重开
+    '[features]\nmulti_agent_v2.enabled = true\n\n[features.multi_agent_v2]\nenabled = false\n',
+  ];
+
+  for (const sample of conflictSamples) {
+    assert.throws(
+      () => parseTomlBlocks(sample, '/tmp/conflict.toml'),
+      (err) => {
+        assert.equal(err instanceof ConfigMergeError, true);
+        assert.equal(err.exitCode, 3);
+        assert.match(err.message, /\/tmp\/conflict\.toml/);
+        assert.doesNotMatch(err.message, /SECRET_DUP_VAL/);
+        return true;
+      },
+    );
+  }
+
+  // TOML 1.0 合法场景：不同 [[a]] 元素下各定义一次 [a.b]
+  const validScopedSubtables = [
+    '[[products]]',
+    'name = "Hammer"',
+    '[products.meta]',
+    'weight = 10',
+    '',
+    '[[products]]',
+    'name = "Nail"',
+    '[products.meta]',
+    'weight = 1',
+    '',
+  ].join('\n');
+
+  const parsed = parseTomlBlocks(validScopedSubtables, '/tmp/scoped.toml');
+  assert.equal(parsed.blocks.length, 4);
+  assert.equal(parsed.blocks[1].name, 'products.meta');
+  assert.equal(parsed.blocks[3].name, 'products.meta');
+});
+
+test('Finding 2: 目标 MCP 或受控表已由点分键或内联表定义时不追加冲突表头', () => {
+  const codexHome = '/Users/demo/.codex';
+  const templateRendered = [
+    '[features]',
+    'hooks = true',
+    'goals = true',
+    '',
+    '[features.multi_agent_v2]',
+    'enabled = false',
+    '',
+    '[mcp_servers.playwright]',
+    'type = "stdio"',
+    'command = "npx"',
+    'args = ["@playwright/mcp@latest"]',
+    '',
+    '[mcp_servers.ben-cocos-mcp]',
+    'type = "http"',
+    'url = "http://127.0.0.1:3334/mcp"',
+    '',
+  ].join('\n');
+
+  // 场景 A: MCP 由内联表和点分键定义，ensure-present 视为已存在不追加冲突表头，诊断按等价表对象比对
+  const existingInlineAndDottedMcp = [
+    '[features]',
+    'hooks = true',
+    'goals = true',
+    'multi_agent_v2.enabled = true',
+    '',
+    '[mcp_servers]',
+    'playwright = { type = "stdio", command = "npx", args = ["@playwright/mcp@latest"] }',
+    'ben-cocos-mcp.type = "http"',
+    'ben-cocos-mcp.url = "http://127.0.0.1:3335/mcp"',
+    '',
+  ].join('\n');
+
+  const mergedA = mergeCodexConfigToml({
+    existingRaw: existingInlineAndDottedMcp,
+    templateRendered,
+    codexHome,
+    tableKeys: {
+      features: ['hooks', 'goals'],
+      'features.multi_agent_v2': ['enabled'],
+    },
+    mcpServers: ['mcp_servers.playwright', 'mcp_servers.ben-cocos-mcp'],
+    filePath: '/tmp/dotted.toml',
+  });
+
+  assert.equal(mergedA.changed, true);
+  assert.deepEqual(mergedA.changedKeys, ['features.multi_agent_v2.enabled']);
+  // 产物必须可再次合法解析，且不得追加冲突的 [features.multi_agent_v2] 或 [mcp_servers.*]
+  assert.doesNotThrow(() => parseTomlBlocks(mergedA.content, '/tmp/dotted.toml'));
+  assert.doesNotMatch(mergedA.content, /^\[features\.multi_agent_v2\]$/m);
+  assert.doesNotMatch(mergedA.content, /^\[mcp_servers\.playwright\]$/m);
+  assert.doesNotMatch(mergedA.content, /^\[mcp_servers\.ben-cocos-mcp\]$/m);
+  assert.match(mergedA.content, /multi_agent_v2\.enabled = false/);
+
+  // 幂等性校验
+  const mergedA2 = mergeCodexConfigToml({
+    existingRaw: mergedA.content,
+    templateRendered,
+    codexHome,
+    tableKeys: {
+      features: ['hooks', 'goals'],
+      'features.multi_agent_v2': ['enabled'],
+    },
+    mcpServers: ['mcp_servers.playwright', 'mcp_servers.ben-cocos-mcp'],
+    filePath: '/tmp/dotted.toml',
+  });
+  assert.equal(mergedA2.changed, false);
+  assert.equal(mergedA2.content, mergedA.content);
+
+  // 漂移诊断：playwright 内联表等价无差异，ben-cocos-mcp 点分键端口不同进 mcpDiffKeys
+  const driftA = diagnoseCodexConfigTomlDrift({
+    existingRaw: mergedA.content,
+    templateRendered,
+    codexHome,
+    tableKeys: {
+      features: ['hooks', 'goals'],
+      'features.multi_agent_v2': ['enabled'],
+    },
+    mcpServers: ['mcp_servers.playwright', 'mcp_servers.ben-cocos-mcp'],
+    filePath: '/tmp/dotted.toml',
+  });
+  assert.equal(driftA.differs, true);
+  assert.deepEqual(driftA.changedKeys, []);
+  assert.deepEqual(driftA.mcpDiffKeys, ['mcp_servers.ben-cocos-mcp']);
+
+  // 场景 B: 顶层点分键占用 features，原位更新并按点分键补齐缺失键，产出合法 TOML
+  const existingTopDotted = [
+    'model = "gpt-6.2-sol"',
+    'features.hooks = false',
+    '',
+  ].join('\n');
+  const mergedB = mergeCodexConfigToml({
+    existingRaw: existingTopDotted,
+    templateRendered,
+    codexHome,
+    tableKeys: { features: ['hooks', 'goals'] },
+    mcpServers: [],
+    filePath: '/tmp/top-dotted.toml',
+  });
+  assert.equal(mergedB.changed, true);
+  assert.deepEqual(mergedB.changedKeys, ['features.hooks', 'features.goals']);
+  assert.doesNotThrow(() => parseTomlBlocks(mergedB.content, '/tmp/top-dotted.toml'));
+  assert.doesNotMatch(mergedB.content, /^\[features\]$/m);
+  assert.match(mergedB.content, /features\.hooks = true/);
+  assert.match(mergedB.content, /features\.goals = true/);
+
+  // 场景 C: 受控表已被封闭内联表占用且值与模板不一致时，抛出带路径与行号的 ConfigMergeError，拒绝写出非法 TOML
+  const existingInlineConflict = [
+    '[features]',
+    'hooks = true',
+    'multi_agent_v2 = { enabled = true }',
+    '',
+  ].join('\n');
+  assert.throws(
+    () =>
+      mergeCodexConfigToml({
+        existingRaw: existingInlineConflict,
+        templateRendered,
+        codexHome,
+        tableKeys: { 'features.multi_agent_v2': ['enabled'] },
+        mcpServers: [],
+        filePath: '/tmp/inline-conflict.toml',
+      }),
+    (err) => {
+      assert.equal(err instanceof ConfigMergeError, true);
+      assert.equal(err.exitCode, 3);
+      assert.match(err.message, /\/tmp\/inline-conflict\.toml/);
+      assert.match(err.message, /第 3 行/);
+      return true;
+    },
+  );
+
+  // 若内联表内的受控键已经与模板一致，则无变更直接放行
+  const existingInlineMatched = [
+    '[features]',
+    'multi_agent_v2 = { enabled = false }',
+    '',
+  ].join('\n');
+  const matchedInline = mergeCodexConfigToml({
+    existingRaw: existingInlineMatched,
+    templateRendered,
+    codexHome,
+    tableKeys: { 'features.multi_agent_v2': ['enabled'] },
+    mcpServers: [],
+    filePath: '/tmp/inline-ok.toml',
+  });
+  assert.equal(matchedInline.changed, false);
+  assert.equal(matchedInline.content, existingInlineMatched);
+
+  // 场景 D: 祖先 mcp_servers 为内联表时，无法补齐缺失 MCP，抛出 ConfigMergeError 不写出非法 TOML
+  const inlineParentMcp = 'mcp_servers = { playwright = { type = "stdio", command = "npx" } }\n';
+  assert.throws(
+    () =>
+      mergeCodexConfigToml({
+        existingRaw: inlineParentMcp,
+        templateRendered,
+        codexHome,
+        tableKeys: {},
+        mcpServers: ['mcp_servers.playwright', 'mcp_servers.ben-cocos-mcp'],
+        filePath: '/tmp/inline-mcp-parent.toml',
+      }),
+    (err) => {
+      assert.equal(err instanceof ConfigMergeError, true);
+      assert.equal(err.exitCode, 3);
+      assert.match(err.message, /\/tmp\/inline-mcp-parent\.toml/);
+      return true;
+    },
+  );
+
+  // 场景 E: 受控 MCP 带独立子表 [mcp_servers.playwright.env] 时，漂移诊断仅比较主表自身键不误报
+  const mcpWithSubtable = [
+    '[mcp_servers.playwright]',
+    'type = "stdio"',
+    'command = "npx"',
+    'args = ["@playwright/mcp@latest"]',
+    '',
+    '[mcp_servers.playwright.env]',
+    'DEBUG = "1"',
+    '',
+  ].join('\n');
+  const subtableDrift = diagnoseCodexConfigTomlDrift({
+    existingRaw: mcpWithSubtable,
+    templateRendered,
+    codexHome,
+    tableKeys: {},
+    mcpServers: ['mcp_servers.playwright'],
+    filePath: '/tmp/mcp-subtable.toml',
+  });
+  assert.equal(subtableDrift.differs, false);
+  assert.deepEqual(subtableDrift.mcpDiffKeys, []);
+});
+
+test('Finding 3 & 5: 严格校验值语法、尾随垃圾、多行转义、\\u 代理码点，并放行合法日期时间与多行续行', () => {
+  const invalidValues = [
+    'arr = [, "a"]\n',
+    'tbl = { A = }\n',
+    'tbl = { A = 1, }\n',
+    'tbl = { A = 1, A = 2 }\n',
+    '[features]\nhooks = true garbage\n',
+    'note = """\nhi\n""" hooks = false\n',
+    'bad_bare = not_a_valid_scalar\n',
+    'bad_num = 01\n',
+    'bad_esc = """hello \\q world"""\n',
+    'bad_surrogate = "\\uD800"\n',
+    'bad_surrogate_ml = """\\uDFFF"""\n',
+    'bad_date = 2026-13-01\n',
+  ];
+
+  for (const broken of invalidValues) {
+    assert.throws(
+      () => parseTomlBlocks(broken, '/tmp/bad-val.toml'),
+      (err) => {
+        assert.equal(err instanceof ConfigMergeError, true);
+        assert.equal(err.exitCode, 3);
+        assert.match(err.message, /\/tmp\/bad-val\.toml/);
+        return true;
+      },
+      `预期拦截损坏 TOML: ${JSON.stringify(broken)}`,
+    );
+  }
+
+  // 合法 TOML 1.0 日期/时间与多行基本字符串行尾反斜杠续行必须放行
+  const validLiterals = [
+    'dt_z = 2026-12-13T10:00:00Z',
+    'dt_space_z = 2026-12-13 10:00:00Z',
+    'dt_offset = 2026-12-13 10:00:00.123+08:00',
+    'dt_local = 2026-12-13 10:00:00',
+    'd_local = 2026-12-13',
+    't_local = 10:00:00.123',
+    'num_hex = 0xdead_beef',
+    'num_float = -6.626e-34',
+    'num_inf = +inf',
+    'num_nan = nan',
+    'continued = """\\',
+    '  hello \\',
+    '  world""" # 续行后注释',
+    '',
+  ].join('\n');
+
+  const parsed = parseTomlBlocks(validLiterals, '/tmp/valid-literals.toml');
+  assert.equal(parsed.blocks.length, 0);
+  assert.ok(parsed.headerLines.length > 0);
+});
+
+test('Finding 4: Windows 单反斜杠、双反斜杠与 UNC 路径均正确识别受管 Hook', () => {
+  // 单反斜杠与双反斜杠本地盘符路径
+  const winHome = 'C:/Users/Demo/.codex';
+  const winExisting = [
+    '[[hooks.UserPromptSubmit]]',
+    'matcher = ".*"',
+    '[[hooks.UserPromptSubmit.hooks]]',
+    'type = "command"',
+    'command = \'node "C:\\Users\\Demo\\.codex\\hooks\\superpowers-reminder.mjs"\'',
+    '',
+    '[[hooks.PreToolUse]]',
+    'matcher = ".*"',
+    '[[hooks.PreToolUse.hooks]]',
+    'type = "command"',
+    'command = \'node "C:\\\\Users\\\\Demo\\\\.codex\\\\hooks\\\\old-double.mjs"\'',
+    '',
+  ].join('\n');
+  const winTemplate = [
+    '[[hooks.UserPromptSubmit]]',
+    'matcher = ".*"',
+    '[[hooks.UserPromptSubmit.hooks]]',
+    'type = "command"',
+    'command = \'node "C:/Users/Demo/.codex/hooks/superpowers-reminder.mjs"\'',
+    '',
+  ].join('\n');
+
+  const winMerged = mergeCodexConfigToml({
+    existingRaw: winExisting,
+    templateRendered: winTemplate,
+    codexHome: winHome,
+    tableKeys: {},
+    mcpServers: [],
+    filePath: 'C:/Users/Demo/.codex/config.toml',
+  });
+  assert.equal(winMerged.changed, true);
+  assert.doesNotMatch(winMerged.content, /old-double\.mjs/);
+  assert.equal((winMerged.content.match(/superpowers-reminder\.mjs/g) ?? []).length, 1);
+
+  // UNC 路径（含单双反斜杠与 //server/share 形式）
+  const uncHome = '//fileserver/profiles/demo/.codex';
+  const uncExisting = [
+    '[[hooks.UserPromptSubmit]]',
+    'matcher = ".*"',
+    '[[hooks.UserPromptSubmit.hooks]]',
+    'type = "command"',
+    'command = \'node "\\\\fileserver\\profiles\\demo\\.codex\\hooks\\superpowers-reminder.mjs"\'',
+    '',
+    '[[hooks.PreToolUse]]',
+    'matcher = ".*"',
+    '[[hooks.PreToolUse.hooks]]',
+    'type = "command"',
+    'command = \'node "\\\\\\\\FILESERVER\\\\profiles\\\\demo\\\\.codex\\\\hooks\\\\old-unc.mjs"\'',
+    '',
+  ].join('\n');
+  const uncTemplate = [
+    '[[hooks.UserPromptSubmit]]',
+    'matcher = ".*"',
+    '[[hooks.UserPromptSubmit.hooks]]',
+    'type = "command"',
+    'command = \'node "//fileserver/profiles/demo/.codex/hooks/superpowers-reminder.mjs"\'',
+    '',
+  ].join('\n');
+
+  const uncMerged = mergeCodexConfigToml({
+    existingRaw: uncExisting,
+    templateRendered: uncTemplate,
+    codexHome: uncHome,
+    tableKeys: {},
+    mcpServers: [],
+    filePath: '//fileserver/profiles/demo/.codex/config.toml',
+  });
+  assert.equal(uncMerged.changed, true);
+  assert.doesNotMatch(uncMerged.content, /old-unc\.mjs/);
+  assert.equal((uncMerged.content.match(/superpowers-reminder\.mjs/g) ?? []).length, 1);
+  assert.match(uncMerged.content, /\/\/fileserver\/profiles\/demo\/\.codex\/hooks\/superpowers-reminder\.mjs/);
+
+  const uncSecond = mergeCodexConfigToml({
+    existingRaw: uncMerged.content,
+    templateRendered: uncTemplate,
+    codexHome: uncHome,
+    tableKeys: {},
+    mcpServers: [],
+    filePath: '//fileserver/profiles/demo/.codex/config.toml',
+  });
+  assert.equal(uncSecond.changed, false);
+  assert.equal(uncSecond.content, uncMerged.content);
+});
+
+
