@@ -7,6 +7,7 @@ import {
   isPythonProjectDir,
 } from './creatorframework-root.mjs';
 import {
+  extractPatchText,
   extractToolCommand,
   extractToolName,
   getSessionId,
@@ -56,25 +57,19 @@ function isReviewOnly(input) {
   return input?.review_only === true || input?.reviewOnly === true;
 }
 
-function collectPatchTargetPaths(value, out = []) {
-  if (typeof value === 'string') {
-    const patterns = [
-      /(?:^|\r?\n|\\n)\*\*\* (?:Add|Update) File:\s*(.+?)(?=\r?\n|\\n|$)/gm,
-      /(?:^|\r?\n|\\n)\*\*\* Move to:\s*(.+?)(?=\r?\n|\\n|$)/gm,
-    ];
-    for (const pattern of patterns) {
-      let match;
-      while ((match = pattern.exec(value)) !== null) {
-        const target = match[1].trim();
-        if (target) out.push(target);
-      }
+function collectPatchTargetPaths(patchText) {
+  if (typeof patchText !== 'string' || !patchText) return [];
+  const out = [];
+  const patterns = [
+    /(?:^|\r?\n)\*\*\* (?:Add|Update) File:\s*(.+?)(?=\r?\n|$)/gm,
+    /(?:^|\r?\n)\*\*\* Move to:\s*(.+?)(?=\r?\n|$)/gm,
+  ];
+  for (const pattern of patterns) {
+    let match;
+    while ((match = pattern.exec(patchText)) !== null) {
+      const target = match[1].trim();
+      if (target) out.push(target);
     }
-    return out;
-  }
-  if (Array.isArray(value)) {
-    for (const item of value) collectPatchTargetPaths(item, out);
-  } else if (value && typeof value === 'object') {
-    for (const child of Object.values(value)) collectPatchTargetPaths(child, out);
   }
   return out;
 }
@@ -152,8 +147,13 @@ export function detectPythonUsage(input) {
   }
 
   const isApplyPatchTool = /^(?:functions\.)?apply_patch$/i.test(toolName);
-  if (directPaths.length === 0 || isApplyPatchTool || typeof toolInput.patch === 'string') {
-    for (const patchPath of collectPatchTargetPaths(toolInput)) {
+  const shouldInspectPatch =
+    isApplyPatchTool ||
+    typeof toolInput.patch === 'string' ||
+    (!toolName && PATCH_MARKER_RE.test(rawCommand));
+  if (shouldInspectPatch) {
+    const patchText = extractPatchText(input);
+    for (const patchPath of collectPatchTargetPaths(patchText)) {
       const name = path.posix.basename(patchPath.replaceAll('\\', '/'));
       if (PYTHON_SOURCE_RE.test(name)) {
         return {

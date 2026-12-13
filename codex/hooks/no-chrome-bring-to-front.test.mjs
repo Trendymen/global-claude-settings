@@ -142,20 +142,30 @@ test('已设为后台或用户明确要求切前台时返回 null；否定句仍
       null,
     );
 
-    // 否定句“别切到前台”仍强制后台
-    writeSessionState('sess-chrome-forbid', { lastUserInput: '别切到前台，后台测完就行' });
-    const forbidRes = handleNoChromeBringToFront({
-      session_id: 'sess-chrome-forbid',
-      tool_name: 'mcp__chrome-devtools__select_page',
-      tool_input: { pageId: 2, bringToFront: true },
-    });
-    assert.deepEqual(forbidRes, {
-      hookSpecificOutput: {
-        hookEventName: 'PreToolUse',
-        permissionDecision: 'allow',
-        updatedInput: { pageId: 2, bringToFront: false },
-      },
-    });
+    // 否定句“别切到前台 / 别打开给我看 / 不要切过去给我看”均强制后台
+    for (const [sessionId, prompt] of [
+      ['sess-chrome-forbid-1', '别切到前台，后台测完就行'],
+      ['sess-chrome-forbid-2', '别打开给我看，后台打开就行'],
+      ['sess-chrome-forbid-3', '不要切过去给我看'],
+    ]) {
+      writeSessionState(sessionId, { lastUserInput: prompt });
+      const forbidRes = handleNoChromeBringToFront({
+        session_id: sessionId,
+        tool_name: 'mcp__chrome-devtools__select_page',
+        tool_input: { pageId: 2, bringToFront: true },
+      });
+      assert.deepEqual(
+        forbidRes,
+        {
+          hookSpecificOutput: {
+            hookEventName: 'PreToolUse',
+            permissionDecision: 'allow',
+            updatedInput: { pageId: 2, bringToFront: false },
+          },
+        },
+        `否定句应强制后台: ${prompt}`,
+      );
+    }
 
     // 引用块提到 bringToFront 不误放行
     writeSessionState('sess-chrome-quote', {
@@ -188,6 +198,40 @@ test('非目标工具放行；CLI 端到端放行静默空 stdout、改参输出
       }),
       null,
     );
+
+    // 畸形 tool_input（null / 数组 / 字符串）安全兜底为空对象并强制后台，review_only 照常改参
+    for (const badInput of [null, ['unexpected'], 'unexpected']) {
+      assert.deepEqual(
+        handleNoChromeBringToFront({
+          session_id: 'sess-malformed',
+          tool_name: 'mcp__chrome-devtools__select_page',
+          tool_input: badInput,
+          review_only: true,
+        }),
+        {
+          hookSpecificOutput: {
+            hookEventName: 'PreToolUse',
+            permissionDecision: 'allow',
+            updatedInput: { bringToFront: false },
+          },
+        },
+      );
+      assert.deepEqual(
+        handleNoChromeBringToFront({
+          session_id: 'sess-malformed',
+          tool_name: 'mcp__chrome-devtools__new_page',
+          tool_input: badInput,
+          review_only: true,
+        }),
+        {
+          hookSpecificOutput: {
+            hookEventName: 'PreToolUse',
+            permissionDecision: 'allow',
+            updatedInput: { background: true },
+          },
+        },
+      );
+    }
 
     const rewrittenOut = runHookCli(
       {

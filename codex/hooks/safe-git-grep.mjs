@@ -266,19 +266,26 @@ function extractSubshellScript(rawTokens) {
   if (!SUBSHELL_BINARIES.has(bin)) return null;
   idx += 1;
 
+  let hasCommandFlag = false;
   while (idx < tokens.length) {
     const arg = tokens[idx];
-    if (arg === '--' || !arg.startsWith('-') || arg === '-') break;
+    if (arg === '--') {
+      idx += 1;
+      break;
+    }
+    if (arg === '-' || arg === '+' || (!arg.startsWith('-') && !arg.startsWith('+'))) {
+      break;
+    }
     if (arg === '-o' || arg === '+o') {
       idx += 2;
       continue;
     }
-    if (arg === '-c' || /^-[A-Za-z]*c$/.test(arg)) {
-      return idx + 1 < tokens.length ? tokens[idx + 1] : null;
+    if (/^-[A-Za-z]*c[A-Za-z]*$/.test(arg)) {
+      hasCommandFlag = true;
     }
     idx += 1;
   }
-  return null;
+  return hasCommandFlag && idx < tokens.length ? tokens[idx] : null;
 }
 
 /** 拆出每条简单命令的词元，并展开命令替换与子 Shell。 */

@@ -16,7 +16,7 @@ const ALLOW_FOREGROUND_RE =
   /(?:带到前台|切到前台|拉到前台|置顶浏览器|前台打开|切过去给我看|打开给我看|bringToFront|bring\s+to\s+front)/i;
 
 const FORBID_FOREGROUND_RE =
-  /(?:别|不要|不用|禁止|不许|勿|never|don't|do\s+not|stop)\s*(?:再|把|强行|主动)?[^，。！？,\n]{0,16}(?:带到前台|切到前台|拉到前台|置顶|前台打开|抢焦点|bringToFront|bring\s+to\s+front)/i;
+  /(?:别|不要|不用|禁止|不许|勿|never|don't|do\s+not|stop)\s*(?:再|把|强行|主动)?[^，。！？,\n]{0,16}(?:带到前台|切到前台|拉到前台|置顶|前台打开|切过去给我看|打开给我看|抢焦点|bringToFront|bring\s+to\s+front)/i;
 
 // 去掉引用块和附带元数据，只保留用户本轮真实请求
 function extractCleanUserRequest(rawInput) {

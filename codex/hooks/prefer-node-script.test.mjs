@@ -143,6 +143,45 @@ test('apply_patch 编辑 .md / .ts 正文含 python3/pip3/foo.py 不误报，编
       }),
       null,
     );
+
+    // Bash 执行含字面 \n 补丁字符串的 node -e 命令不误报，也不消耗会话去重状态
+    assert.equal(
+      handlePreferNodeScript({
+        session_id: 'sess-bash-patch-literal',
+        cwd: jsDir,
+        tool_name: 'Bash',
+        tool_input: {
+          command: `node -e "const p = '*** Begin Patch\\n*** Add File: demo.py\\n*** End Patch'"`,
+        },
+      }),
+      null,
+    );
+    assert.equal(readSessionState('sess-bash-patch-literal').preferNodeReminded, undefined);
+    const afterLiteralPython = handlePreferNodeScript({
+      session_id: 'sess-bash-patch-literal',
+      cwd: jsDir,
+      tool_name: 'Bash',
+      tool_input: { command: 'python3 -c "print(1)"' },
+    });
+    assert.match(afterLiteralPython?.systemMessage ?? '', /脚本语言优先级/);
+
+    // apply_patch 编辑 .ts 文件且新增行含单行字面 \n 补丁字符串不误报
+    const tsWithLiteralPatch = [
+      '*** Begin Patch',
+      '*** Update File: src/sample.ts',
+      '@@',
+      `+const demo = '*** Begin Patch\\n*** Add File: scripts/demo.py\\n*** End Patch';`,
+      '*** End Patch',
+    ].join('\n');
+    assert.equal(
+      handlePreferNodeScript({
+        session_id: 'sess-patch-ts-literal',
+        cwd: jsDir,
+        tool_name: 'apply_patch',
+        tool_input: { command: tsWithLiteralPatch },
+      }),
+      null,
+    );
   });
 });
 
@@ -169,7 +208,7 @@ test('review_only: true 返回提醒但不写入去重状态；tool_target_is_re
     assert.match(realHit?.systemMessage ?? '', /脚本语言优先级/);
     assert.equal(readSessionState('sess-review').preferNodeReminded, true);
 
-    // 再次真实调用已去重
+    // 再次真实调用已去重；已提醒后再传 review_only: true 同样返回 null
     assert.equal(
       handlePreferNodeScript({
         session_id: 'sess-review',
@@ -179,8 +218,18 @@ test('review_only: true 返回提醒但不写入去重状态；tool_target_is_re
       }),
       null,
     );
+    assert.equal(
+      handlePreferNodeScript({
+        session_id: 'sess-review',
+        cwd: jsDir,
+        tool_name: 'Bash',
+        tool_input: { command: 'python3 -c "print(1)"' },
+        review_only: true,
+      }),
+      null,
+    );
 
-    // 2. 本地 Python 工程放行；但 tool_target_is_remote: true 跳过本地目录探测
+    // 2. 本地 Python 工程（含仅传 workspace_cwd 无 cwd）放行；tool_target_is_remote: true 跳过本地目录探测
     assert.equal(
       buildPreferNodeReminder({
         cwd: pyDir,
@@ -188,6 +237,23 @@ test('review_only: true 返回提醒但不写入去重状态；tool_target_is_re
         tool_input: { command: 'python3 -m pytest' },
       }),
       '',
+    );
+    assert.equal(
+      buildPreferNodeReminder({
+        workspace_cwd: pyDir,
+        tool_name: 'Bash',
+        tool_input: { command: 'python3 -m pytest' },
+      }),
+      '',
+    );
+    assert.equal(
+      handlePreferNodeScript({
+        session_id: 'sess-workspace-py',
+        workspace_cwd: pyDir,
+        tool_name: 'Bash',
+        tool_input: { command: 'python3 -m pytest' },
+      }),
+      null,
     );
     const remoteRes = handlePreferNodeScript({
       session_id: 'sess-remote',
