@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { closeSync, openSync, readFileSync, readSync, statSync } from 'node:fs';
-import path from 'node:path';
 
+import { isSamePath, normalizeFsPath } from '../creatorframework-root.mjs';
 import {
   formatDisplayConstraintsPath,
   getSessionConstraintsPath,
@@ -16,6 +16,9 @@ export const MAX_RECORDED_USER_PROMPTS = 60;
 const HEAD_SAMPLE_BYTES = 256;
 const READ_CHUNK_BYTES = 256 * 1024;
 const COMPACTED_NEEDLE = Buffer.from('"compacted"', 'utf8');
+const RESPONSE_ITEM_NEEDLE = Buffer.from('"response_item"', 'utf8');
+const USER_NEEDLE = Buffer.from('"user"', 'utf8');
+const CONTENT_META_NEEDLE = Buffer.from('"content_item_metadata"', 'utf8');
 
 const QUESTION_START_RE =
   /^(?:(?:请|帮我)\s*)?(?:解释|介绍|比较|对比|什么是|为什么|为何|怎么|如何|是否|能不能|可不可以|有没有|请问|what\b|why\b|how\b|is\s+it\b|are\s+we\b|can\s+(?:i|we|you)\b|could\s+you\s+explain|explain\b|compare\b)/i;
@@ -219,12 +222,11 @@ function isCompactedLine(lineBuf) {
   }
 }
 
-// 分块扫描文件指定区间，返回换行闭合偏移量与压缩计数
-function scanCompactedRange(fd, startOffset, totalSize) {
+// 按 256KB 分块流式切行，超长行用分片数组暂存避免反复拼接拷贝
+function forEachLineBufferInRange(fd, startOffset, totalSize, onLine) {
   let pos = startOffset;
-  let carry = Buffer.alloc(0);
+  let carryChunks = [];
   let confirmedOffset = startOffset;
-  let confirmedCount = 0;
   const chunkBuf = Buffer.allocUnsafe(READ_CHUNK_BYTES);
 
   while (pos < totalSize) {
@@ -234,31 +236,59 @@ function scanCompactedRange(fd, startOffset, totalSize) {
     pos += bytesRead;
 
     const slice = chunkBuf.subarray(0, bytesRead);
-    const combined = carry.length > 0 ? Buffer.concat([carry, slice]) : slice;
+    let cursor = 0;
 
-    let lineStart = 0;
-    while (lineStart < combined.length) {
-      const nlIdx = combined.indexOf(0x0a, lineStart);
+    while (cursor < slice.length) {
+      const nlIdx = slice.indexOf(0x0a, cursor);
       if (nlIdx === -1) break;
-      const lineBuf = combined.subarray(lineStart, nlIdx);
-      if (isCompactedLine(lineBuf)) confirmedCount += 1;
-      confirmedOffset += nlIdx - lineStart + 1;
-      lineStart = nlIdx + 1;
+
+      let lineBuf;
+      if (carryChunks.length > 0) {
+        carryChunks.push(slice.subarray(cursor, nlIdx));
+        lineBuf = Buffer.concat(carryChunks);
+        carryChunks = [];
+      } else {
+        lineBuf = slice.subarray(cursor, nlIdx);
+      }
+
+      confirmedOffset += lineBuf.length + 1;
+      onLine(lineBuf, true);
+      cursor = nlIdx + 1;
     }
 
-    carry = lineStart < combined.length ? Buffer.from(combined.subarray(lineStart)) : Buffer.alloc(0);
+    if (cursor < slice.length) {
+      carryChunks.push(Buffer.from(slice.subarray(cursor)));
+    }
   }
 
-  const trailingCount = carry.length > 0 && isCompactedLine(carry) ? 1 : 0;
+  if (carryChunks.length > 0) {
+    const trailingBuf = carryChunks.length === 1 ? carryChunks[0] : Buffer.concat(carryChunks);
+    onLine(trailingBuf, false);
+  }
+
+  return confirmedOffset;
+}
+
+// 分块扫描文件指定区间，返回换行闭合偏移量与压缩计数
+function scanCompactedRange(fd, startOffset, totalSize) {
+  let confirmedCount = 0;
+  let trailingCount = 0;
+
+  const offset = forEachLineBufferInRange(fd, startOffset, totalSize, (lineBuf, isClosed) => {
+    if (!isCompactedLine(lineBuf)) return;
+    if (isClosed) confirmedCount += 1;
+    else trailingCount += 1;
+  });
+
   return {
-    offset: confirmedOffset,
+    offset,
     confirmedCount,
     trailingCount,
   };
 }
 
 /** 按偏移量增量统计日志中的压缩记录数，避免全量解析大日志。 */
-export function countTranscriptCompactionsFast(transcriptPath, state = null) {
+export function countTranscriptCompactionsFast(transcriptPath, state = null, pathOptions = {}) {
   const prev =
     state && typeof state === 'object' && state.compactionScan && typeof state.compactionScan === 'object'
       ? state.compactionScan
@@ -269,10 +299,19 @@ export function countTranscriptCompactionsFast(transcriptPath, state = null) {
     return { ok: false, count: fallbackCount, changed: false, mode: 'none', scan: prev };
   }
 
-  const normPath = path.resolve(transcriptPath.trim());
+  const normPath = normalizeFsPath(transcriptPath, pathOptions);
+  if (!normPath) {
+    return { ok: false, count: fallbackCount, changed: false, mode: 'none', scan: prev };
+  }
+
+  const fsPath =
+    pathOptions.platform && pathOptions.platform !== process.platform
+      ? transcriptPath.trim()
+      : normPath;
+
   let stat;
   try {
-    stat = statSync(normPath);
+    stat = statSync(fsPath);
     if (!stat.isFile()) {
       return { ok: false, count: fallbackCount, changed: false, mode: 'none', scan: prev };
     }
@@ -282,6 +321,7 @@ export function countTranscriptCompactionsFast(transcriptPath, state = null) {
 
   const size = stat.size;
   const mtimeMs = stat.mtimeMs;
+  const samePath = Boolean(prev?.path && isSamePath(prev.path, normPath, pathOptions));
 
   // 1. 路径、修改时间与大小均未变时直接命中缓存
   const sizeMatches =
@@ -289,8 +329,7 @@ export function countTranscriptCompactionsFast(transcriptPath, state = null) {
     ((Number.isInteger(prev.size) && prev.size === size) ||
       (!('size' in prev) && prev.offset === size));
   if (
-    prev &&
-    prev.path === normPath &&
+    samePath &&
     prev.mtimeMs === mtimeMs &&
     sizeMatches &&
     Number.isInteger(prev.offset) &&
@@ -304,7 +343,7 @@ export function countTranscriptCompactionsFast(transcriptPath, state = null) {
 
   let fd = -1;
   try {
-    fd = openSync(normPath, 'r');
+    fd = openSync(fsPath, 'r');
 
     const headLen = Math.min(HEAD_SAMPLE_BYTES, size);
     const headBuf = Buffer.allocUnsafe(headLen);
@@ -321,8 +360,7 @@ export function countTranscriptCompactionsFast(transcriptPath, state = null) {
       (!prevHeadLen && headHash === prev.headHash);
 
     const canIncremental =
-      prev &&
-      prev.path === normPath &&
+      samePath &&
       Number.isInteger(prev.offset) &&
       prev.offset > 0 &&
       size >= prev.offset &&
@@ -392,20 +430,21 @@ export function countTranscriptCompactionsFast(transcriptPath, state = null) {
   }
 }
 
-// 解析单条 JSONL 记录，按同下标配对提取用户原始输入文本
-function extractUserTextFromTranscriptLine(line) {
+// 先做字节级预筛选再解码，按同下标配对提取用户原始输入
+function extractUserTextFromLineBuffer(lineBuf) {
   if (
-    !line ||
-    !line.includes('"response_item"') ||
-    !line.includes('"user"') ||
-    !line.includes('"content_item_metadata"')
+    !lineBuf ||
+    lineBuf.length === 0 ||
+    !lineBuf.includes(RESPONSE_ITEM_NEEDLE) ||
+    !lineBuf.includes(USER_NEEDLE) ||
+    !lineBuf.includes(CONTENT_META_NEEDLE)
   ) {
     return '';
   }
 
   let obj;
   try {
-    obj = JSON.parse(line);
+    obj = JSON.parse(lineBuf.toString('utf8'));
   } catch {
     return '';
   }
@@ -444,9 +483,13 @@ function extractUserTextFromTranscriptLine(line) {
 }
 
 /** 从 Codex JSONL 日志中按同下标配对提取真实用户输入列表。 */
-export function extractFallbackUserPromptsFromTranscript(transcriptPath) {
+export function extractFallbackUserPromptsFromTranscript(
+  transcriptPath,
+  { beforeLastCompaction = false } = {},
+) {
   if (typeof transcriptPath !== 'string' || !transcriptPath.trim()) return [];
-  const normPath = path.resolve(transcriptPath.trim());
+  const normPath = normalizeFsPath(transcriptPath);
+  if (!normPath) return [];
 
   let fd = -1;
   try {
@@ -455,36 +498,21 @@ export function extractFallbackUserPromptsFromTranscript(transcriptPath) {
 
     fd = openSync(normPath, 'r');
     const prompts = [];
-    let pos = 0;
-    let carry = Buffer.alloc(0);
-    const chunkBuf = Buffer.allocUnsafe(READ_CHUNK_BYTES);
+    let sawCompaction = false;
+    let countBeforeLastCompaction = 0;
 
-    while (pos < stat.size) {
-      const toRead = Math.min(READ_CHUNK_BYTES, stat.size - pos);
-      const bytesRead = readSync(fd, chunkBuf, 0, toRead, pos);
-      if (bytesRead <= 0) break;
-      pos += bytesRead;
-
-      const slice = chunkBuf.subarray(0, bytesRead);
-      const combined = carry.length > 0 ? Buffer.concat([carry, slice]) : slice;
-
-      let lineStart = 0;
-      while (lineStart < combined.length) {
-        const nlIdx = combined.indexOf(0x0a, lineStart);
-        if (nlIdx === -1) break;
-        const text = extractUserTextFromTranscriptLine(
-          combined.subarray(lineStart, nlIdx).toString('utf8'),
-        );
-        if (text) prompts.push(text);
-        lineStart = nlIdx + 1;
+    forEachLineBufferInRange(fd, 0, stat.size, (lineBuf) => {
+      if (beforeLastCompaction && isCompactedLine(lineBuf)) {
+        sawCompaction = true;
+        countBeforeLastCompaction = prompts.length;
+        return;
       }
-
-      carry = lineStart < combined.length ? Buffer.from(combined.subarray(lineStart)) : Buffer.alloc(0);
-    }
-
-    if (carry.length > 0) {
-      const text = extractUserTextFromTranscriptLine(carry.toString('utf8'));
+      const text = extractUserTextFromLineBuffer(lineBuf);
       if (text) prompts.push(text);
+    });
+
+    if (beforeLastCompaction && sawCompaction) {
+      return prompts.slice(0, countBeforeLastCompaction);
     }
     return prompts;
   } catch {
@@ -651,15 +679,32 @@ export function buildCompactionReinjectMessage({
   const constraints = readConstraintsContent(sessionId, maxConstraintsChars);
 
   let promptEntries = normalizeRecordedPrompts(state);
-  if (promptEntries.length <= safeWindow && typeof transcriptPath === 'string' && transcriptPath.trim()) {
-    const fallbackTexts = extractFallbackUserPromptsFromTranscript(transcriptPath);
-    if (fallbackTexts.length > promptEntries.length) {
+  const stateSeq = Number.isInteger(state?.userPromptSeq) ? state.userPromptSeq : 0;
+  const headTruncated =
+    stateSeq > promptEntries.length ||
+    (promptEntries.length > 0 && promptEntries[0].turnIndex > 1);
+  const needsFallback = promptEntries.length <= safeWindow || headTruncated;
+  let usedTranscriptFallback = false;
+
+  if (needsFallback && typeof transcriptPath === 'string' && transcriptPath.trim()) {
+    const fallbackTexts = extractFallbackUserPromptsFromTranscript(transcriptPath, {
+      beforeLastCompaction: true,
+    });
+    if (
+      fallbackTexts.length > promptEntries.length ||
+      (headTruncated && fallbackTexts.length > safeWindow)
+    ) {
       promptEntries = fallbackTexts.map((text, idx) => ({
         turnIndex: idx + 1,
         text,
       }));
+      usedTranscriptFallback = true;
     }
   }
+
+  const totalRoundsBeforeCompaction = usedTranscriptFallback
+    ? promptEntries.length
+    : Math.max(promptEntries.length, stateSeq);
 
   const evictedCount = Math.max(0, promptEntries.length - safeWindow);
   const earlySlice = evictedCount > 0 ? promptEntries.slice(0, evictedCount) : [];
@@ -692,7 +737,7 @@ export function buildCompactionReinjectMessage({
         ? `共 ${totalEarly} 条，本次展开 ${earlyFormatted.includedCount} 条`
         : `共 ${totalEarly} 条`;
     sections.push(
-      `## 已被最近 ${safeWindow} 轮滑动窗口挤出的早期用户原始指令（压缩前共 ${promptEntries.length} 轮，${countLabel}）\n${earlyFormatted.text}`,
+      `## 已被最近 ${safeWindow} 轮滑动窗口挤出的早期用户原始指令（压缩前共 ${totalRoundsBeforeCompaction} 轮，${countLabel}）\n${earlyFormatted.text}`,
     );
   }
 
@@ -700,17 +745,19 @@ export function buildCompactionReinjectMessage({
 }
 
 /** 扫描日志压缩进度并计算当前有效的已注入基线。 */
-export function inspectCompactionState(state, transcriptPath) {
+export function inspectCompactionState(state, transcriptPath, pathOptions = {}) {
   const prevScanPath =
     typeof state?.compactionScan?.path === 'string' ? state.compactionScan.path : '';
   const scan = transcriptPath
-    ? countTranscriptCompactionsFast(transcriptPath, state)
+    ? countTranscriptCompactionsFast(transcriptPath, state, pathOptions)
     : { ok: false, count: 0, changed: false, mode: 'none', scan: null };
 
   const rawPrev = Number.isInteger(state?.lastInjectedCompactionCount)
     ? state.lastInjectedCompactionCount
     : 0;
-  const pathChanged = Boolean(prevScanPath && scan.scan?.path && prevScanPath !== scan.scan.path);
+  const pathChanged = Boolean(
+    prevScanPath && scan.scan?.path && !isSamePath(prevScanPath, scan.scan.path, pathOptions),
+  );
   const effectiveLastInjected =
     scan.ok && (pathChanged || scan.count < rawPrev) ? 0 : rawPrev;
 

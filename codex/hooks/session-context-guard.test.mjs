@@ -6,25 +6,21 @@ import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
-import { readSessionState } from './lib/hook-utils.mjs';
+import { formatDisplayConstraintsPath, readSessionState } from './lib/hook-utils.mjs';
 import { shouldPromptConstraintPersistence } from './lib/compaction-guard.mjs';
 import { handleSessionContextGuard } from './session-context-guard.mjs';
 
 const HOOKS_DIR = path.dirname(fileURLToPath(import.meta.url));
 const GUARD_SCRIPT = path.join(HOOKS_DIR, 'session-context-guard.mjs');
 
-function withTempStateEnv(fn, { isolateConstraints = true } = {}) {
+function withTempStateEnv(fn) {
   const root = mkdtempSync(path.join(tmpdir(), 'codex-hook-guard-'));
   const stateDir = path.join(root, 'hook-state');
   const constraintsDir = path.join(root, 'session-constraints');
   const prevStateDir = process.env.CODEX_HOOK_STATE_DIR;
   const prevConstraintsDir = process.env.CODEX_CONSTRAINTS_DIR;
   process.env.CODEX_HOOK_STATE_DIR = stateDir;
-  if (isolateConstraints) {
-    process.env.CODEX_CONSTRAINTS_DIR = constraintsDir;
-  } else {
-    delete process.env.CODEX_CONSTRAINTS_DIR;
-  }
+  process.env.CODEX_CONSTRAINTS_DIR = constraintsDir;
   try {
     return fn({ root, stateDir, constraintsDir });
   } finally {
@@ -35,6 +31,25 @@ function withTempStateEnv(fn, { isolateConstraints = true } = {}) {
     rmSync(root, { recursive: true, force: true });
   }
 }
+
+test('formatDisplayConstraintsPath: 默认路径折叠为 ~/.codex/session-constraints/<safeId>.md，隔离目录原样返回', () => {
+  const prevConstraintsDir = process.env.CODEX_CONSTRAINTS_DIR;
+  try {
+    delete process.env.CODEX_CONSTRAINTS_DIR;
+    assert.equal(
+      formatDisplayConstraintsPath('sess/guard:01'),
+      '~/.codex/session-constraints/sess_guard_01.md',
+    );
+    process.env.CODEX_CONSTRAINTS_DIR = path.join(tmpdir(), 'custom-constraints');
+    assert.equal(
+      formatDisplayConstraintsPath('sess/guard:01'),
+      path.join(path.resolve(process.env.CODEX_CONSTRAINTS_DIR), 'sess_guard_01.md'),
+    );
+  } finally {
+    if (prevConstraintsDir === undefined) delete process.env.CODEX_CONSTRAINTS_DIR;
+    else process.env.CODEX_CONSTRAINTS_DIR = prevConstraintsDir;
+  }
+});
 
 test('shouldPromptConstraintPersistence: 命中高信号边界指令且不误报普通问句', () => {
   assert.equal(shouldPromptConstraintPersistence('本会话放行单测，不要动上一阶段提交'), true);
@@ -49,32 +64,30 @@ test('shouldPromptConstraintPersistence: 命中高信号边界指令且不误报
   assert.equal(shouldPromptConstraintPersistence(''), false);
 });
 
-test('handleSessionContextGuard: 高信号边界提醒包含默认 ~/.codex/session-constraints/<safeId>.md 且普通问句静默', () => {
-  withTempStateEnv(
-    () => {
-      const hit = handleSessionContextGuard({
-        hook_event_name: 'UserPromptSubmit',
-        session_id: 'sess/guard:01',
-        turn_id: 'turn-1',
-        prompt: '本会话放行单测，不要动上一阶段提交',
-      });
-      assert.equal(hit?.hookSpecificOutput?.hookEventName, 'UserPromptSubmit');
-      assert.match(hit.hookSpecificOutput.additionalContext, /\[会话边界持久化提醒\]/);
-      assert.match(
-        hit.hookSpecificOutput.additionalContext,
-        /~\/\.codex\/session-constraints\/sess_guard_01\.md/,
-      );
+test('handleSessionContextGuard: 双重目录隔离下高信号边界触发提醒且普通问句静默', () => {
+  withTempStateEnv(({ constraintsDir }) => {
+    const hit = handleSessionContextGuard({
+      hook_event_name: 'UserPromptSubmit',
+      session_id: 'sess/guard:01',
+      turn_id: 'turn-1',
+      prompt: '本会话放行单测，不要动上一阶段提交',
+    });
+    assert.equal(hit?.hookSpecificOutput?.hookEventName, 'UserPromptSubmit');
+    assert.match(hit.hookSpecificOutput.additionalContext, /\[会话边界持久化提醒\]/);
+    assert.ok(
+      hit.hookSpecificOutput.additionalContext.includes(
+        path.join(constraintsDir, 'sess_guard_01.md'),
+      ),
+    );
 
-      const miss = handleSessionContextGuard({
-        hook_event_name: 'UserPromptSubmit',
-        session_id: 'sess/guard:01',
-        turn_id: 'turn-2',
-        prompt: '为什么这里不能放行单测？',
-      });
-      assert.equal(miss, null);
-    },
-    { isolateConstraints: false },
-  );
+    const miss = handleSessionContextGuard({
+      hook_event_name: 'UserPromptSubmit',
+      session_id: 'sess/guard:01',
+      turn_id: 'turn-2',
+      prompt: '为什么这里不能放行单测？',
+    });
+    assert.equal(miss, null);
+  });
 });
 
 test('handleSessionContextGuard: 持久化 lastUserInput 与 userPrompts 供下游钩子读取', () => {

@@ -1,20 +1,24 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import {
   appendFileSync,
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
+  renameSync,
   rmSync,
   statSync,
+  symlinkSync,
   utimesSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
+import { isSamePath, normalizeFsPath } from './creatorframework-root.mjs';
 import {
   buildHookContext,
   buildPreToolDeny,
@@ -28,12 +32,15 @@ import {
   getSessionId,
   readSessionState,
   sanitizeSessionId,
+  updateSessionState,
+  writeJson,
   writeSessionState,
 } from './lib/hook-utils.mjs';
 import {
   buildCompactionReinjectMessage,
   countTranscriptCompactionsFast,
   extractFallbackUserPromptsFromTranscript,
+  inspectCompactionState,
   recordUserPrompt,
 } from './lib/compaction-guard.mjs';
 import { handleCompactionEvent } from './session-compaction-reinject.mjs';
@@ -41,6 +48,26 @@ import { handleSessionContextGuard } from './session-context-guard.mjs';
 
 const HOOKS_DIR = path.dirname(fileURLToPath(import.meta.url));
 const COMPACTION_SCRIPT = path.join(HOOKS_DIR, 'session-compaction-reinject.mjs');
+const HOOK_UTILS_URL = pathToFileURL(path.join(HOOKS_DIR, 'lib', 'hook-utils.mjs')).href;
+
+async function withTempHookEnvAsync(fn) {
+  const root = mkdtempSync(path.join(tmpdir(), 'codex-hook-reinject-async-'));
+  const stateDir = path.join(root, 'hook-state');
+  const constraintsDir = path.join(root, 'session-constraints');
+  const prevStateDir = process.env.CODEX_HOOK_STATE_DIR;
+  const prevConstraintsDir = process.env.CODEX_CONSTRAINTS_DIR;
+  process.env.CODEX_HOOK_STATE_DIR = stateDir;
+  process.env.CODEX_CONSTRAINTS_DIR = constraintsDir;
+  try {
+    return await fn({ root, stateDir, constraintsDir });
+  } finally {
+    if (prevStateDir === undefined) delete process.env.CODEX_HOOK_STATE_DIR;
+    else process.env.CODEX_HOOK_STATE_DIR = prevStateDir;
+    if (prevConstraintsDir === undefined) delete process.env.CODEX_CONSTRAINTS_DIR;
+    else process.env.CODEX_CONSTRAINTS_DIR = prevConstraintsDir;
+    rmSync(root, { recursive: true, force: true });
+  }
+}
 
 function withTempHookEnv(fn) {
   const root = mkdtempSync(path.join(tmpdir(), 'codex-hook-reinject-'));
@@ -128,6 +155,11 @@ test('hook-utils: ID 清洗、CWD 优先级、工具提取与 Codex 输出构造
   assert.equal(safe.includes('/'), false);
   assert.equal(safe.includes('..'), false);
   assert.equal(sanitizeSessionId('   '), 'default');
+  assert.equal(sanitizeSessionId('CON'), '_CON');
+  assert.equal(sanitizeSessionId('nul'), '_nul');
+  assert.equal(sanitizeSessionId('com1.json'), '_com1.json');
+  assert.equal(sanitizeSessionId('LPT9'), '_LPT9');
+  assert.equal(sanitizeSessionId('console'), 'console');
 
   assert.equal(getEffectiveCwd({ cwd: '/a', workspace_cwd: '/b' }), '/a');
   assert.equal(getEffectiveCwd({ workspace_cwd: '/b', current_working_directory: '/c' }), '/b');
@@ -158,17 +190,146 @@ test('hook-utils: ID 清洗、CWD 优先级、工具提取与 Codex 输出构造
       updatedInput: { pageId: 1, bringToFront: false },
     },
   });
+  assert.equal(buildPreToolUpdatedInput(null), null);
+  assert.equal(buildPreToolUpdatedInput([]), null);
+  assert.equal(buildPreToolUpdatedInput({}), null);
+  assert.equal(buildPreToolUpdatedInput('raw'), null);
 
-  assert.deepEqual(buildHookContext('SessionStart', '重注内容'), {
+  assert.deepEqual(buildHookContext(' SessionStart ', '重注内容'), {
     hookSpecificOutput: {
       hookEventName: 'SessionStart',
       additionalContext: '重注内容',
     },
   });
   assert.equal(buildHookContext('PostCompact', '不应返回'), null);
+  assert.equal(buildHookContext(' PostCompact ', '不应返回'), null);
+  assert.equal(buildHookContext('Stop', '不应返回'), null);
+  assert.equal(buildHookContext('SubagentStart', '不应返回'), null);
   assert.deepEqual(buildStopBlock('请先补跑校验'), {
     decision: 'block',
     reason: '请先补跑校验',
+  });
+
+  // writeJson 拒绝数组与空值
+  const chunks = [];
+  const origWrite = process.stdout.write;
+  process.stdout.write = (chunk) => {
+    chunks.push(String(chunk));
+    return true;
+  };
+  try {
+    writeJson(null);
+    writeJson([1, 2]);
+    writeJson({ ok: true });
+  } finally {
+    process.stdout.write = origWrite;
+  }
+  assert.deepEqual(chunks, ['{"ok":true}']);
+});
+
+test('hook-utils: 多进程并发 updateSessionState 不丢字段，且支持过期锁回收、chmod 容错与 rename 瞬态重试', async () => {
+  await withTempHookEnvAsync(async ({ root, stateDir }) => {
+    // 1. 过期锁自动回收
+    mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+    const lockFile = path.join(stateDir, 'sess-lock.lock');
+    writeFileSync(lockFile, '999999:0\n', 'utf8');
+    const staleTime = new Date(Date.now() - 30 * 1000);
+    utimesSync(lockFile, staleTime, staleTime);
+
+    const recovered = updateSessionState('sess-lock', (state) => {
+      state.recovered = true;
+      return 'ok';
+    });
+    assert.equal(recovered, 'ok');
+    assert.equal(readSessionState('sess-lock').recovered, true);
+    assert.equal(existsSync(lockFile), false, '更新完成后应释放锁文件');
+
+    // 2. chmodSync 抛 EPERM 不阻断写盘，且 renameSync 遇 EBUSY 重试后成功
+    let renameCalls = 0;
+    const ok = writeSessionState(
+      'sess-resilient',
+      { resilient: 1 },
+      {
+        chmod: () => {
+          const err = new Error('Operation not permitted');
+          err.code = 'EPERM';
+          throw err;
+        },
+        rename: (src, dst) => {
+          renameCalls += 1;
+          if (renameCalls <= 2) {
+            const err = new Error('Resource busy');
+            err.code = 'EBUSY';
+            throw err;
+          }
+          renameSync(src, dst);
+        },
+      },
+    );
+    assert.equal(ok, true);
+    assert.equal(renameCalls, 3);
+    assert.equal(readSessionState('sess-resilient').resilient, 1);
+
+    // 3. 触发清理时 lstat 不跟随软链删除外部目标，且 10 分钟节流窗口内不重复扫目录
+    const externalFile = path.join(root, 'external.json');
+    writeFileSync(externalFile, '{"keep":true}', 'utf8');
+    const eightDaysAgo = new Date(Date.now() - 8 * 24 * 60 * 60 * 1000);
+    utimesSync(externalFile, eightDaysAgo, eightDaysAgo);
+    const symlinkJson = path.join(stateDir, 'old-link.json');
+    symlinkSync(externalFile, symlinkJson);
+
+    const expiredRegular = path.join(stateDir, 'expired-regular.json');
+    writeFileSync(expiredRegular, '{"expired":true}', 'utf8');
+    utimesSync(expiredRegular, eightDaysAgo, eightDaysAgo);
+
+    // 把节流标记拨回 20 分钟前，强制触发一轮真实清理
+    const stampPath = path.join(stateDir, '.cleanup-ts');
+    const twentyMinsAgo = new Date(Date.now() - 20 * 60 * 1000);
+    utimesSync(stampPath, twentyMinsAgo, twentyMinsAgo);
+
+    writeSessionState('sess-after-cleanup', { v: 1 });
+    assert.equal(existsSync(expiredRegular), false, '触发清理时应删除超过 7 天的普通状态文件');
+    assert.equal(existsSync(symlinkJson), true, 'lstatSync 不应把软链当作普通文件删除');
+    assert.equal(existsSync(externalFile), true, '不得穿透软链删除外部目标文件');
+
+    // 紧接着在节流窗口内再次写入，新放入的过期文件暂不被重复扫目录删除
+    const throttledStale = path.join(stateDir, 'added-after-stamp.json');
+    writeFileSync(throttledStale, '{"throttled":true}', 'utf8');
+    utimesSync(throttledStale, eightDaysAgo, eightDaysAgo);
+    writeSessionState('sess-throttle', { v: 2 });
+    assert.equal(existsSync(throttledStale), true, '节流窗口内不应重复扫目录清理');
+
+    // 4. 4 个并发子进程写入同一 sessionId 的独立字段与共享计数器，不得互相覆盖
+    const workerScript = `
+      import { updateSessionState } from ${JSON.stringify(HOOK_UTILS_URL)};
+      const idx = process.argv[1];
+      updateSessionState('sess-concurrent', (state) => {
+        state['worker_' + idx] = true;
+        state.counter = (state.counter ?? 0) + 1;
+      });
+    `;
+    const workers = [0, 1, 2, 3].map(
+      (idx) =>
+        new Promise((resolve, reject) => {
+          const child = spawn(process.execPath, ['--input-type=module', '-e', workerScript, String(idx)], {
+            env: { ...process.env, CODEX_HOOK_STATE_DIR: stateDir },
+            stdio: 'inherit',
+          });
+          child.on('error', reject);
+          child.on('exit', (code) => {
+            if (code === 0) resolve();
+            else reject(new Error(`worker ${idx} exited with code ${code}`));
+          });
+        }),
+    );
+    await Promise.all(workers);
+
+    const merged = readSessionState('sess-concurrent');
+    assert.equal(merged.counter, 4);
+    assert.equal(merged.worker_0, true);
+    assert.equal(merged.worker_1, true);
+    assert.equal(merged.worker_2, true);
+    assert.equal(merged.worker_3, true);
   });
 });
 
@@ -237,7 +398,7 @@ test('countTranscriptCompactionsFast: 增量偏移扫描、缓存命中、追加
     assert.equal(r1.ok, true);
     assert.equal(r1.count, 1);
     assert.equal(r1.mode, 'full');
-    assert.equal(state.compactionScan.path, path.resolve(fileA));
+    assert.equal(state.compactionScan.path, normalizeFsPath(fileA));
     assert.equal(state.compactionScan.count, 1);
     assert.equal(state.compactionScan.offset, Buffer.byteLength(initial, 'utf8'));
     assert.equal(typeof state.compactionScan.mtimeMs, 'number');
@@ -281,7 +442,7 @@ test('countTranscriptCompactionsFast: 增量偏移扫描、缓存命中、追加
     assert.equal(r6.ok, true);
     assert.equal(r6.count, 2);
     assert.equal(r6.mode, 'full');
-    assert.equal(state.compactionScan.path, path.resolve(fileB));
+    assert.equal(state.compactionScan.path, normalizeFsPath(fileB));
   });
 });
 
@@ -532,29 +693,65 @@ test('countTranscriptCompactionsFast: 小文件(<256B)追加仍命中增量扫�
   });
 });
 
-test('无 transcript_path 时按 turn_id 回退去重且 recordUserPrompt 限制最多 60 条', () => {
+test('无 transcript_path 时无 turn_id 场景 B 不重复注入，缺失 source 返回 null，且 recordUserPrompt 限制 60 条', () => {
   withTempHookEnv(() => {
     const sessionId = 'sess-no-transcript';
     const constraintsPath = getSessionConstraintsPath(sessionId);
     mkdirSync(path.dirname(constraintsPath), { recursive: true });
     writeFileSync(constraintsPath, '- 不使用 worktree\n', 'utf8');
 
+    // 缺失 source 或非 compact source 必须返回 null
+    assert.equal(
+      handleCompactionEvent({
+        hook_event_name: 'SessionStart',
+        session_id: sessionId,
+      }),
+      null,
+      'SessionStart 缺失 source 时不得触发压缩重注',
+    );
+    assert.equal(
+      handleCompactionEvent({
+        hook_event_name: 'SessionStart',
+        source: 'startup',
+        session_id: sessionId,
+      }),
+      null,
+    );
+
+    // 场景 B（无 transcript 且 SessionStart 不带 turn_id -> PostCompact 带 turn_id -> UserPromptSubmit）
     const startOut = handleCompactionEvent({
       hook_event_name: 'SessionStart',
       source: 'compact',
       session_id: sessionId,
-      turn_id: 'turn-fallback-1',
     });
     assert.equal(startOut?.hookSpecificOutput?.hookEventName, 'SessionStart');
+    assert.equal(readSessionState(sessionId).fallbackInjectedPendingNextPrompt, true);
 
     const postOut = handleCompactionEvent({
       hook_event_name: 'PostCompact',
       trigger: 'auto',
       session_id: sessionId,
-      turn_id: 'turn-fallback-1',
+      turn_id: 'turn-fallback-b',
     });
     assert.equal(postOut, null);
     assert.equal(readSessionState(sessionId).pendingCompactionReinject, false);
+
+    const promptOut = handleSessionContextGuard({
+      hook_event_name: 'UserPromptSubmit',
+      session_id: sessionId,
+      turn_id: 'turn-next-1',
+      prompt: '继续处理下一步',
+    });
+    assert.equal(promptOut, null, 'UserPromptSubmit 不得重复注入');
+    assert.equal(readSessionState(sessionId).fallbackInjectedPendingNextPrompt, false);
+
+    // 下一轮新压缩仍可再次注入
+    const nextCompactOut = handleCompactionEvent({
+      hook_event_name: 'SessionStart',
+      source: 'compact',
+      session_id: sessionId,
+    });
+    assert.equal(nextCompactOut?.hookSpecificOutput?.hookEventName, 'SessionStart');
 
     // recordUserPrompt 按 turnId 去重并限制 60 条上限
     const state = {};
@@ -565,6 +762,177 @@ test('无 transcript_path 时按 turn_id 回退去重且 recordUserPrompt 限制
     assert.equal(state.userPrompts.length, 60);
     assert.equal(state.userPrompts[0].turnIndex, 16);
     assert.equal(state.userPrompts[59].text, '第 75 轮更新');
+  });
+});
+
+test('路径归一化: 软链等价路径与 Windows 盘符大小写差异不误清零锚点', () => {
+  withTempHookEnv(({ root }) => {
+    const sessionId = 'sess-symlink-path';
+    const realDir = path.join(root, 'real-dir');
+    const linkDir = path.join(root, 'link-dir');
+    mkdirSync(realDir, { recursive: true });
+    symlinkSync(realDir, linkDir);
+
+    const realPath = path.join(realDir, 'session.jsonl');
+    const linkPath = path.join(linkDir, 'session.jsonl');
+    writeFileSync(realPath, `${makeCompactedLine(1)}\n`, 'utf8');
+
+    const constraintsPath = getSessionConstraintsPath(sessionId);
+    mkdirSync(path.dirname(constraintsPath), { recursive: true });
+    writeFileSync(constraintsPath, '- 本会话放行单测\n', 'utf8');
+
+    const first = handleCompactionEvent({
+      hook_event_name: 'SessionStart',
+      source: 'compact',
+      session_id: sessionId,
+      transcript_path: realPath,
+    });
+    assert.equal(first?.hookSpecificOutput?.hookEventName, 'SessionStart');
+
+    // 通过软链路径访问同一日志，应命中缓存且不重复注入
+    const stateBefore = readSessionState(sessionId);
+    const cachedScan = countTranscriptCompactionsFast(linkPath, stateBefore);
+    assert.equal(cachedScan.mode, 'cache');
+    assert.equal(cachedScan.count, 1);
+
+    const second = handleSessionContextGuard({
+      hook_event_name: 'UserPromptSubmit',
+      session_id: sessionId,
+      turn_id: 'turn-link',
+      transcript_path: linkPath,
+      prompt: '继续',
+    });
+    assert.equal(second, null, '软链等价路径不应清零压缩锚点');
+
+    // Windows 盘符大小写等价路径在 scan.ok === true 时命中缓存且不触发 pathChanged
+    assert.equal(
+      isSamePath('C:\\Work\\Codex\\Session.jsonl', 'c:\\work\\codex\\session.jsonl', {
+        platform: 'win32',
+      }),
+      true,
+    );
+    const winTarget = path.win32.resolve(realPath);
+    const winState = { lastInjectedCompactionCount: 1 };
+    const winFirst = countTranscriptCompactionsFast(realPath, winState, {
+      platform: 'win32',
+      realpath: (p) => (p === winTarget ? 'C:\\Work\\Codex\\Session.jsonl' : p),
+    });
+    assert.equal(winFirst.ok, true);
+    assert.equal(winState.compactionScan.path, 'C:\\Work\\Codex\\Session.jsonl');
+
+    const winSameCaseInspect = inspectCompactionState(winState, realPath, {
+      platform: 'win32',
+      realpath: (p) => (p === winTarget ? 'c:\\work\\codex\\session.jsonl' : p),
+    });
+    assert.equal(winSameCaseInspect.scan.ok, true);
+    assert.equal(winSameCaseInspect.scan.mode, 'cache');
+    assert.equal(winSameCaseInspect.effectiveLastInjected, 1);
+
+    // 真正切换到不同 Windows 路径时应识别 pathChanged 并重置已注入基线
+    const winDiffPathInspect = inspectCompactionState(winState, realPath, {
+      platform: 'win32',
+      realpath: (p) => (p === winTarget ? 'D:\\Other\\Codex\\Session.jsonl' : p),
+    });
+    assert.equal(winDiffPathInspect.scan.ok, true);
+    assert.equal(winDiffPathInspect.scan.mode, 'full');
+    assert.equal(winDiffPathInspect.effectiveLastInjected, 0);
+  });
+});
+
+test('长会话 >60 轮回退补齐开篇指令，且 compacted 之后的新消息不混入', () => {
+  withTempHookEnv(({ root }) => {
+    const transcriptPath = path.join(root, 'long-session.jsonl');
+    const lines = [];
+    const state = {};
+    for (let i = 1; i <= 65; i += 1) {
+      const prompt = `第 ${i} 轮原始指令`;
+      recordUserPrompt(state, prompt, `turn-${i}`);
+      lines.push(makeCodexUserMessageLine([{ provenance: 'user', text: prompt }]));
+    }
+    lines.push(makeCompactedLine(1));
+    // 压缩后追加的新消息不得混入回退结果
+    lines.push(makeCodexUserMessageLine([{ provenance: 'user', text: '压缩后的新消息-66' }]));
+    lines.push(makeCodexUserMessageLine([{ provenance: 'user', text: '压缩后的新消息-67' }]));
+    writeFileSync(transcriptPath, `${lines.join('\n')}\n`, 'utf8');
+
+    const beforeCompact = extractFallbackUserPromptsFromTranscript(transcriptPath, {
+      beforeLastCompaction: true,
+    });
+    assert.equal(beforeCompact.length, 65);
+    assert.equal(beforeCompact[0], '第 1 轮原始指令');
+    assert.equal(beforeCompact[64], '第 65 轮原始指令');
+
+    const allPrompts = extractFallbackUserPromptsFromTranscript(transcriptPath);
+    assert.equal(allPrompts.length, 67);
+
+    // 状态因 60 条上限丢掉 #1..#5 时，有 transcript 应回退补齐 #1 且不混入 #66
+    assert.equal(state.userPrompts.length, 60);
+    assert.equal(state.userPrompts[0].turnIndex, 6);
+
+    const msgWithTranscript = buildCompactionReinjectMessage({
+      sessionId: 'sess-long-65',
+      state,
+      transcriptPath,
+      compactionCount: 1,
+    });
+    assert.match(msgWithTranscript, /\[#1\] 第 1 轮原始指令/);
+    assert.match(msgWithTranscript, /压缩前共 65 轮/);
+    assert.doesNotMatch(msgWithTranscript, /压缩后的新消息-66/);
+
+    // 无 transcript 时标题总轮数仍应反映 userPromptSeq=65 而非 60
+    const msgWithoutTranscript = buildCompactionReinjectMessage({
+      sessionId: 'sess-long-65-notr',
+      state,
+      transcriptPath: '',
+      compactionCount: 1,
+    });
+    assert.match(msgWithoutTranscript, /压缩前共 65 轮/);
+    assert.match(msgWithoutTranscript, /\[#6\] 第 6 轮原始指令/);
+  });
+});
+
+test('大文件 >256KB 跨块多字节 UTF-8 扫描无乱码，且同长覆写文件头触发 headHash 重扫', () => {
+  withTempHookEnv(({ root }) => {
+    const filePath = path.join(root, 'big-utf8.jsonl');
+    // 构造超过 256KB 的超长多字节中文单行，强制跨越多个分块边界
+    const hugePrompt = `开篇🚀${'中文字段边界测试'.repeat(20000)}结尾🎯`;
+    const bigLine = makeCodexUserMessageLine([{ provenance: 'user', text: hugePrompt }]);
+    assert.ok(Buffer.byteLength(bigLine, 'utf8') > 300 * 1024, '单行应大于 300KB');
+    const secondPrompt = '跨块后的第二轮中文指令';
+    const content = [
+      bigLine,
+      makeCodexUserMessageLine([{ provenance: 'user', text: secondPrompt }]),
+      makeCompactedLine(1),
+    ].join('\n') + '\n';
+    writeFileSync(filePath, content, 'utf8');
+
+    const scanState = {};
+    const r1 = countTranscriptCompactionsFast(filePath, scanState);
+    assert.equal(r1.ok, true);
+    assert.equal(r1.count, 1);
+    assert.equal(r1.mode, 'full');
+
+    const extracted = extractFallbackUserPromptsFromTranscript(filePath, {
+      beforeLastCompaction: true,
+    });
+    assert.equal(extracted.length, 2);
+    assert.equal(extracted[0], hugePrompt);
+    assert.equal(extracted[1], secondPrompt);
+
+    // 同长度（甚至更长）覆写文件头：应因 headHash 不匹配回退全量重扫
+    const rewriteFile = path.join(root, 'head-rewrite.jsonl');
+    const orig = `${makeCodexUserMessageLine([{ provenance: 'user', text: 'A'.repeat(300) }])}\n${makeCompactedLine(1)}\n`;
+    writeFileSync(rewriteFile, orig, 'utf8');
+    const st = {};
+    const firstScan = countTranscriptCompactionsFast(rewriteFile, st);
+    assert.equal(firstScan.count, 1);
+
+    const replaced = `${makeCodexUserMessageLine([{ provenance: 'user', text: 'B'.repeat(320) }])}\n${makeCodexUserMessageLine([{ provenance: 'user', text: '无压缩替换行' }])}\n`;
+    assert.ok(Buffer.byteLength(replaced, 'utf8') >= Buffer.byteLength(orig, 'utf8'));
+    writeFileSync(rewriteFile, replaced, 'utf8');
+    const secondScan = countTranscriptCompactionsFast(rewriteFile, st);
+    assert.equal(secondScan.mode, 'full', '文件头被覆写时应回退全量重扫');
+    assert.equal(secondScan.count, 0);
   });
 });
 

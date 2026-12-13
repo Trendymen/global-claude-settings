@@ -9,10 +9,9 @@ import {
 import {
   buildHookContext,
   getSessionId,
-  readSessionState,
   readStdinJson,
+  updateSessionState,
   writeJson,
-  writeSessionState,
 } from './lib/hook-utils.mjs';
 
 function extractPrompt(input) {
@@ -37,72 +36,69 @@ export function handleSessionContextGuard(input) {
   if (!input || typeof input !== 'object') return null;
 
   const sessionId = getSessionId(input);
-  const state = readSessionState(sessionId);
   const prompt = extractPrompt(input);
   const turnId = getTurnId(input);
   const transcriptPath = getTranscriptPath(input);
-  const contexts = [];
 
-  // 1. 先检查压缩补注，避免把当前轮新输入混入压缩前原话
-  const { scan, effectiveLastInjected, dirty: scanDirty } = inspectCompactionState(
-    state,
-    transcriptPath,
-  );
-  let dirty = scanDirty;
+  return updateSessionState(sessionId, (state) => {
+    const contexts = [];
 
-  const hasNewCompaction = scan.ok && scan.count > 0 && scan.count > effectiveLastInjected;
-  const hasPending = state.pendingCompactionReinject === true;
+    // 1. 先检查压缩补注，避免把当前轮新输入混入压缩前原话
+    const { scan, effectiveLastInjected } = inspectCompactionState(state, transcriptPath);
+    const hasNewCompaction = scan.ok && scan.count > 0 && scan.count > effectiveLastInjected;
+    const hasPending = state.pendingCompactionReinject === true;
 
-  if (hasPending || hasNewCompaction) {
-    const effectiveCount = Math.max(
-      scan.ok ? scan.count : 0,
-      Number.isInteger(state.pendingCompactionAnchor) ? state.pendingCompactionAnchor : 0,
-    );
-    const reinjectMessage = buildCompactionReinjectMessage({
-      sessionId,
-      state,
-      transcriptPath,
-      compactionCount: effectiveCount,
-    });
-    if (reinjectMessage) contexts.push(reinjectMessage);
+    if (hasPending || hasNewCompaction) {
+      const effectiveCount = Math.max(
+        scan.ok ? scan.count : 0,
+        Number.isInteger(state.pendingCompactionAnchor) ? state.pendingCompactionAnchor : 0,
+      );
+      const reinjectMessage = buildCompactionReinjectMessage({
+        sessionId,
+        state,
+        transcriptPath,
+        compactionCount: effectiveCount,
+      });
+      if (reinjectMessage) contexts.push(reinjectMessage);
 
-    if (effectiveCount > 0) {
-      state.lastInjectedCompactionCount = Math.max(effectiveLastInjected, effectiveCount);
+      if (effectiveCount > 0) {
+        state.lastInjectedCompactionCount = Math.max(effectiveLastInjected, effectiveCount);
+      }
+      const anchorTurnId =
+        (typeof state.pendingCompactionTurnId === 'string' && state.pendingCompactionTurnId) ||
+        (!scan.ok && turnId ? turnId : '');
+      if (anchorTurnId) state.lastInjectedTurnId = anchorTurnId;
+      state.pendingCompactionReinject = false;
+      state.pendingCompactionAnchor = 0;
+      state.pendingCompactionTurnId = '';
     }
-    const anchorTurnId =
-      (typeof state.pendingCompactionTurnId === 'string' && state.pendingCompactionTurnId) ||
-      (!scan.ok && turnId ? turnId : '');
-    if (anchorTurnId) state.lastInjectedTurnId = anchorTurnId;
-    state.pendingCompactionReinject = false;
-    state.pendingCompactionAnchor = 0;
-    state.pendingCompactionTurnId = '';
-    dirty = true;
-  }
 
-  // 2. 记录本轮用户输入，供后续压缩重注与前台焦点判断使用
-  if (prompt.trim()) {
-    if (recordUserPrompt(state, prompt, turnId)) dirty = true;
+    // 2. 记录本轮用户输入，供后续压缩重注与前台焦点判断使用
+    if (prompt.trim()) {
+      recordUserPrompt(state, prompt, turnId);
 
-    // 3. 高信号边界与授权指令提醒持久化
-    const alreadyRemindedThisTurn = Boolean(turnId && state.lastConstraintReminderTurnId === turnId);
-    if (!alreadyRemindedThisTurn) {
-      const reminder = buildConstraintPersistReminder(prompt, sessionId);
-      if (reminder) {
-        contexts.push(reminder);
-        if (turnId) {
-          state.lastConstraintReminderTurnId = turnId;
-          dirty = true;
+      // 3. 高信号边界与授权指令提醒持久化
+      const alreadyRemindedThisTurn = Boolean(
+        turnId && state.lastConstraintReminderTurnId === turnId,
+      );
+      if (!alreadyRemindedThisTurn) {
+        const reminder = buildConstraintPersistReminder(prompt, sessionId);
+        if (reminder) {
+          contexts.push(reminder);
+          if (turnId) {
+            state.lastConstraintReminderTurnId = turnId;
+          }
         }
       }
     }
-  }
 
-  if (dirty) {
-    writeSessionState(sessionId, state);
-  }
+    if (state.fallbackInjectedPendingNextPrompt) {
+      state.fallbackInjectedPendingNextPrompt = false;
+    }
 
-  if (contexts.length === 0) return null;
-  return buildHookContext('UserPromptSubmit', contexts.join('\n\n'));
+    if (contexts.length === 0) return null;
+    return buildHookContext('UserPromptSubmit', contexts.join('\n\n'));
+  });
 }
 
 if (isDirectExecution(import.meta.url)) {

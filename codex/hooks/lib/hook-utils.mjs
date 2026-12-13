@@ -1,20 +1,95 @@
 import { randomBytes } from 'node:crypto';
 import {
   chmodSync,
+  closeSync,
   existsSync,
+  lstatSync,
   mkdirSync,
+  openSync,
   readdirSync,
   readFileSync,
   renameSync,
-  statSync,
   unlinkSync,
   writeFileSync,
+  writeSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
 import path from 'node:path';
 
 const STATE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const TMP_STALE_TTL_MS = 60 * 60 * 1000;
+const CLEANUP_INTERVAL_MS = 10 * 60 * 1000;
+const CLEANUP_STAMP_FILE = '.cleanup-ts';
+const LOCK_STALE_MS = 10 * 1000;
+const LOCK_MAX_ATTEMPTS = 25;
+const TRANSIENT_FS_CODES = new Set(['EPERM', 'EACCES', 'EBUSY']);
+const WINDOWS_RESERVED_NAME_RE = /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)/i;
+const ALLOWED_CONTEXT_EVENTS = new Set([
+  'PreToolUse',
+  'PostToolUse',
+  'UserPromptSubmit',
+  'SessionStart',
+]);
+const WAIT_BUFFER =
+  typeof SharedArrayBuffer === 'function' ? new Int32Array(new SharedArrayBuffer(4)) : null;
+
+function sleepSync(delayMs) {
+  if (delayMs <= 0) return;
+  if (WAIT_BUFFER) {
+    try {
+      Atomics.wait(WAIT_BUFFER, 0, 0, delayMs);
+      return;
+    } catch {
+      // 回退到时间循环等待
+    }
+  }
+  const deadline = Date.now() + delayMs;
+  while (Date.now() < deadline) {
+    // 短暂退避等待
+  }
+}
+
+function tryChmod(targetPath, mode, chmodFn = chmodSync) {
+  if (process.platform === 'win32') return;
+  try {
+    chmodFn(targetPath, mode);
+  } catch {
+    // 目录权限受限时跳过收紧权限，不阻断写盘
+  }
+}
+
+function renameWithRetry(srcPath, dstPath, { maxAttempts = 5, renameFn = renameSync } = {}) {
+  let lastError;
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    try {
+      renameFn(srcPath, dstPath);
+      return;
+    } catch (err) {
+      lastError = err;
+      if (!TRANSIENT_FS_CODES.has(err?.code) || attempt === maxAttempts - 1) {
+        throw err;
+      }
+      sleepSync(10 * (attempt + 1));
+    }
+  }
+  throw lastError;
+}
+
+function readTextWithRetry(filePath, maxAttempts = 4) {
+  let lastError;
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    try {
+      return readFileSync(filePath, 'utf8');
+    } catch (err) {
+      lastError = err;
+      if (!TRANSIENT_FS_CODES.has(err?.code) || attempt === maxAttempts - 1) {
+        throw err;
+      }
+      sleepSync(10 * (attempt + 1));
+    }
+  }
+  throw lastError;
+}
 
 /** 从标准输入读取 JSON 对象，空输入或解析失败时返回 null。 */
 export function readStdinJson() {
@@ -28,9 +103,9 @@ export function readStdinJson() {
   }
 }
 
-/** 向标准输出写入 JSON 对象，空值时不输出任何内容。 */
+/** 向标准输出写入 JSON 对象，空值或数组不输出任何内容。 */
 export function writeJson(obj) {
-  if (!obj || typeof obj !== 'object') return;
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return;
   process.stdout.write(JSON.stringify(obj));
 }
 
@@ -43,16 +118,20 @@ export function getSessionId(input) {
   return 'default';
 }
 
-/** 将会话标识清洗为安全文件名，防止路径穿越。 */
+/** 将会话标识清洗为安全文件名，防止路径穿越和系统保留名。 */
 export function sanitizeSessionId(id) {
   const raw = String(id ?? '').trim();
   if (!raw) return 'default';
-  const safe = raw
+  let safe = raw
     .replace(/[^a-zA-Z0-9._-]/g, '_')
     .replace(/\.{2,}/g, '_')
     .replace(/^\.+/, '_')
     .slice(0, 128);
-  return safe || 'default';
+  if (!safe) return 'default';
+  if (WINDOWS_RESERVED_NAME_RE.test(safe)) {
+    safe = `_${safe}`.slice(0, 128);
+  }
+  return safe;
 }
 
 /** 按优先级提取工作目录，缺省时使用当前进程目录。 */
@@ -88,32 +167,102 @@ function getStateFilePath(sessionId) {
   return path.join(getStateDir(), `${sanitizeSessionId(sessionId)}.json`);
 }
 
-// 清理超过 7 天的过期状态文件以及异常遗留的临时文件
-function cleanupExpiredStates(stateDir, activeFileName) {
+// 按时间间隔节流清理过期状态文件，仅处理普通文件不跟随软链
+function cleanupExpiredStates(stateDir, activeFileName, activeLockName = '', chmodFn = chmodSync) {
+  const now = Date.now();
+  const stampPath = path.join(stateDir, CLEANUP_STAMP_FILE);
+  try {
+    const stampStat = lstatSync(stampPath);
+    if (stampStat.isFile() && now - stampStat.mtimeMs < CLEANUP_INTERVAL_MS) {
+      return;
+    }
+  } catch {
+    // 节流标记不存在时执行清理
+  }
+
   let entries;
   try {
     entries = readdirSync(stateDir);
   } catch {
     return;
   }
-  const now = Date.now();
+
   for (const name of entries) {
-    if (name === activeFileName) continue;
+    if (name === activeFileName || name === activeLockName || name === CLEANUP_STAMP_FILE) continue;
     const isJson = name.endsWith('.json');
     const isTmp = name.startsWith('.tmp-');
-    if (!isJson && !isTmp) continue;
+    const isLock = name.endsWith('.lock');
+    if (!isJson && !isTmp && !isLock) continue;
 
     const fullPath = path.join(stateDir, name);
     try {
-      const stat = statSync(fullPath);
+      const stat = lstatSync(fullPath);
       if (!stat.isFile()) continue;
-      const ttl = isTmp ? TMP_STALE_TTL_MS : STATE_TTL_MS;
+      const ttl = isJson ? STATE_TTL_MS : TMP_STALE_TTL_MS;
       if (now - stat.mtimeMs > ttl) {
         unlinkSync(fullPath);
       }
     } catch {
       // 忽略并发清理造成的单文件异常
     }
+  }
+
+  try {
+    writeFileSync(stampPath, String(now), { encoding: 'utf8', mode: 0o600 });
+    tryChmod(stampPath, 0o600, chmodFn);
+  } catch {
+    // 节流标记写入失败不影响主流程
+  }
+}
+
+function acquireStateLock(stateDir, lockPath, { staleMs = LOCK_STALE_MS, maxAttempts = LOCK_MAX_ATTEMPTS } = {}) {
+  try {
+    mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+    tryChmod(stateDir, 0o700);
+  } catch {
+    return false;
+  }
+
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    try {
+      const fd = openSync(lockPath, 'wx', 0o600);
+      try {
+        writeSync(fd, `${process.pid}:${Date.now()}\n`);
+      } finally {
+        closeSync(fd);
+      }
+      tryChmod(lockPath, 0o600);
+      return true;
+    } catch (err) {
+      if (err?.code === 'EEXIST') {
+        try {
+          const stat = lstatSync(lockPath);
+          if (stat.isFile() && Date.now() - stat.mtimeMs > staleMs) {
+            unlinkSync(lockPath);
+            continue;
+          }
+        } catch {
+          // 锁已被其他进程释放，直接进入下一轮争抢
+          continue;
+        }
+        sleepSync(10 + (attempt % 4) * 5);
+        continue;
+      }
+      if (TRANSIENT_FS_CODES.has(err?.code)) {
+        sleepSync(10 + (attempt % 4) * 5);
+        continue;
+      }
+      return false;
+    }
+  }
+  return false;
+}
+
+function releaseStateLock(lockPath) {
+  try {
+    unlinkSync(lockPath);
+  } catch {
+    // 忽略锁文件释放异常
   }
 }
 
@@ -122,7 +271,7 @@ export function readSessionState(sessionId) {
   const filePath = getStateFilePath(sessionId);
   try {
     if (!existsSync(filePath)) return {};
-    const parsed = JSON.parse(readFileSync(filePath, 'utf8'));
+    const parsed = JSON.parse(readTextWithRetry(filePath));
     return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
   } catch {
     return {};
@@ -130,26 +279,24 @@ export function readSessionState(sessionId) {
 }
 
 /** 原子写入会话状态文件，并清理超过 7 天的旧状态。 */
-export function writeSessionState(sessionId, state) {
+export function writeSessionState(sessionId, state, { chmod = chmodSync, rename = renameSync } = {}) {
   const stateDir = getStateDir();
-  const fileName = `${sanitizeSessionId(sessionId)}.json`;
+  const safeId = sanitizeSessionId(sessionId);
+  const fileName = `${safeId}.json`;
+  const lockName = `${safeId}.lock`;
   const targetPath = path.join(stateDir, fileName);
   const tmpPath = path.join(stateDir, `.tmp-${process.pid}-${randomBytes(6).toString('hex')}`);
 
   try {
     mkdirSync(stateDir, { recursive: true, mode: 0o700 });
-    if (process.platform !== 'win32') {
-      chmodSync(stateDir, 0o700);
-    }
+    tryChmod(stateDir, 0o700, chmod);
 
     const payload = JSON.stringify(state && typeof state === 'object' ? state : {}, null, 2);
     writeFileSync(tmpPath, payload, { encoding: 'utf8', mode: 0o600 });
-    if (process.platform !== 'win32') {
-      chmodSync(tmpPath, 0o600);
-    }
+    tryChmod(tmpPath, 0o600, chmod);
 
-    renameSync(tmpPath, targetPath);
-    cleanupExpiredStates(stateDir, fileName);
+    renameWithRetry(tmpPath, targetPath, { renameFn: rename });
+    cleanupExpiredStates(stateDir, fileName, lockName, chmod);
     return true;
   } catch {
     try {
@@ -158,6 +305,30 @@ export function writeSessionState(sessionId, state) {
       // 忽略临时文件清理失败
     }
     return false;
+  }
+}
+
+/** 加锁串行执行读改写更新会话状态，防止并发覆盖丢失字段。 */
+export function updateSessionState(sessionId, updater, options = {}) {
+  if (typeof updater !== 'function') return undefined;
+  const stateDir = getStateDir();
+  const safeId = sanitizeSessionId(sessionId);
+  const lockPath = path.join(stateDir, `${safeId}.lock`);
+  const acquired = acquireStateLock(stateDir, lockPath, options);
+
+  try {
+    const state = readSessionState(sessionId);
+    const beforeSnapshot = JSON.stringify(state);
+    const result = updater(state);
+    const afterSnapshot = JSON.stringify(state);
+    if (afterSnapshot !== beforeSnapshot) {
+      writeSessionState(sessionId, state);
+    }
+    return result;
+  } finally {
+    if (acquired) {
+      releaseStateLock(lockPath);
+    }
   }
 }
 
@@ -220,8 +391,16 @@ export function buildPreToolDeny(reason) {
   };
 }
 
-/** 构造 PreToolUse 改参放行响应，附带 allow 决策。 */
+/** 构造 PreToolUse 改参放行响应，参数非法或为空对象时返回 null。 */
 export function buildPreToolUpdatedInput(updatedInput) {
+  if (
+    !updatedInput ||
+    typeof updatedInput !== 'object' ||
+    Array.isArray(updatedInput) ||
+    Object.keys(updatedInput).length === 0
+  ) {
+    return null;
+  }
   return {
     hookSpecificOutput: {
       hookEventName: 'PreToolUse',
@@ -231,9 +410,10 @@ export function buildPreToolUpdatedInput(updatedInput) {
   };
 }
 
-/** 构造事件附加注入上下文响应，PostCompact 禁止返回该结构。 */
+/** 构造事件附加注入上下文响应，仅放行白名单事件。 */
 export function buildHookContext(eventName, additionalContext) {
-  if (typeof eventName !== 'string' || !eventName.trim() || eventName === 'PostCompact') {
+  const normalizedEvent = typeof eventName === 'string' ? eventName.trim() : '';
+  if (!ALLOWED_CONTEXT_EVENTS.has(normalizedEvent)) {
     return null;
   }
   if (typeof additionalContext !== 'string' || !additionalContext.trim()) {
@@ -241,7 +421,7 @@ export function buildHookContext(eventName, additionalContext) {
   }
   return {
     hookSpecificOutput: {
-      hookEventName: eventName.trim(),
+      hookEventName: normalizedEvent,
       additionalContext,
     },
   };

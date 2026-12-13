@@ -7,10 +7,9 @@ import {
 import {
   buildHookContext,
   getSessionId,
-  readSessionState,
   readStdinJson,
+  updateSessionState,
   writeJson,
-  writeSessionState,
 } from './lib/hook-utils.mjs';
 
 function getTranscriptPath(input) {
@@ -31,72 +30,76 @@ export function handleCompactionEvent(input) {
 
   const eventName = String(input.hook_event_name ?? input.hookEventName ?? '').trim();
   if (eventName !== 'PostCompact' && eventName !== 'SessionStart') return null;
-  if (eventName === 'SessionStart' && input.source !== undefined && input.source !== 'compact') {
+  if (eventName === 'SessionStart' && input.source !== 'compact') {
     return null;
   }
 
   const sessionId = getSessionId(input);
-  const state = readSessionState(sessionId);
   const transcriptPath = getTranscriptPath(input);
   const turnId = getTurnId(input);
-  const { scan, effectiveLastInjected, dirty: scanDirty } = inspectCompactionState(
-    state,
-    transcriptPath,
-  );
-  let dirty = scanDirty;
-  const hasTranscriptAnchor = scan.ok && scan.count > 0;
 
-  if (eventName === 'PostCompact') {
-    const needsMark = hasTranscriptAnchor
-      ? scan.count > effectiveLastInjected
-      : turnId
-        ? turnId !== state.lastInjectedTurnId
-        : true;
+  return updateSessionState(sessionId, (state) => {
+    const { scan, effectiveLastInjected } = inspectCompactionState(state, transcriptPath);
+    const hasTranscriptAnchor = scan.ok && scan.count > 0;
 
-    if (needsMark) {
-      state.pendingCompactionReinject = true;
-      state.pendingCompactionAnchor = hasTranscriptAnchor ? scan.count : 0;
-      if (turnId) state.pendingCompactionTurnId = turnId;
-      dirty = true;
+    if (eventName === 'PostCompact') {
+      if (!hasTranscriptAnchor && state.fallbackInjectedPendingNextPrompt === true) {
+        if (turnId) state.lastInjectedTurnId = turnId;
+        return null;
+      }
+
+      const needsMark = hasTranscriptAnchor
+        ? scan.count > effectiveLastInjected
+        : turnId
+          ? turnId !== state.lastInjectedTurnId
+          : true;
+
+      if (needsMark) {
+        state.pendingCompactionReinject = true;
+        state.pendingCompactionAnchor = hasTranscriptAnchor ? scan.count : 0;
+        if (turnId) state.pendingCompactionTurnId = turnId;
+      }
+
+      // PostCompact 禁止返回 hookSpecificOutput，始终静默退出
+      return null;
     }
 
-    if (dirty) writeSessionState(sessionId, state);
-    // PostCompact 禁止返回 hookSpecificOutput，始终静默退出
-    return null;
-  }
+    // SessionStart(compact)
+    const shouldInject = hasTranscriptAnchor
+      ? scan.count > effectiveLastInjected || state.pendingCompactionReinject === true
+      : state.pendingCompactionReinject === true ||
+        (turnId
+          ? turnId !== state.lastInjectedTurnId
+          : state.fallbackInjectedPendingNextPrompt !== true);
 
-  // SessionStart(compact)
-  const shouldInject = hasTranscriptAnchor
-    ? scan.count > effectiveLastInjected || state.pendingCompactionReinject === true
-    : state.pendingCompactionReinject === true || !turnId || turnId !== state.lastInjectedTurnId;
+    if (!shouldInject) {
+      return null;
+    }
 
-  if (!shouldInject) {
-    if (dirty) writeSessionState(sessionId, state);
-    return null;
-  }
+    const effectiveCount = Math.max(
+      hasTranscriptAnchor ? scan.count : 0,
+      Number.isInteger(state.pendingCompactionAnchor) ? state.pendingCompactionAnchor : 0,
+    );
+    const message = buildCompactionReinjectMessage({
+      sessionId,
+      state,
+      transcriptPath,
+      compactionCount: effectiveCount,
+    });
 
-  const effectiveCount = Math.max(
-    hasTranscriptAnchor ? scan.count : 0,
-    Number.isInteger(state.pendingCompactionAnchor) ? state.pendingCompactionAnchor : 0,
-  );
-  const message = buildCompactionReinjectMessage({
-    sessionId,
-    state,
-    transcriptPath,
-    compactionCount: effectiveCount,
+    if (effectiveCount > 0) {
+      state.lastInjectedCompactionCount = Math.max(effectiveLastInjected, effectiveCount);
+    }
+    const anchorTurnId =
+      turnId || (typeof state.pendingCompactionTurnId === 'string' ? state.pendingCompactionTurnId : '');
+    if (anchorTurnId) state.lastInjectedTurnId = anchorTurnId;
+    state.pendingCompactionReinject = false;
+    state.pendingCompactionAnchor = 0;
+    state.pendingCompactionTurnId = '';
+    state.fallbackInjectedPendingNextPrompt = !hasTranscriptAnchor;
+
+    return message ? buildHookContext('SessionStart', message) : null;
   });
-
-  if (effectiveCount > 0) {
-    state.lastInjectedCompactionCount = Math.max(effectiveLastInjected, effectiveCount);
-  }
-  const anchorTurnId = turnId || (typeof state.pendingCompactionTurnId === 'string' ? state.pendingCompactionTurnId : '');
-  if (anchorTurnId) state.lastInjectedTurnId = anchorTurnId;
-  state.pendingCompactionReinject = false;
-  state.pendingCompactionAnchor = 0;
-  state.pendingCompactionTurnId = '';
-  writeSessionState(sessionId, state);
-
-  return message ? buildHookContext('SessionStart', message) : null;
 }
 
 if (isDirectExecution(import.meta.url)) {
