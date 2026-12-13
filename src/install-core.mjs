@@ -26,8 +26,13 @@ import {
   parseJsonObject,
   serializeJson,
 } from './json-merge.mjs';
+import {
+  diagnoseCodexConfigTomlDrift,
+  mergeCodexConfigToml,
+  parseTomlBlocks,
+} from './toml-merge.mjs';
 import { SHARED_SKILLS, buildSharedEntries } from './targets/shared.mjs';
-import { buildCodexEntries } from './targets/codex.mjs';
+import { buildCodexDiagnosticEntries, buildCodexEntries } from './targets/codex.mjs';
 import {
   buildAntigravityDiagnosticEntries,
   buildAntigravityEntries,
@@ -575,6 +580,10 @@ function desanitizeFileByMode(entry, sourceRaw, intent) {
   }
 }
 
+function managedConfigKindLabel(mergeSpec) {
+  return mergeSpec?.type === 'codex-toml' ? '受控 TOML' : '受控 JSON';
+}
+
 function runControlledJsonMerge(entry, existingRaw, repoRaw, intent) {
   const spec = entry.mergeSpec;
   const filePath = entry.homePath ?? entry.target;
@@ -763,6 +772,7 @@ export function buildInstallIntent({ platform, homeDir, repoRoot, args, runtimeB
   const sharedSkillsDir = joinTargetPath(platform, ctx.normalizedHome, '.agents', 'skills');
   const sourceRoot = joinTargetPath(platform, repoRoot, 'codex');
 
+  const includeCodex = ctx.args.target === 'all' || ctx.args.target === 'codex';
   const includeAntigravity = ctx.args.target === 'all' || ctx.args.target === 'antigravity';
 
   const defaultNodeBin =
@@ -779,9 +789,14 @@ export function buildInstallIntent({ platform, homeDir, repoRoot, args, runtimeB
 
   const entries = ctx.entries;
 
-  const diagnosticEntries = includeAntigravity
-    ? buildAntigravityDiagnosticEntries({ platform, homeDir: ctx.normalizedHome, repoRoot })
-    : [];
+  const diagnosticEntries = [
+    ...(includeCodex
+      ? buildCodexDiagnosticEntries({ platform, homeDir: ctx.normalizedHome, repoRoot })
+      : []),
+    ...(includeAntigravity
+      ? buildAntigravityDiagnosticEntries({ platform, homeDir: ctx.normalizedHome, repoRoot })
+      : []),
+  ];
 
   const legacySkillsDir = includeAntigravity
     ? getAntigravityLegacySkillsDir({ platform, homeDir: ctx.normalizedHome })
@@ -884,27 +899,38 @@ export function resolveFilePlan(intent, fileState = {}) {
       }
     }
 
-    // 2. restore 侧受控 JSON 合并条目（Spec 5.1，严禁穿透降级为整文件覆盖）
+    // 2. restore 侧受控配置合并条目（禁止降级为整文件覆盖）
     if (intent.mode === 'restore' && entry.mergeSpec !== undefined) {
       if (intent.noOverwrite && targetExists) {
         plan.push({ type: 'skip', source: entry.source, target: entry.target, reason: 'target-exists' });
         continue;
       }
+      const configLabel = managedConfigKindLabel(entry.mergeSpec);
       if (targetExists && targetRecord?.isDirectory) {
-        throw new ConfigMergeError(`受控 JSON 目标预期为文件但实际是目录: ${entry.target}`);
+        throw new ConfigMergeError(`${configLabel} 目标预期为文件但实际是目录: ${entry.target}`);
       }
       if (targetExists && targetRecord?.isDanglingSymlink) {
-        throw new ConfigMergeError(`受控 JSON 目标是悬空符号链接: ${entry.target}`);
+        throw new ConfigMergeError(`${configLabel} 目标是悬空符号链接: ${entry.target}`);
       }
       if (entry.mergeSpec.type !== 'skills-json' && sourceRecord?.raw === undefined) {
-        throw new ConfigMergeError(`受控 JSON 合并缺少模板内容，拒绝降级为整文件覆盖: ${entry.source}`);
+        throw new ConfigMergeError(`${configLabel} 合并缺少模板内容，拒绝降级为整文件覆盖: ${entry.source}`);
       }
-      const mergeResult = runControlledJsonMerge(
-        entry,
-        targetExists ? targetRecord.raw : undefined,
-        sourceRecord?.raw,
-        intent,
-      );
+      const mergeResult =
+        entry.mergeSpec.type === 'codex-toml'
+          ? mergeCodexConfigToml({
+              existingRaw: targetExists ? targetRecord.raw : undefined,
+              templateRendered: renderCodexConfig(sourceRecord.raw, intent.codexHome),
+              codexHome: intent.codexHome,
+              tableKeys: entry.mergeSpec.tableKeys,
+              mcpServers: entry.mergeSpec.mcpServers,
+              filePath: entry.homePath ?? entry.target,
+            })
+          : runControlledJsonMerge(
+              entry,
+              targetExists ? targetRecord.raw : undefined,
+              sourceRecord?.raw,
+              intent,
+            );
       if (targetExists && !mergeResult.changed) {
         plan.push({ type: 'skip', source: entry.source, target: entry.target, reason: 'unchanged' });
         continue;
@@ -1050,20 +1076,45 @@ export function resolvePullDiagnostics(intent, fileState = {}) {
     const diagRecord = fileState?.diagnostics?.[diag.homePath];
     const homeRecord = diagRecord ?? getPathRecord(fileState?.paths, diag.homePath);
     if (!homeRecord?.exists) continue;
+    const configLabel = managedConfigKindLabel(diag.mergeSpec);
     if (homeRecord.isDirectory) {
-      throw new ConfigMergeError(`受控 JSON 目标预期为文件但实际是目录: ${diag.homePath}`);
+      throw new ConfigMergeError(`${configLabel} 目标预期为文件但实际是目录: ${diag.homePath}`);
     }
     if (homeRecord.isDanglingSymlink) {
-      throw new ConfigMergeError(`受控 JSON 目标是悬空符号链接: ${diag.homePath}`);
+      throw new ConfigMergeError(`${configLabel} 目标是悬空符号链接: ${diag.homePath}`);
     }
-
-    // 先校验本机 JSON 合法性，即使仓库模板缺失也不漏拦损坏文件
-    parseJsonObject(homeRecord.raw, diag.homePath);
 
     const repoRaw =
       diagRecord?.repoRaw !== undefined
         ? diagRecord.repoRaw
         : getPathRecord(fileState?.sources, diag.repoPath)?.raw;
+
+    if (diag.mergeSpec?.type === 'codex-toml') {
+      // 先校验本机 TOML 合法性，即使仓库模板缺失也不漏拦损坏文件
+      parseTomlBlocks(homeRecord.raw, diag.homePath);
+      if (repoRaw === undefined) continue;
+      const templateRendered = renderCodexConfig(repoRaw, intent.codexHome);
+      const drift = diagnoseCodexConfigTomlDrift({
+        existingRaw: homeRecord.raw,
+        templateRendered,
+        codexHome: intent.codexHome,
+        tableKeys: diag.mergeSpec.tableKeys,
+        mcpServers: diag.mergeSpec.mcpServers,
+        filePath: diag.homePath,
+      });
+      results.push({
+        id: diag.id,
+        filePath: diag.homePath,
+        differs: drift.differs,
+        changedKeys: [...drift.changedKeys, ...drift.mcpDiffKeys],
+        unknownKeys: [],
+      });
+      continue;
+    }
+
+    // 先校验本机 JSON 合法性，即使仓库模板缺失也不漏拦损坏文件
+    parseJsonObject(homeRecord.raw, diag.homePath);
+
     if (repoRaw === undefined) continue;
     const templateObj = parseJsonObject(repoRaw, diag.repoPath);
     const drift = diagnoseWhitelistedDrift(homeRecord.raw, templateObj, diag.mergeSpec, {
@@ -1099,13 +1150,26 @@ export function resolveStatusReport(intent, statusState = {}) {
     } else if (!repoInfo.exists && homeInfo.exists) {
       state = 'home-only';
     } else if (entry.mergeSpec !== undefined) {
+      const configLabel = managedConfigKindLabel(entry.mergeSpec);
       if (homeInfo.isDirectory) {
-        throw new ConfigMergeError(`受控 JSON 目标预期为文件但实际是目录: ${entry.homePath}`);
+        throw new ConfigMergeError(`${configLabel} 目标预期为文件但实际是目录: ${entry.homePath}`);
       }
       if (homeInfo.isDanglingSymlink) {
-        throw new ConfigMergeError(`受控 JSON 目标是悬空符号链接: ${entry.homePath}`);
+        throw new ConfigMergeError(`${configLabel} 目标是悬空符号链接: ${entry.homePath}`);
       }
-      if (entry.mergeSpec.type === 'whitelisted-paths' || entry.mergeSpec.type === 'flat-whitelisted-keys') {
+      if (entry.mergeSpec.type === 'codex-toml') {
+        const templateRendered = renderCodexConfig(repoInfo.raw, intent.codexHome);
+        const mergeResult = mergeCodexConfigToml({
+          existingRaw: homeInfo.raw,
+          templateRendered,
+          codexHome: intent.codexHome,
+          tableKeys: entry.mergeSpec.tableKeys,
+          mcpServers: entry.mergeSpec.mcpServers,
+          filePath: entry.homePath,
+        });
+        changedKeys = mergeResult.changedKeys;
+        state = mergeResult.changed ? 'diff' : 'in-sync';
+      } else if (entry.mergeSpec.type === 'whitelisted-paths' || entry.mergeSpec.type === 'flat-whitelisted-keys') {
         const templateObj = parseJsonObject(repoInfo.raw, entry.repoPath);
         const drift = diagnoseWhitelistedDrift(homeInfo.raw, templateObj, entry.mergeSpec, {
           filePath: entry.homePath,

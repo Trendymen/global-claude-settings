@@ -445,7 +445,7 @@ export function collectFileState({
     }
 
     if (fileExists(fs, entry.target)) {
-      // restore + --no-overwrite 时，受控合并 JSON 不读取内容（Spec 5.1）
+      // restore + --no-overwrite 时，受控合并配置不读取内容
       if (intent.mode === 'restore' && intent.noOverwrite && entry.mergeSpec !== undefined) {
         paths[entry.target] = { exists: true, isDirectory: false };
       } else {
@@ -842,7 +842,7 @@ export function runInstall({
   }
 
   if (intent.mode === 'pull') {
-    // 写入前先完成全部 JSON 校验（5 份 JSON 任一损坏均在执行前抛出 ConfigMergeError）
+    // 写入前先完成全部受控配置校验（JSON 与 TOML 任一损坏均在执行前抛出 ConfigMergeError）
     const diagnostics = resolvePullDiagnostics(intent, fileState);
     const plan = resolveFilePlan(intent, fileState);
     const result = intent.dryRun ? printPlan(plan, io) : executePlan(plan, fs, io);
@@ -850,7 +850,7 @@ export function runInstall({
     return result;
   }
 
-  // restore 模式：resolveFilePlan 先完成全部 5 份受控 JSON 合并与遗留软链校验
+  // restore 模式：resolveFilePlan 先完成全部受控配置合并与遗留软链校验
   const plan = resolveFilePlan(intent, fileState);
   const result = intent.dryRun ? printPlan(plan, io) : executePlan(plan, fs, io);
   printPostRestoreGuidance({ intent, fileState, fs, io });

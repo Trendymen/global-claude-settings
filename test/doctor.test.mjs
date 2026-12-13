@@ -171,6 +171,9 @@ test('runCliAsync --doctor 在健康环境下全绿通过，实测回环 TCP 探
     assert.equal(parsed.ok, true);
     assert.equal(parsed.summary.error, 0);
     assert.equal(parsed.summary.warn, 0);
+    const jsonIntegrity = parsed.checks.find((c) => c.id === 'antigravity:json-integrity');
+    assert.equal(jsonIntegrity?.status, 'ok');
+    assert.match(jsonIntegrity?.message ?? '', /6\/6 份/);
   } finally {
     await server.close();
     fs.rmSync(tmp, { recursive: true, force: true });
@@ -329,6 +332,55 @@ test('runDoctor 校验 CLAUDE_MEM_QUOTA_FALLBACK_PROVIDER 配额回退密钥就�
       const okItem = disabledRes.checks.find((c) => c.id === 'antigravity:claude-mem-apikey');
       assert.equal(okItem?.status, 'ok', `关闭回退 (${disabledVal}) 时不应误告警`);
     }
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('runDoctor 从 .gemini/config/sidecars 校验 sidecar.json 并精准报告 6 份 JSON 状态', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'doctor-sidecar-path-'));
+  try {
+    const homeDir = path.join(tmp, 'home');
+    const agConfigDir = path.join(homeDir, '.gemini', 'config');
+    const sidecarDir = path.join(agConfigDir, 'sidecars', 'claude-mem-personal-distill');
+    const claudeMemDir = path.join(homeDir, '.claude-mem');
+    fs.mkdirSync(sidecarDir, { recursive: true });
+    fs.mkdirSync(claudeMemDir, { recursive: true });
+
+    fs.writeFileSync(path.join(agConfigDir, 'config.json'), JSON.stringify({ plugins: {} }));
+    fs.writeFileSync(path.join(agConfigDir, 'hooks.json'), JSON.stringify({ 'claude-mem': {} }));
+    fs.writeFileSync(path.join(agConfigDir, 'mcp_config.json'), JSON.stringify({ mcpServers: {} }));
+    fs.writeFileSync(path.join(agConfigDir, 'skills.json'), JSON.stringify({ entries: [] }));
+    fs.writeFileSync(path.join(claudeMemDir, 'settings.json'), JSON.stringify({ CLAUDE_MEM_MODE: 'code' }));
+    const sidecarJsonPath = path.join(sidecarDir, 'sidecar.json');
+    fs.writeFileSync(sidecarJsonPath, JSON.stringify({ command: process.execPath, args: ['scheduler.mjs'] }));
+
+    // 确认旧错误路径 .gemini/antigravity/sidecars/ 不存在
+    assert.equal(fs.existsSync(path.join(homeDir, '.gemini', 'antigravity', 'sidecars')), false);
+
+    const healthyReport = await runDoctor({
+      platform: HOST,
+      homeDir,
+      repoRoot: REPO_ROOT,
+      target: 'antigravity',
+      probeWorker: async () => ({ reachable: true, reason: 'ok' }),
+    });
+    const healthyCheck = healthyReport.checks.find((c) => c.id === 'antigravity:json-integrity');
+    assert.equal(healthyCheck?.status, 'ok');
+    assert.match(healthyCheck?.message ?? '', /6\/6 份/);
+
+    // 损坏 .gemini/config/sidecars/.../sidecar.json 时精准报 error
+    fs.writeFileSync(sidecarJsonPath, '{broken sidecar json');
+    const brokenReport = await runDoctor({
+      platform: HOST,
+      homeDir,
+      repoRoot: REPO_ROOT,
+      target: 'antigravity',
+      probeWorker: async () => ({ reachable: true, reason: 'ok' }),
+    });
+    const brokenCheck = brokenReport.checks.find((c) => c.id === 'antigravity:json-integrity');
+    assert.equal(brokenCheck?.status, 'error');
+    assert.match(brokenCheck?.message ?? '', /sidecar\.json/);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

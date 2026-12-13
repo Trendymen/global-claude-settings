@@ -8,11 +8,13 @@ import { fileURLToPath } from 'node:url';
 
 import {
   CliUsageError,
+  ConfigMergeError,
   IGNORED_JUNK_NAMES,
   buildInstallIntent,
   parseCliArgs,
   renderCodexConfig,
   resolveFilePlan,
+  resolvePullDiagnostics,
 } from '../src/install-core.mjs';
 import { executePlan, runCli, runInstall } from '../src/install.mjs';
 import { isInsideCreatorFramework } from '../codex/hooks/creatorframework-root.mjs';
@@ -321,8 +323,25 @@ test('restore 为已有目标产生唯一备份后写入', () => {
   });
   const hooks = '/Users/name/.codex/hooks';
   const firstBackup = `${hooks}.before-restore-20260819000000000-1`;
+  const configTemplate = [
+    '[features]',
+    'hooks = true',
+    '',
+    '[[hooks.UserPromptSubmit]]',
+    'matcher = ".*"',
+    '[[hooks.UserPromptSubmit.hooks]]',
+    'type = "command"',
+    'command = \'node "{{CODEX_HOME}}/hooks/a.mjs"\'',
+    '',
+  ].join('\n');
   const plan = resolveFilePlan(intent, {
     timestamp: '20260819000000000',
+    sources: {
+      '/repo/codex/AGENTS.md': { exists: true, isDirectory: false, raw: 'repo agents\n' },
+      '/repo/codex/config.toml': { exists: true, isDirectory: false, raw: configTemplate },
+      '/repo/codex/agents': { exists: true, isDirectory: true },
+      '/repo/codex/hooks': { exists: true, isDirectory: true },
+    },
     paths: {
       [hooks]: true,
       [firstBackup]: true,
@@ -342,7 +361,8 @@ test('restore 为已有目标产生唯一备份后写入', () => {
       type: 'write',
       source: '/repo/codex/config.toml',
       target: '/Users/name/.codex/config.toml',
-      transform: 'render-codex-config',
+      content: renderCodexConfig(configTemplate, '/Users/name/.codex'),
+      changedKeys: ['features.hooks', 'hooks.UserPromptSubmit'],
     },
   );
   assert.ok(plan.some((action) => action.type === 'write'
@@ -372,8 +392,13 @@ test('pull 默认直接覆盖且 --no-overwrite 对两种模式都生成 skip', 
     repoRoot: '/repo',
     args: parseCliArgs(['--target', 'codex', '--no-overwrite']),
   });
+  const configTemplate = '[features]\nhooks = true\n';
   const restorePlan = resolveFilePlan(restoreNoOverwrite, {
     timestamp: '20260819000000000',
+    sources: {
+      '/repo/codex/AGENTS.md': { exists: true, isDirectory: false, raw: 'repo agents\n' },
+      '/repo/codex/config.toml': { exists: true, isDirectory: false, raw: configTemplate },
+    },
     paths: { '/Users/name/.codex/AGENTS.md': true },
   });
   assert.deepEqual(restorePlan.find((action) => action.target === '/Users/name/.codex/AGENTS.md'), {
@@ -381,6 +406,13 @@ test('pull 默认直接覆盖且 --no-overwrite 对两种模式都生成 skip', 
     reason: 'target-exists',
     source: '/repo/codex/AGENTS.md',
     target: '/Users/name/.codex/AGENTS.md',
+  });
+  assert.deepEqual(restorePlan.find((action) => action.target === '/Users/name/.codex/config.toml'), {
+    type: 'write',
+    source: '/repo/codex/config.toml',
+    target: '/Users/name/.codex/config.toml',
+    content: renderCodexConfig(configTemplate, '/Users/name/.codex'),
+    changedKeys: ['features.hooks'],
   });
 
   const pullNoOverwrite = buildInstallIntent({
@@ -1283,3 +1315,352 @@ test('--skip 边界契约：合成条目无 source、悬空软链目标与 pull 
     ),
   );
 }));
+
+const CONTROLLED_CODEX_TEMPLATE = [
+  'model = "gpt-5.6-terra"',
+  'approval_policy = "never"',
+  '',
+  '[sandbox_workspace_write]',
+  'network_access = true',
+  '',
+  '[shell_environment_policy]',
+  'inherit = "core"',
+  '',
+  '[agents]',
+  'max_concurrent_threads_per_session = 63',
+  '',
+  '[features.multi_agent_v2]',
+  'enabled = false',
+  '',
+  '[features]',
+  'enable_request_compression = false',
+  'goals = true',
+  'multi_agent = true',
+  'memories = true',
+  'hooks = true',
+  'chronicle = true',
+  'js_repl = false',
+  'standalone_web_search = true',
+  '',
+  '[tools.update_plan]',
+  'enabled = true',
+  '',
+  '[[hooks.UserPromptSubmit]]',
+  'matcher = ".*"',
+  '[[hooks.UserPromptSubmit.hooks]]',
+  'type = "command"',
+  'command = \'node "{{CODEX_HOME}}/hooks/a.mjs"\'',
+  'async = false',
+  'timeoutSec = 5',
+  '',
+  '[memories]',
+  'generate_memories = true',
+  'use_memories = true',
+  '',
+  '[notice]',
+  'hide_rate_limit_model_nudge = true',
+  '',
+  '[mcp_servers.chrome-devtools]',
+  'type = "stdio"',
+  'command = "npx"',
+  'args = ["-y", "chrome-devtools-mcp@latest", "--autoConnect", "--no-usage-statistics"]',
+  '',
+  '[mcp_servers.playwright]',
+  'type = "stdio"',
+  'command = "npx"',
+  'args = ["@playwright/mcp@latest"]',
+  '',
+  '[mcp_servers.ben-cocos-mcp]',
+  'type = "http"',
+  'url = "http://127.0.0.1:3334/mcp"',
+  '',
+].join('\n');
+
+test('codex:config.toml 老机受控合并无损保留个人段，再次 --status 报 in-sync 且二次 restore 幂等无二次备份', () => withFixture(({ repoRoot, homeDir, codexHome }) => {
+  fs.writeFileSync(path.join(repoRoot, 'codex', 'config.toml'), CONTROLLED_CODEX_TEMPLATE);
+  fs.mkdirSync(codexHome, { recursive: true });
+
+  const normalizedCodexHome = codexHome.replaceAll('\\', '/');
+  const existingConfig = [
+    'model = "my-personal-model"',
+    'approval_policy = "on-request"',
+    '',
+    '[features]',
+    'hooks = false',
+    'my_personal_feature = true',
+    '',
+    '[memories]',
+    'generate_memories = false',
+    'extract_model = "custom-extract"',
+    '',
+    '[projects."/work/my-repo"]',
+    'trust_level = "trusted"',
+    '',
+    '[hooks.state."/work/my-repo"]',
+    'trusted = true',
+    '',
+    '[[hooks.UserPromptSubmit]]',
+    'matcher = ".*"',
+    '[[hooks.UserPromptSubmit.hooks]]',
+    'type = "command"',
+    `command = 'node "${normalizedCodexHome}/hooks/old-managed.mjs"'`,
+    '',
+    '[[hooks.UserPromptSubmit]]',
+    'matcher = "custom"',
+    '[[hooks.UserPromptSubmit.hooks]]',
+    'type = "command"',
+    'command = \'node "/opt/custom/user-hook.mjs"\'',
+    '',
+    '[mcp_servers.node_repl]',
+    'command = "node"',
+    'args = ["repl.js"]',
+    '',
+    '[mcp_servers.chrome-devtools]',
+    'type = "stdio"',
+    'command = "npx"',
+    'args = ["-y", "chrome-devtools-mcp@latest", "--autoConnect", "--workspace=/"]',
+    '',
+  ].join('\n');
+  const configPath = path.join(codexHome, 'config.toml');
+  fs.writeFileSync(configPath, existingConfig);
+
+  // 第一次 restore：无损保留个人段、更新受控表/Hooks 并补齐缺失受控 MCP
+  const firstPlan = install({ repoRoot, homeDir }, ['--target', 'codex']);
+  const firstWrite = firstPlan.find((action) => action.type === 'write' && action.target.endsWith('/.codex/config.toml'));
+  assert.ok(firstWrite, '首次合并应产生 write 动作');
+  const merged = fs.readFileSync(configPath, 'utf8');
+
+  assert.match(merged, /^model = "my-personal-model"/m);
+  assert.match(merged, /^approval_policy = "on-request"/m);
+  assert.match(merged, /my_personal_feature = true/);
+  assert.match(merged, /extract_model = "custom-extract"/);
+  assert.match(merged, /\[projects\."\/work\/my-repo"\]/);
+  assert.match(merged, /\[hooks\.state\."\/work\/my-repo"\]/);
+  assert.match(merged, /\[mcp_servers\.node_repl\]/);
+  assert.match(merged, /--workspace=\//);
+  assert.match(merged, /\/opt\/custom\/user-hook\.mjs/);
+  assert.doesNotMatch(merged, /old-managed\.mjs/);
+  assert.doesNotMatch(merged, /\{\{CODEX_HOME\}\}/);
+  assert.match(merged, /hooks = true/);
+  assert.match(merged, /generate_memories = true/);
+  assert.match(merged, new RegExp(`${normalizedCodexHome.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}/hooks/a\\.mjs`));
+  assert.match(merged, /\[mcp_servers\.playwright\]/);
+  assert.match(merged, /\[mcp_servers\.ben-cocos-mcp\]/);
+
+  const backupsAfterFirst = fs.readdirSync(codexHome).filter((name) => name.startsWith('config.toml.before-restore-'));
+  assert.equal(backupsAfterFirst.length, 1);
+
+  // 再次 --status：codex:config.toml 应报告 in-sync
+  const statusReport = install({ repoRoot, homeDir }, ['--status', '--target', 'codex']);
+  const configStatus = statusReport.items.find((item) => item.id === 'codex:config.toml');
+  assert.equal(configStatus?.state, 'in-sync');
+  assert.deepEqual(configStatus?.changedKeys, []);
+
+  // 再次 restore：应跳过写入且不生成二次备份
+  const secondPlan = install({ repoRoot, homeDir }, ['--target', 'codex']);
+  const secondConfigAction = secondPlan.find((action) => action.target?.endsWith('/.codex/config.toml'));
+  assert.equal(secondConfigAction?.type, 'skip');
+  assert.equal(secondConfigAction?.reason, 'unchanged');
+  assert.equal(secondPlan.some((action) => action.type === 'backup' && action.from.endsWith('/.codex/config.toml')), false);
+  assert.equal(fs.readFileSync(configPath, 'utf8'), merged);
+  const backupsAfterSecond = fs.readdirSync(codexHome).filter((name) => name.startsWith('config.toml.before-restore-'));
+  assert.equal(backupsAfterSecond.length, 1);
+
+  // 修改受控表键后 --status 精准报告 diff 与 changedKeys
+  fs.writeFileSync(configPath, merged.replace('hooks = true', 'hooks = false'));
+  const diffStatusReport = install({ repoRoot, homeDir }, ['--status', '--target', 'codex']);
+  const diffConfigStatus = diffStatusReport.items.find((item) => item.id === 'codex:config.toml');
+  assert.equal(diffConfigStatus?.state, 'diff');
+  assert.ok(diffConfigStatus?.changedKeys.includes('features.hooks'));
+}));
+
+test('codex:config.toml 损坏时 restore 返回退出码 3 且零写入，--no-overwrite 则跳过不读取不报错', () => withFixture(({ repoRoot, homeDir, codexHome }) => {
+  fs.writeFileSync(path.join(repoRoot, 'codex', 'config.toml'), CONTROLLED_CODEX_TEMPLATE);
+  fs.mkdirSync(codexHome, { recursive: true });
+  const configPath = path.join(codexHome, 'config.toml');
+  const agentsPath = path.join(codexHome, 'AGENTS.md');
+  const brokenRaw = '[unclosed\nmodel = "broken\n';
+  fs.writeFileSync(configPath, brokenRaw);
+  fs.writeFileSync(agentsPath, 'local agents before failed restore\n');
+
+  // 1. 普通 restore：在写入任何文件前拦截损坏 TOML（退出码 3，零写入）
+  const failIo = makeIo();
+  const failCode = runCli({
+    argv: ['--target', 'codex'],
+    platform: HOST,
+    homeDir,
+    repoRoot,
+    io: failIo,
+    fs,
+    now: FIXED_NOW,
+  });
+  assert.equal(failCode, 3);
+  assert.equal(fs.readFileSync(agentsPath, 'utf8'), 'local agents before failed restore\n');
+  assert.equal(fs.readFileSync(configPath, 'utf8'), brokenRaw);
+
+  // 2. --no-overwrite 且目标已存在：直接跳过，不得读取损坏文件也不报错
+  let readTargetCount = 0;
+  const spyFs = Object.create(fs);
+  spyFs.readFileSync = (filePath, ...rest) => {
+    if (path.resolve(String(filePath)) === path.resolve(configPath)) {
+      readTargetCount += 1;
+    }
+    return fs.readFileSync(filePath, ...rest);
+  };
+
+  const plan = runInstall({
+    platform: HOST,
+    homeDir,
+    repoRoot,
+    argv: ['--target', 'codex', '--no-overwrite'],
+    io: makeIo(),
+    fs: spyFs,
+    now: FIXED_NOW,
+  });
+  const configAction = plan.find((action) => action.target?.endsWith('/.codex/config.toml'));
+  assert.equal(configAction?.type, 'skip');
+  assert.equal(configAction?.reason, 'target-exists');
+  assert.equal(readTargetCount, 0, '--no-overwrite 且目标已存在时不得读取损坏的 config.toml');
+  assert.equal(fs.readFileSync(configPath, 'utf8'), brokenRaw);
+  assert.equal(
+    fs.readdirSync(codexHome).some((name) => name.startsWith('config.toml.before-restore-')),
+    false,
+  );
+}));
+
+test('codex:config.toml --pull-from-home 只读输出受控段漂移摘要（零敏感值）且损坏文件提前抛退出码 3', () => withFixture(({ repoRoot, homeDir, codexHome }) => {
+  const repoConfigPath = path.join(repoRoot, 'codex', 'config.toml');
+  const repoAgentsPath = path.join(repoRoot, 'codex', 'AGENTS.md');
+  fs.writeFileSync(repoConfigPath, CONTROLLED_CODEX_TEMPLATE);
+  fs.mkdirSync(codexHome, { recursive: true });
+
+  const secretToken = 'sk-codex-secret-never-print-987654';
+  const normalizedCodexHome = codexHome.replaceAll('\\', '/');
+  const homeConfigPath = path.join(codexHome, 'config.toml');
+  fs.writeFileSync(
+    homeConfigPath,
+    [
+      'model = "personal-model"',
+      '',
+      '[model_providers.custom]',
+      `experimental_bearer_token = "${secretToken}"`,
+      '',
+      '[features]',
+      'hooks = false',
+      '',
+      '[[hooks.UserPromptSubmit]]',
+      'matcher = ".*"',
+      '[[hooks.UserPromptSubmit.hooks]]',
+      'type = "command"',
+      `command = 'node "${normalizedCodexHome}/hooks/different.mjs"'`,
+      '',
+      '[mcp_servers.chrome-devtools]',
+      'type = "stdio"',
+      'command = "npx"',
+      'args = ["-y", "chrome-devtools-mcp@latest", "--autoConnect", "--workspace=/"]',
+      '',
+    ].join('\n'),
+  );
+  fs.writeFileSync(path.join(codexHome, 'AGENTS.md'), 'home updated agents\n');
+
+  // 1. 合法但存在漂移：不覆写仓库 config.toml，输出表/Hooks/MCP 键名摘要且不泄露任何敏感值
+  const driftIo = makeIo();
+  const driftCode = runCli({
+    argv: ['--pull-from-home', '--target', 'codex'],
+    platform: HOST,
+    homeDir,
+    repoRoot,
+    io: driftIo,
+    fs,
+    now: FIXED_NOW,
+  });
+  assert.equal(driftCode, 0, driftIo.errors.join('\n'));
+  assert.equal(fs.readFileSync(repoConfigPath, 'utf8'), CONTROLLED_CODEX_TEMPLATE, 'pull 绝不覆写仓库 codex/config.toml');
+  assert.equal(fs.readFileSync(repoAgentsPath, 'utf8'), 'home updated agents\n');
+
+  const driftOutput = driftIo.lines.join('\n');
+  assert.match(driftOutput, /\[drift\] codex:config\.toml/);
+  assert.match(driftOutput, /features\.hooks/);
+  assert.match(driftOutput, /hooks\.UserPromptSubmit/);
+  assert.match(driftOutput, /mcp_servers\.chrome-devtools/);
+  assert.match(driftOutput, /mcp_servers\.ben-cocos-mcp/);
+  assert.equal(driftOutput.includes(secretToken), false, '漂移诊断绝不得打印敏感凭据值');
+  assert.equal(driftOutput.includes('--workspace=/'), false, '漂移诊断绝不得打印具体参数值');
+
+  // 2. 本机与模板受控段一致时报告“无漂移”，且 --target antigravity 不包含 codex 诊断条目
+  fs.writeFileSync(homeConfigPath, renderCodexConfig(CONTROLLED_CODEX_TEMPLATE, normalizedCodexHome));
+  const cleanPullIo = makeIo();
+  const cleanPullCode = runCli({
+    argv: ['--pull-from-home', '--target', 'codex'],
+    platform: HOST,
+    homeDir,
+    repoRoot,
+    io: cleanPullIo,
+    fs,
+    now: FIXED_NOW,
+  });
+  assert.equal(cleanPullCode, 0, cleanPullIo.errors.join('\n'));
+  assert.match(cleanPullIo.lines.join('\n'), /\[drift\] codex:config\.toml .*: 无漂移/);
+
+  const agOnlyIntent = buildInstallIntent({
+    platform: HOST,
+    homeDir,
+    repoRoot,
+    args: parseCliArgs(['--pull-from-home', '--target', 'antigravity']),
+  });
+  assert.equal(agOnlyIntent.diagnosticEntries.some((entry) => entry.id === 'codex:config.toml'), false);
+
+  // 3. 本机 config.toml 损坏（且 repoRaw 缺失）：提前抛 ConfigMergeError（退出码 3）且仓库零写入
+  fs.writeFileSync(repoAgentsPath, 'repo agents before broken pull\n');
+  fs.writeFileSync(path.join(codexHome, 'AGENTS.md'), 'home should not write\n');
+  fs.writeFileSync(homeConfigPath, '[unclosed\nmodel = "broken\n');
+  fs.rmSync(repoConfigPath);
+
+  const intent = buildInstallIntent({
+    platform: HOST,
+    homeDir,
+    repoRoot,
+    args: parseCliArgs(['--pull-from-home', '--target', 'codex']),
+  });
+  assert.throws(
+    () =>
+      resolvePullDiagnostics(intent, {
+        diagnostics: {
+          [homeConfigPath.replaceAll('\\', '/')]: {
+            exists: true,
+            isDirectory: false,
+            raw: '[unclosed\nmodel = "broken\n',
+            repoExists: false,
+            repoRaw: undefined,
+          },
+        },
+      }),
+    (err) => err instanceof ConfigMergeError && err.exitCode === 3,
+  );
+
+  const brokenIo = makeIo();
+  const brokenCode = runCli({
+    argv: ['--pull-from-home', '--target', 'codex'],
+    platform: HOST,
+    homeDir,
+    repoRoot,
+    io: brokenIo,
+    fs,
+    now: FIXED_NOW,
+  });
+  assert.equal(brokenCode, 3);
+  assert.equal(fs.readFileSync(repoAgentsPath, 'utf8'), 'repo agents before broken pull\n', '校验失败时仓库应零写入');
+}));
+
+test('codex:config.toml 缺少模板内容时拒绝降级并明确提示受控 TOML 错误', () => {
+  const intent = buildInstallIntent({
+    platform: 'darwin',
+    homeDir: '/Users/name',
+    repoRoot: '/repo',
+    args: parseCliArgs(['--target', 'codex']),
+  });
+  assert.throws(
+    () => resolveFilePlan(intent, { timestamp: '20260819000000000', paths: {} }),
+    (err) => err instanceof ConfigMergeError && err.exitCode === 3 && /受控 TOML/.test(err.message),
+  );
+});

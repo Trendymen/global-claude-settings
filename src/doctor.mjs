@@ -415,7 +415,7 @@ export async function runDoctor({
     const agMcpPath = pathApi.join(agConfigDir, 'mcp_config.json');
     const agSkillsPath = pathApi.join(agConfigDir, 'skills.json');
     const settingsPath = pathApi.join(claudeMemHome, 'settings.json');
-    const sidecarDir = pathApi.join(homeDir, '.gemini', 'antigravity', 'sidecars', 'claude-mem-personal-distill');
+    const sidecarDir = pathApi.join(agConfigDir, 'sidecars', 'claude-mem-personal-distill');
     const sidecarJsonPath = pathApi.join(sidecarDir, 'sidecar.json');
 
     const jsonFiles = [

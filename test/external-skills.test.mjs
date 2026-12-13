@@ -23,7 +23,14 @@ import {
   mergeWhitelistedPaths,
 } from '../src/json-merge.mjs';
 import { SHARED_SKILLS, buildSharedEntries } from '../src/targets/shared.mjs';
-import { buildCodexEntries } from '../src/targets/codex.mjs';
+import {
+  MANAGED_CODEX_MCP_SERVERS,
+  MANAGED_CODEX_TOML_TABLE_KEYS,
+  buildCodexDiagnosticEntries,
+  buildCodexEntries,
+} from '../src/targets/codex.mjs';
+import { renderCodexConfig } from '../src/placeholders.mjs';
+import { diagnoseCodexConfigTomlDrift, mergeCodexConfigToml } from '../src/toml-merge.mjs';
 import {
   CLAUDE_MEM_EXCLUDED_KEYS,
   CLAUDE_MEM_MANAGED_KEYS,
@@ -620,6 +627,22 @@ test('Target Adapter 模板白名单与声明精确对齐且不含敏感/设备 
     mode: 'restore',
   });
   assert.equal(codexRestore.length, 4);
+  const codexConfigEntry = codexRestore.find((e) => e.id === 'codex:config.toml');
+  assert.deepEqual(codexConfigEntry?.mergeSpec, {
+    type: 'codex-toml',
+    tableKeys: MANAGED_CODEX_TOML_TABLE_KEYS,
+    mcpServers: MANAGED_CODEX_MCP_SERVERS,
+  });
+  assert.equal(Object.keys(MANAGED_CODEX_TOML_TABLE_KEYS).length, 8);
+  assert.equal(
+    Object.values(MANAGED_CODEX_TOML_TABLE_KEYS).reduce((sum, list) => sum + list.length, 0),
+    16,
+  );
+  assert.deepEqual(MANAGED_CODEX_MCP_SERVERS, [
+    'mcp_servers.chrome-devtools',
+    'mcp_servers.playwright',
+    'mcp_servers.ben-cocos-mcp',
+  ]);
   const codexPull = buildCodexEntries({
     platform: 'darwin',
     homeDir: '/opt/home',
@@ -628,6 +651,53 @@ test('Target Adapter 模板白名单与声明精确对齐且不含敏感/设备 
   });
   assert.equal(codexPull.length, 3);
   assert.equal(codexPull.some((e) => e.id.endsWith('config.toml')), false);
+
+  const codexDiag = buildCodexDiagnosticEntries({
+    platform: 'darwin',
+    homeDir: '/opt/home',
+    repoRoot: '/opt/repo',
+  });
+  assert.equal(codexDiag.length, 1);
+  assert.deepEqual(codexDiag[0], {
+    id: 'codex:config.toml',
+    scope: 'codex',
+    kind: 'file',
+    repoPath: '/opt/repo/codex/config.toml',
+    homePath: '/opt/home/.codex/config.toml',
+    mergeSpec: {
+      type: 'codex-toml',
+      tableKeys: MANAGED_CODEX_TOML_TABLE_KEYS,
+      mcpServers: MANAGED_CODEX_MCP_SERVERS,
+    },
+  });
+  const codexDiagWin = buildCodexDiagnosticEntries({
+    platform: 'win32',
+    homeDir: 'C:\\Users\\Alice',
+    repoRoot: 'D:\\repo',
+  });
+  assert.equal(codexDiagWin[0].repoPath, 'D:/repo/codex/config.toml');
+  assert.equal(codexDiagWin[0].homePath, 'C:/Users/Alice/.codex/config.toml');
+
+  const codexTemplateRaw = readFileSync(path.join(REPO_ROOT, 'codex', 'config.toml'), 'utf8');
+  const codexTemplateRendered = renderCodexConfig(codexTemplateRaw, '/opt/home/.codex');
+  const mergedCodex = mergeCodexConfigToml({
+    existingRaw: undefined,
+    templateRendered: codexTemplateRendered,
+    codexHome: '/opt/home/.codex',
+    tableKeys: codexDiag[0].mergeSpec.tableKeys,
+    mcpServers: codexDiag[0].mergeSpec.mcpServers,
+    filePath: codexDiag[0].homePath,
+  });
+  assert.equal(mergedCodex.changed, true);
+  const codexDrift = diagnoseCodexConfigTomlDrift({
+    existingRaw: mergedCodex.content,
+    templateRendered: codexTemplateRendered,
+    codexHome: '/opt/home/.codex',
+    tableKeys: codexDiag[0].mergeSpec.tableKeys,
+    mcpServers: codexDiag[0].mergeSpec.mcpServers,
+    filePath: codexDiag[0].homePath,
+  });
+  assert.equal(codexDrift.differs, false);
 
   const agRestore = buildAntigravityEntries({
     platform: 'darwin',
@@ -804,6 +874,14 @@ test('Target Adapter 模板白名单与声明精确对齐且不含敏感/设备 
   assert.throws(
     () => buildCodexEntries({ platform: 'linux', homeDir: '/opt/home', repoRoot: '/opt/repo', mode: 'restore' }),
     RangeError,
+  );
+  assert.throws(
+    () => buildCodexDiagnosticEntries({ platform: 'linux', homeDir: '/opt/home', repoRoot: '/opt/repo' }),
+    RangeError,
+  );
+  assert.throws(
+    () => buildCodexDiagnosticEntries({ platform: 'darwin', homeDir: '   ', repoRoot: '/opt/repo' }),
+    TypeError,
   );
   assert.throws(
     () => buildAntigravityEntries({ platform: 'darwin', homeDir: '   ', repoRoot: '/opt/repo', mode: 'restore' }),
