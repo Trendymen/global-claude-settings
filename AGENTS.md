@@ -18,7 +18,7 @@
 | `shared/skills/*`（3 项） | 自动回拉并脱敏 `{{HOME}}` | 渲染 `{{HOME}}` 并目录外备份旧目录 | 脚本自动 |
 | `shared/external-skills.json` | 不修改 | 只读扫描提示缺失项 | 人工/AI 维护清单 |
 | `codex/AGENTS.md`、`codex/agents/`、`codex/hooks/` | 自动回拉并脱敏 `{{HOME}}`（仅 `AGENTS.md`、`agents/`；`hooks/` 原样回拉） | 渲染 `{{HOME}}`（仅 `AGENTS.md`、`agents/`；`hooks/` 原样恢复）并备份覆写 | 脚本自动（注意保持 `AGENTS.md` 中 `<当前 CreatorFramework 根>` 与 `<Codex worktree>/CreatorFramework` 泛化） |
-| `codex/config.toml` | **刻意不覆盖** | 渲染 `{{CODEX_HOME}}` | 人工/AI 逐段判定 |
+| `codex/config.toml` | **刻意不覆盖**，仅输出受控段只读漂移诊断（不打印敏感值） | 新机按模板渲染 `{{CODEX_HOME}}`；老机仅合并受控表键、受管 Hooks 块与缺失补齐的受控 MCP，保留本机个人项 | 人工/AI 逐段判定 |
 | `antigravity/GEMINI.md`、`antigravity/agents-rules/claude-mem-context.md` | 自动回拉并脱敏 `{{HOME}}` | 渲染 `{{HOME}}` | 脚本自动 |
 | `antigravity/plugins/codex-migrated/` 6 子项 | 自动回拉并脱敏 `{{HOME}}`（仅 `rules/`、`agents/`） | 仅写入 6 个白名单子项，保留 `agent-tools/` | 脚本自动 |
 | `antigravity/hooks.json`、`antigravity/mcp_config.json` | 仅提取 `"claude-mem"` / `mcpServers["claude-mem"]` 并脱敏（`hooks.json` 先 `{{NODE_BIN}}` / `{{BUN_BIN}}` 后 `{{HOME}}`） | 仅合并对应子键并渲染占位符，保留本机其他组与 `peekaboo` | 脚本自动 |
@@ -52,6 +52,6 @@
 ## 同步后的必做验证
 
 1. **格式解析检查**：确认改动过的 TOML（`codex/config.toml`）与全部 JSON 模板解析无误。
-2. **全量自动化门禁**：运行 `npm run check`，确认 45 个脚本语法检查、全部 22 个测试文件及全仓库静态可移植性门禁全绿。
+2. **全量自动化门禁**：运行 `npm run check`，确认 57 个脚本语法检查、全部 33 个测试文件及全仓库静态可移植性门禁全绿。
 3. **状态与端到端核对**：运行 `node install.mjs --status` 核对双边状态；若修改了恢复逻辑或模板，在临时目录执行一次端到端恢复并用 `scripts/verify-restore.mjs` 校验。
 4. **双平台 CI 确认**：推送后确认 GitHub Actions `restore-macos` 与 `restore-windows` 全绿。

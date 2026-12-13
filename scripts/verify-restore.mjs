@@ -12,13 +12,28 @@ const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..
 const EXPECTED_CODEX_HOOK_FILES = [
   'ask-user-question-validator.mjs',
   'creatorframework-agents-reminder.mjs',
+  'creatorframework-post-tool-tracker.mjs',
+  'creatorframework-pre-tool-guard.mjs',
   'creatorframework-root.mjs',
   'creatorframework-rule-sync-reminder.mjs',
   'creatorframework-tscheck-reminder.mjs',
+  'enforce-plain-comments.mjs',
+  'no-chrome-bring-to-front.mjs',
   'prefer-node-script.mjs',
+  'safe-git-grep.mjs',
+  'session-compaction-reinject.mjs',
+  'session-context-guard.mjs',
+  'stop-guard.mjs',
+  'subagent-review-tracker.mjs',
   'superpowers-document-review-reminder.mjs',
   'superpowers-reminder.mjs',
 ];
+
+const EXPECTED_CODEX_HOOK_LIBS = ['compaction-guard.mjs', 'hook-utils.mjs'];
+
+const EXPECTED_CODEX_REGISTERED_HOOKS = EXPECTED_CODEX_HOOK_FILES.filter(
+  (name) => name !== 'creatorframework-root.mjs',
+);
 
 const EXPECTED_CODEX_AGENTS = ['architect.toml', 'explorer.toml', 'general.toml', 'reviewer.toml'];
 
@@ -278,6 +293,20 @@ function verifyShared(cfg) {
   }
 }
 
+function extractTomlTableSection(config, exactHeader) {
+  const lines = config.split(/\r?\n/);
+  const startIdx = lines.findIndex((line) => line.trim() === exactHeader);
+  if (startIdx === -1) return null;
+  let endIdx = lines.length;
+  for (let i = startIdx + 1; i < lines.length; i += 1) {
+    if (lines[i].trim().startsWith('[')) {
+      endIdx = i;
+      break;
+    }
+  }
+  return lines.slice(startIdx, endIdx).join('\n');
+}
+
 function verifyCodex(cfg) {
   const codexHome = cfg.codexHome;
   const expectedTop = ['AGENTS.md', 'agents', 'config.toml', 'hooks'];
@@ -303,6 +332,62 @@ function verifyCodex(cfg) {
   const hooksPrefix = 'node "' + codexHome.replaceAll('\\', '/') + '/hooks/';
   assert.ok(config.includes(hooksPrefix), 'config.toml 应包含渲染后的 hook 路径前缀: ' + hooksPrefix);
 
+  if (cfg.expectPreservedConfig) {
+    // 校验老机个人配置哨兵项完整保留
+    assert.match(config, /^model\s*=\s*"gpt-6\.2-sol"/m, '预期保留老机 config.toml 的 model = "gpt-6.2-sol"');
+    const providerSection = extractTomlTableSection(config, '[model_providers.custom]');
+    assert.ok(
+      providerSection && /^base_url\s*=\s*"https:\/\/ci\.example\/v1"/m.test(providerSection),
+      '预期保留老机 config.toml 的 [model_providers.custom] 与 base_url = "https://ci.example/v1"',
+    );
+    assert.match(
+      config,
+      /^\[projects\."\/ci\/kept-project"\]/m,
+      '预期保留老机 config.toml 的 [projects."/ci/kept-project"]',
+    );
+    assert.match(
+      config,
+      /^\[hooks\.state\."ci:key"\]/m,
+      '预期保留老机 config.toml 的 [hooks.state."ci:key"]',
+    );
+    const chromeMcpSection = extractTomlTableSection(config, '[mcp_servers.chrome-devtools]');
+    assert.ok(
+      chromeMcpSection && chromeMcpSection.includes('"--workspace=/"'),
+      '预期保留老机 config.toml 的 chrome-devtools "--workspace=/" 参数',
+    );
+    assert.match(
+      config,
+      /^\[mcp_servers\.node_repl\]/m,
+      '预期保留老机 config.toml 的 [mcp_servers.node_repl]',
+    );
+
+    // 校验受控表键、受管 Hooks 与缺失受控 MCP 已合并生效
+    const featuresSection = extractTomlTableSection(config, '[features]');
+    assert.ok(
+      featuresSection && /^hooks\s*=\s*true/m.test(featuresSection),
+      '预期合并受控开关 features.hooks = true',
+    );
+    for (const hookTable of [
+      '[[hooks.SessionStart]]',
+      '[[hooks.PostCompact]]',
+      '[[hooks.UserPromptSubmit]]',
+      '[[hooks.PreToolUse]]',
+      '[[hooks.PostToolUse]]',
+      '[[hooks.SubagentStart]]',
+      '[[hooks.Stop]]',
+    ]) {
+      assert.ok(config.includes(hookTable), `预期老机合并后的 config.toml 包含 ${hookTable}`);
+    }
+    for (const scriptName of EXPECTED_CODEX_REGISTERED_HOOKS) {
+      assert.ok(
+        config.includes(hooksPrefix + scriptName + '"'),
+        `预期老机合并后的 config.toml 已注册 ${scriptName}`,
+      );
+    }
+    assert.match(config, /^\[mcp_servers\.playwright\]/m, '预期合并补齐 [mcp_servers.playwright]');
+    assert.match(config, /^\[mcp_servers\.ben-cocos-mcp\]/m, '预期合并补齐 [mcp_servers.ben-cocos-mcp]');
+  }
+
   assertNoPlaceholdersInFile(path.join(codexHome, 'AGENTS.md'), 'CODEX_HOME/AGENTS.md');
 
   const agentsDir = path.join(codexHome, 'agents');
@@ -316,6 +401,13 @@ function verifyCodex(cfg) {
     .map((entry) => entry.name)
     .sort();
   assert.deepEqual(actualHooks, EXPECTED_CODEX_HOOK_FILES, 'hooks/ 基线清单不符');
+  for (const libName of EXPECTED_CODEX_HOOK_LIBS) {
+    assert.equal(
+      fs.existsSync(path.join(hooksDir, 'lib', libName)),
+      true,
+      `缺少 CODEX_HOME/hooks/lib/${libName}`,
+    );
+  }
 
   if (cfg.expectBackup) {
     const hasBackup = fs.readdirSync(codexHome).some((name) => name.includes('.before-restore-'));

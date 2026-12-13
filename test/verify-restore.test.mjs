@@ -20,13 +20,53 @@ const AGENT_FILES = ['architect.toml', 'explorer.toml', 'general.toml', 'reviewe
 const HOOK_FILES = [
   'ask-user-question-validator.mjs',
   'creatorframework-agents-reminder.mjs',
+  'creatorframework-post-tool-tracker.mjs',
+  'creatorframework-pre-tool-guard.mjs',
   'creatorframework-root.mjs',
   'creatorframework-rule-sync-reminder.mjs',
   'creatorframework-tscheck-reminder.mjs',
+  'enforce-plain-comments.mjs',
+  'no-chrome-bring-to-front.mjs',
   'prefer-node-script.mjs',
+  'safe-git-grep.mjs',
+  'session-compaction-reinject.mjs',
+  'session-context-guard.mjs',
+  'stop-guard.mjs',
+  'subagent-review-tracker.mjs',
   'superpowers-document-review-reminder.mjs',
   'superpowers-reminder.mjs',
 ];
+
+const HOOK_LIB_FILES = ['compaction-guard.mjs', 'hook-utils.mjs'];
+
+const LEGACY_CODEX_CONFIG_FIXTURE = [
+  'model = "gpt-6.2-sol"',
+  '',
+  '[model_providers.custom]',
+  'name = "LocalCustom"',
+  'base_url = "https://ci.example/v1"',
+  'wire_api = "responses"',
+  '',
+  '[features]',
+  'hooks = false',
+  '',
+  '[projects."/ci/kept-project"]',
+  'trust_level = "trusted"',
+  '',
+  '[hooks.state."ci:key"]',
+  'trusted = true',
+  '',
+  '[mcp_servers.chrome-devtools]',
+  'type = "stdio"',
+  'command = "npx"',
+  'args = ["-y", "chrome-devtools-mcp@latest", "--autoConnect", "--no-usage-statistics", "--workspace=/"]',
+  '',
+  '[mcp_servers.node_repl]',
+  'type = "stdio"',
+  'command = "node"',
+  'args = ["repl.js"]',
+  '',
+].join('\n');
 
 const CLEAN_ENV_KEYS = [
   'CODEX_HOME',
@@ -48,12 +88,13 @@ function makeCodexHome({ withBackup = false } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'verify-restore-fixture-'));
   const codexHome = path.join(root, '.codex');
   fs.mkdirSync(path.join(codexHome, 'agents'), { recursive: true });
-  fs.mkdirSync(path.join(codexHome, 'hooks'), { recursive: true });
+  fs.mkdirSync(path.join(codexHome, 'hooks', 'lib'), { recursive: true });
   const hooksPrefix = 'node "' + codexHome.replaceAll('\\', '/') + '/hooks/';
   fs.writeFileSync(path.join(codexHome, 'AGENTS.md'), 'agents\n');
   fs.writeFileSync(path.join(codexHome, 'config.toml'), hooksPrefix + 'prefer-node-script.mjs"\n');
   for (const name of AGENT_FILES) fs.writeFileSync(path.join(codexHome, 'agents', name), '');
   for (const name of HOOK_FILES) fs.writeFileSync(path.join(codexHome, 'hooks', name), '');
+  for (const name of HOOK_LIB_FILES) fs.writeFileSync(path.join(codexHome, 'hooks', 'lib', name), '');
   if (withBackup) fs.mkdirSync(path.join(codexHome, 'AGENTS.md.before-restore-20260819000000000-1'));
   return { root, codexHome };
 }
@@ -71,7 +112,7 @@ function runVerify(env = {}) {
   });
 }
 
-test('旧兼容用法（仅传 CODEX_HOME）：校验顶层 4 项、8 hook、容忍杂物且拒绝 CODEX_HOME/creatorframework.json 与 skills', () => {
+test('旧兼容用法（仅传 CODEX_HOME）：校验顶层 4 项、17 hook 与 lib、容忍杂物且拒绝 CODEX_HOME/creatorframework.json 与 skills', () => {
   const fixture = makeCodexHome();
   try {
     fs.writeFileSync(path.join(fixture.codexHome, '.DS_Store'), '');
@@ -102,6 +143,15 @@ test('hooks 基线漂移与 config.toml / AGENTS.md 残留占位符均被拦截'
     assert.equal(drift.status, 1);
     assert.match(drift.stderr + drift.stdout, /基线清单不符/);
     fs.writeFileSync(path.join(fixture.codexHome, 'hooks', 'prefer-node-script.mjs'), '');
+
+    // 删除 hooks/lib/hook-utils.mjs 或 compaction-guard.mjs 应被拦截
+    for (const libName of HOOK_LIB_FILES) {
+      const libPath = path.join(fixture.codexHome, 'hooks', 'lib', libName);
+      fs.rmSync(libPath);
+      const missingLib = runVerify({ CODEX_HOME: fixture.codexHome });
+      assert.equal(missingLib.status, 1, `缺少 hooks/lib/${libName} 应返回退出码 1`);
+      fs.writeFileSync(libPath, '');
+    }
 
     fs.writeFileSync(
       path.join(fixture.codexHome, 'config.toml'),
@@ -258,6 +308,7 @@ test('VERIFY_TARGET=antigravity（无需 CODEX_HOME）与 VERIFY_TARGET=all 覆�
       fs.mkdirSync(oldSkillDir, { recursive: true });
 
       fs.writeFileSync(path.join(codexHome, 'AGENTS.md'), 'old codex agents\n');
+      fs.writeFileSync(path.join(codexHome, 'config.toml'), LEGACY_CODEX_CONFIG_FIXTURE);
       fs.writeFileSync(path.join(oldSkillDir, 'SKILL.md'), 'old skill\n');
       fs.writeFileSync(path.join(pluginDir, 'agent-tools', 'keep.txt'), 'keep\n');
       fs.writeFileSync(
@@ -310,6 +361,47 @@ test('VERIFY_TARGET=antigravity（无需 CODEX_HOME）与 VERIFY_TARGET=all 覆�
         VERIFY_EXPECT_PRESERVED_CONFIG: '1',
       });
       assert.equal(ok.status, 0, ok.stderr);
+
+      // 删除老机 Codex config.toml 保留哨兵项、受管段或 hooks/lib/hook-utils.mjs 时应返回退出码 1
+      const codexConfigPath = path.join(codexHome, 'config.toml');
+      const origCodexConfig = fs.readFileSync(codexConfigPath, 'utf8');
+      for (const [label, mutated] of [
+        ['model', origCodexConfig.replace('model = "gpt-6.2-sol"', 'model = "gpt-5.6-terra"')],
+        ['model_providers.custom', origCodexConfig.replace('[model_providers.custom]', '[model_providers.other]')],
+        ['base_url', origCodexConfig.replace('base_url = "https://ci.example/v1"', 'base_url = "https://other.example/v1"')],
+        ['projects', origCodexConfig.replace('[projects."/ci/kept-project"]', '[projects."/other"]')],
+        ['hooks.state', origCodexConfig.replace('[hooks.state."ci:key"]', '[hooks.state."other"]')],
+        ['workspace', origCodexConfig.replace('"--workspace=/"', '')],
+        ['node_repl', origCodexConfig.replace('[mcp_servers.node_repl]', '[mcp_servers.other_repl]')],
+        ['playwright', origCodexConfig.replace('[mcp_servers.playwright]', '[mcp_servers.other_pw]')],
+        ['ben-cocos-mcp', origCodexConfig.replace('[mcp_servers.ben-cocos-mcp]', '[mcp_servers.other_cocos]')],
+        ['hooks.Stop', origCodexConfig.replace('[[hooks.Stop]]', '[[hooks.OtherStop]]')],
+      ]) {
+        fs.writeFileSync(codexConfigPath, mutated, 'utf8');
+        const badCodexCfg = runVerify({
+          VERIFY_TARGET: 'codex',
+          VERIFY_HOME: homeDir,
+          VERIFY_CREATORFRAMEWORK_ROOT: cfRoot,
+          VERIFY_EXPECT_PRESERVED_CONFIG: '1',
+        });
+        assert.equal(badCodexCfg.status, 1, `老机保留态破坏 ${label} 应返回退出码 1`);
+      }
+      fs.writeFileSync(codexConfigPath, origCodexConfig, 'utf8');
+
+      const codexHookUtilsPath = path.join(codexHome, 'hooks', 'lib', 'hook-utils.mjs');
+      const savedCodexHookUtils = fs.readFileSync(codexHookUtilsPath, 'utf8');
+      fs.rmSync(codexHookUtilsPath);
+      assert.equal(
+        runVerify({
+          VERIFY_TARGET: 'codex',
+          VERIFY_HOME: homeDir,
+          VERIFY_CREATORFRAMEWORK_ROOT: cfRoot,
+          VERIFY_EXPECT_PRESERVED_CONFIG: '1',
+        }).status,
+        1,
+        '缺少 codex hooks/lib/hook-utils.mjs 应返回退出码 1',
+      );
+      fs.writeFileSync(codexHookUtilsPath, savedCodexHookUtils, 'utf8');
 
       // 删除目录外 skill 备份后，VERIFY_EXPECT_SKILL_BACKUP=1 或 EXPECT_BACKUP+EXPECT_PRESERVED 应失败
       fs.rmSync(path.join(homeDir, '.agents', '.restore-backups'), { recursive: true, force: true });

@@ -106,12 +106,13 @@ function install(context, argv = []) {
   });
 }
 
-test('包脚本提供稳定的检查、快捷同步与全部 22 个测试入口', () => {
+test('包脚本提供稳定的检查、快捷同步与全部 33 个测试入口', () => {
   const pkg = JSON.parse(fs.readFileSync(PACKAGE_JSON_PATH, 'utf8'));
 
   const expectedTests = [
     'test/placeholders.test.mjs',
     'test/json-merge.test.mjs',
+    'test/toml-merge.test.mjs',
     'test/external-skills.test.mjs',
     'test/install.test.mjs',
     'test/antigravity.test.mjs',
@@ -121,7 +122,17 @@ test('包脚本提供稳定的检查、快捷同步与全部 22 个测试入口'
     'test/shared-skills.test.mjs',
     'antigravity/claude-mem/scripts/antigravity-hook-wrapper.test.mjs',
     'antigravity/sidecars/claude-mem-personal-distill/scheduler.test.mjs',
+    'codex/hooks/ask-user-question-validator.test.mjs',
     'codex/hooks/creatorframework-agents-reminder.test.mjs',
+    'codex/hooks/creatorframework-delegates.test.mjs',
+    'codex/hooks/enforce-plain-comments.test.mjs',
+    'codex/hooks/no-chrome-bring-to-front.test.mjs',
+    'codex/hooks/prefer-node-script.test.mjs',
+    'codex/hooks/safe-git-grep.test.mjs',
+    'codex/hooks/session-compaction-reinject.test.mjs',
+    'codex/hooks/session-context-guard.test.mjs',
+    'codex/hooks/stop-guard.test.mjs',
+    'codex/hooks/subagent-review-tracker.test.mjs',
     'codex/hooks/superpowers-document-review-reminder.test.mjs',
     'codex/hooks/superpowers-reminder.test.mjs',
     'antigravity/plugins/codex-migrated/hooks/compaction-guard.test.mjs',
@@ -133,7 +144,72 @@ test('包脚本提供稳定的检查、快捷同步与全部 22 个测试入口'
     'antigravity/plugins/codex-migrated/hooks/prefer-node-script.test.mjs',
     'antigravity/plugins/codex-migrated/hooks/safe-git-grep.test.mjs',
   ];
+  assert.equal(expectedTests.length, 33);
   assert.equal(pkg.scripts.test, `node --test ${expectedTests.join(' ')}`);
+
+  const expectedCheckScripts = [
+    'install.mjs',
+    'src/install.mjs',
+    'src/install-core.mjs',
+    'src/doctor.mjs',
+    'src/errors.mjs',
+    'src/placeholders.mjs',
+    'src/json-merge.mjs',
+    'src/toml-merge.mjs',
+    'src/external-skills.mjs',
+    'src/targets/shared.mjs',
+    'src/targets/codex.mjs',
+    'src/targets/antigravity.mjs',
+    'scripts/verify-restore.mjs',
+    'scripts/install-external-skills.mjs',
+    'scripts/audit-rules.mjs',
+    'shared/skills/cocos-editor-devtools/scripts/creator-debug.mjs',
+    'shared/skills/cocos-editor-devtools/scripts/inspector-client.mjs',
+    'shared/skills/cocos-editor-devtools/scripts/macos-creator.mjs',
+    'shared/skills/cocos-editor-devtools/scripts/macos-inspector.mjs',
+    'shared/skills/cocos-editor-devtools/scripts/platform-creator.mjs',
+    'shared/skills/cocos-editor-devtools/scripts/platform-inspector.mjs',
+    'shared/skills/cocos-editor-devtools/scripts/win-creator.mjs',
+    'shared/skills/cocos-editor-devtools/scripts/win-inspector.mjs',
+    'shared/skills/cocos-preview-polyfills-recovery/scripts/recover-polyfills.mjs',
+    'antigravity/claude-mem/scripts/collect-personal-distill.mjs',
+    'antigravity/claude-mem/scripts/antigravity-hook-wrapper.mjs',
+    'antigravity/sidecars/claude-mem-personal-distill/scheduler-lib.mjs',
+    'antigravity/sidecars/claude-mem-personal-distill/scheduler.mjs',
+    'codex/hooks/lib/compaction-guard.mjs',
+    'codex/hooks/lib/hook-utils.mjs',
+    'codex/hooks/ask-user-question-validator.mjs',
+    'codex/hooks/creatorframework-agents-reminder.mjs',
+    'codex/hooks/creatorframework-post-tool-tracker.mjs',
+    'codex/hooks/creatorframework-pre-tool-guard.mjs',
+    'codex/hooks/creatorframework-root.mjs',
+    'codex/hooks/creatorframework-rule-sync-reminder.mjs',
+    'codex/hooks/creatorframework-tscheck-reminder.mjs',
+    'codex/hooks/enforce-plain-comments.mjs',
+    'codex/hooks/no-chrome-bring-to-front.mjs',
+    'codex/hooks/prefer-node-script.mjs',
+    'codex/hooks/safe-git-grep.mjs',
+    'codex/hooks/session-compaction-reinject.mjs',
+    'codex/hooks/session-context-guard.mjs',
+    'codex/hooks/stop-guard.mjs',
+    'codex/hooks/subagent-review-tracker.mjs',
+    'codex/hooks/superpowers-document-review-reminder.mjs',
+    'codex/hooks/superpowers-reminder.mjs',
+    'antigravity/plugins/codex-migrated/hooks/lib/compaction-guard.mjs',
+    'antigravity/plugins/codex-migrated/hooks/lib/hook-utils.mjs',
+    'antigravity/plugins/codex-migrated/hooks/enforce-chinese-ui.mjs',
+    'antigravity/plugins/codex-migrated/hooks/enforce-plain-comments.mjs',
+    'antigravity/plugins/codex-migrated/hooks/no-chrome-bring-to-front.mjs',
+    'antigravity/plugins/codex-migrated/hooks/post-tool-tracker.mjs',
+    'antigravity/plugins/codex-migrated/hooks/pre-invocation-reminders.mjs',
+    'antigravity/plugins/codex-migrated/hooks/prefer-node-script.mjs',
+    'antigravity/plugins/codex-migrated/hooks/safe-git-grep.mjs',
+    'antigravity/plugins/codex-migrated/hooks/stop-guard.mjs',
+  ];
+  assert.equal(expectedCheckScripts.length, 57);
+  const actualCheckScripts = [...pkg.scripts.check.matchAll(/node --check ([^\s&]+)/g)].map((m) => m[1]);
+  assert.deepEqual(actualCheckScripts, expectedCheckScripts);
+
   assert.equal(pkg.scripts.restore, 'node install.mjs');
   assert.equal(pkg.scripts['restore:codex'], 'node install.mjs --target codex');
   assert.equal(pkg.scripts['restore:antigravity'], 'node install.mjs --target antigravity');
@@ -144,22 +220,8 @@ test('包脚本提供稳定的检查、快捷同步与全部 22 个测试入口'
   assert.equal(pkg.scripts.doctor, 'node install.mjs --doctor');
   assert.equal(pkg.scripts['skills:install'], 'node scripts/install-external-skills.mjs');
   assert.equal(pkg.scripts['audit:rules'], 'node scripts/audit-rules.mjs');
-  assert.match(pkg.scripts.check, /node --check/);
-  assert.match(pkg.scripts.check, /src\/doctor\.mjs/);
-  assert.match(pkg.scripts.check, /src\/errors\.mjs/);
-  assert.match(pkg.scripts.check, /win-creator\.mjs/);
-  assert.match(pkg.scripts.check, /win-inspector\.mjs/);
-  assert.match(pkg.scripts.check, /recover-polyfills\.mjs/);
-  assert.match(pkg.scripts.check, /antigravity-hook-wrapper\.mjs/);
-  assert.match(pkg.scripts.check, /compaction-guard\.mjs/);
-  assert.match(pkg.scripts.check, /enforce-plain-comments\.mjs/);
-  assert.match(pkg.scripts.check, /safe-git-grep\.mjs/);
-  assert.match(pkg.scripts.check, /scheduler-lib\.mjs/);
-  assert.match(pkg.scripts.check, /scheduler\.mjs/);
+  assert.match(pkg.scripts.check, /node scripts\/audit-rules\.mjs/);
   assert.match(pkg.scripts.check, /npm test/);
-  assert.match(pkg.scripts.check, /verify-restore\.mjs/);
-  assert.match(pkg.scripts.check, /install-external-skills\.mjs/);
-  assert.match(pkg.scripts.check, /audit-rules\.mjs/);
 });
 
 test('win32 含空格 home 渲染受引号保护的 hook 路径', () => {

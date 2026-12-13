@@ -52,8 +52,13 @@ test('auditRepositoryRules 在真实仓库上 0 error 通过并输出结构化�
   assert.ok(report.metrics.ruleFiles.length >= 5);
   assert.equal(report.metrics.skills.selfManaged, 3);
   assert.equal(report.metrics.skills.external, 11);
-  assert.equal(report.metrics.hooks.codexRegistered, 7);
+  assert.equal(report.metrics.hooks.codexRegistered, 16);
   assert.equal(report.metrics.hooks.antigravityRegistered, 8);
+
+  const parityInfo = report.findings.find((f) => f.severity === 'info' && f.ruleId === 'hook-parity-info');
+  assert.ok(parityInfo, '应输出单端独占 Hook 信息');
+  assert.match(parityInfo.message, /仅 Antigravity: \[enforce-chinese-ui\.mjs\]/);
+  assert.match(parityInfo.message, /仅 Codex: \[ask-user-question-validator\.mjs\]/);
 
   // 确认 Antigravity 常驻合计纳入 GEMINI.md、agents-rules 与两个插件 always_on 规则，不含 codex/AGENTS.md
   const agAlwaysOnFiles = report.metrics.ruleFiles.filter((item) => item.alwaysOn).map((item) => item.file);
@@ -185,6 +190,21 @@ test('auditRepositoryRules 拦截白名单漂移、敏感键入库、双端角�
     // 4. 删除受管规则文件触发缺失错误
     fs.unlinkSync(path.join(tmpRepo, 'antigravity', 'GEMINI.md'));
 
+    // 5. 移除 codex/AGENTS.md 中的会话级授权与边界持久化主题触发双端主题缺失
+    const codexAgentsPath = path.join(tmpRepo, 'codex', 'AGENTS.md');
+    fs.writeFileSync(
+      codexAgentsPath,
+      fs.readFileSync(codexAgentsPath, 'utf8').replaceAll('会话级授权与边界持久化', '已移除主题'),
+    );
+
+    // 6. 移除 codex/config.toml 的受控键与受控 MCP 触发单向白名单缺失错误
+    const codexCfgPath = path.join(tmpRepo, 'codex', 'config.toml');
+    const brokenWhitelistToml = fs
+      .readFileSync(codexCfgPath, 'utf8')
+      .replace(/^hide_rate_limit_model_nudge\s*=.*$/m, '')
+      .replace(/\[mcp_servers\.ben-cocos-mcp\][\s\S]*?(?=\n\[|$)/, '');
+    fs.writeFileSync(codexCfgPath, brokenWhitelistToml);
+
     const report = auditRepositoryRules({ repoRoot: tmpRepo });
     assert.equal(report.ok, false);
     const ids = new Set(report.findings.filter((f) => f.severity === 'error').map((f) => f.ruleId));
@@ -193,6 +213,32 @@ test('auditRepositoryRules 拦截白名单漂移、敏感键入库、双端角�
     assert.ok(ids.has('claude-mem-whitelist-drift'));
     assert.ok(ids.has('agent-role-parity-mismatch'));
     assert.ok(ids.has('rule-file-missing'));
+    assert.ok(ids.has('rule-topic-parity-mismatch'));
+    assert.ok(
+      report.findings.some(
+        (f) => f.ruleId === 'rule-topic-parity-mismatch' && f.message.includes('会话级授权与边界持久化'),
+      ),
+      '缺少 session-constraints 双端主题缺失报错',
+    );
+    assert.ok(ids.has('codex-config-whitelist-missing'), `缺少 codex-config-whitelist-missing: ${[...ids]}`);
+
+    // 7. codex/config.toml 单向存在性检查允许非受控默认段，语法损坏时报错
+    const extraTableRepo = makeRepoFixture();
+    try {
+      const extraCfgPath = path.join(extraTableRepo, 'codex', 'config.toml');
+      fs.appendFileSync(extraCfgPath, '\n[custom_unmanaged_defaults]\nfoo = "bar"\n');
+      const extraReport = auditRepositoryRules({ repoRoot: extraTableRepo });
+      assert.equal(extraReport.ok, true, JSON.stringify(extraReport.findings, null, 2));
+
+      fs.appendFileSync(extraCfgPath, '\n[unclosed\n');
+      const invalidReport = auditRepositoryRules({ repoRoot: extraTableRepo });
+      assert.equal(invalidReport.ok, false);
+      assert.ok(
+        invalidReport.findings.some((f) => f.severity === 'error' && f.ruleId === 'codex-config-invalid-toml'),
+      );
+    } finally {
+      fs.rmSync(extraTableRepo, { recursive: true, force: true });
+    }
   } finally {
     fs.rmSync(tmpRepo, { recursive: true, force: true });
   }

@@ -112,12 +112,12 @@ node install.mjs --status
 确认方向后再执行同步：
 - 本机较新且属于可自动回拉项：`node install.mjs --pull-from-home`（或 `npm run pull:codex` / `npm run pull:antigravity`）。`--pull-from-home` 自动将路径还原为 `{{HOME}}` / `{{NODE_BIN}}` / `{{BUN_BIN}}`，且只提取 `hooks.json` 的 `"claude-mem"` 与 `mcp_config.json` 的 `mcpServers["claude-mem"]`。
 - 仓库较新：`node install.mjs`（可先加 `--dry-run` 预演）。
-- **手工维护模板**：`codex/config.toml`、`antigravity/config.template.json` 与 `antigravity/claude-mem/settings.template.json` 刻意不由 `--pull-from-home` 覆写。执行 `--pull-from-home` 时会对 `config.json` 与 `settings.json` 输出只读键名漂移提示（仅检查模板 36 个受管键与未归类键，不把 `CLAUDE_MEM_OPENAI_COMPAT_API_KEY`、`CLAUDE_MEM_GEMINI_API_KEY`、`CLAUDE_MEM_CLOUD_SYNC_DEVICE_ID` 与 `CLAUDE_MEM_PROJECT_ENVIRONMENTS` 报为漂移，绝不打印敏感值）；具体人工判定边界见 [AGENTS.md](../AGENTS.md)。
+- **手工维护模板**：`codex/config.toml`、`antigravity/config.template.json` 与 `antigravity/claude-mem/settings.template.json` 刻意不由 `--pull-from-home` 覆写。执行 `--pull-from-home` 时会对 `codex/config.toml`、`config.json` 与 `settings.json` 输出只读键名漂移提示（`settings.json` 仅检查模板 36 个受管键与未归类键，不把 `CLAUDE_MEM_OPENAI_COMPAT_API_KEY`、`CLAUDE_MEM_GEMINI_API_KEY`、`CLAUDE_MEM_CLOUD_SYNC_DEVICE_ID` 与 `CLAUDE_MEM_PROJECT_ENVIRONMENTS` 报为漂移；所有漂移提示绝不打印敏感值）；具体人工判定边界见 [AGENTS.md](../AGENTS.md)。
 
 ## 恢复后校验
 
 ```bash
-# 1. 仓库语法（45 个脚本）、全部 22 个测试文件与静态可移植性门禁
+# 1. 仓库语法（57 个脚本）、全部 33 个测试文件与静态可移植性门禁
 npm run check
 
 # 2. 独立校验脚本（零内部依赖）

@@ -10,6 +10,11 @@ import {
   CLAUDE_MEM_MANAGED_KEYS,
   MANAGED_ANTIGRAVITY_CONFIG_PATHS,
 } from '../src/targets/antigravity.mjs';
+import {
+  MANAGED_CODEX_MCP_SERVERS,
+  MANAGED_CODEX_TOML_TABLE_KEYS,
+} from '../src/targets/codex.mjs';
+import { validateCodexConfigTomlTemplate } from '../src/toml-merge.mjs';
 
 const DEFAULT_REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -53,6 +58,7 @@ const REQUIRED_PARITY_TOPICS = Object.freeze([
   { id: 'language', label: '语言硬约束', codexRe: /^## 语言/m, agRe: /^## 语言/m },
   { id: 'shuorenhua', label: '说人话约束', codexRe: /shuorenhua/i, agRe: /shuorenhua/i },
   { id: 'dir-rules', label: '目录规则检查', codexRe: /目录规则检查/, agRe: /目录规则检查/ },
+  { id: 'session-constraints', label: '会话级授权与边界持久化', codexRe: /会话级授权与边界持久化/, agRe: /会话级授权与边界持久化/ },
   { id: 'large-file', label: '大文件读取限制', codexRe: /大文件读取限制/, agRe: /大文件读取限制/ },
   { id: 'file-edit', label: '文件编辑工具规则', codexRe: /文件编辑工具规则/, agRe: /文件编辑工具规则/ },
   { id: 'shell-cmd', label: 'Shell 命令使用规则', codexRe: /Shell 命令使用规则/, agRe: /Shell 命令使用规则/ },
@@ -369,6 +375,34 @@ export function auditRepositoryRules({
         );
       }
     }
+
+    try {
+      const { missingTables, missingKeys, missingMcpServers } = validateCodexConfigTomlTemplate({
+        templateRaw: codexConfigRaw,
+        tableKeys: MANAGED_CODEX_TOML_TABLE_KEYS,
+        mcpServers: MANAGED_CODEX_MCP_SERVERS,
+        filePath: codexConfigRel,
+      });
+      if (missingTables.length > 0 || missingKeys.length > 0 || missingMcpServers.length > 0) {
+        const parts = [];
+        if (missingTables.length > 0) parts.push(`缺少受控表=[${missingTables.join(', ')}]`);
+        if (missingKeys.length > 0) parts.push(`缺少受控键=[${missingKeys.join(', ')}]`);
+        if (missingMcpServers.length > 0) parts.push(`缺少受控 MCP=[${missingMcpServers.join(', ')}]`);
+        addFinding(
+          'error',
+          'codex-config-whitelist-missing',
+          `${codexConfigRel} 缺少受控模板项: ${parts.join('；')}`,
+          codexConfigRel,
+        );
+      }
+    } catch (err) {
+      addFinding(
+        'error',
+        'codex-config-invalid-toml',
+        `${codexConfigRel} 不是合法 TOML: ${err.message}`,
+        codexConfigRel,
+      );
+    }
   }
 
   // 4. Antigravity codex-migrated hooks.json 注册、matcher 与工具名一致性检查
@@ -638,16 +672,8 @@ export function auditRepositoryRules({
     }
   }
 
-  // 记录已知单端专属 Hook 供巡检观察（info 级不阻断）
-  const agOnlyHooks = [
-    'enforce-chinese-ui.mjs',
-    'enforce-plain-comments.mjs',
-    'no-chrome-bring-to-front.mjs',
-    'safe-git-grep.mjs',
-    'stop-guard.mjs',
-  ].filter(
-    (name) => agHookRegistered.has(name),
-  );
+  // 记录已知能力级单端独占 Hook 供巡检观察（info 级不阻断）
+  const agOnlyHooks = ['enforce-chinese-ui.mjs'].filter((name) => agHookRegistered.has(name));
   const codexOnlyHooks = ['ask-user-question-validator.mjs'].filter((name) => codexHookRegistered.has(name));
   if (agOnlyHooks.length > 0 || codexOnlyHooks.length > 0) {
     addFinding(

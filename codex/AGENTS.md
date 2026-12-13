@@ -9,6 +9,11 @@
 ## 说人话（shuorenhua）约束
 
 - AI 新写或修改 README、技术说明、Spec/Plan、issue/PR/release 文案、代码注释与 docstring 时，必须使用用户级 `$shuorenhua:shuorenhua` skill 做 `minimal` 自查：删模板腔、无源权威铺垫、渲染词堆砌和空洞收尾，同时保留事实、条件、术语与责任主体。
+- **代码注释与 JSDoc 硬标准**（写入代码文件时由 `enforce-plain-comments` Hook 自动拦截）：
+  - **首句说白话**：JSDoc 第一句只用一句短话说清“做什么”（单分句 ≤ 25 个汉字、整句 ≤ 35 个汉字），不把步骤、条件和回调全挤进一条长定语；补充细节换行分句。
+  - **禁用生造黑话**：禁止在注释中使用 `在途`、`缩收`、`落位`、`收口`、`回写`、`回调逻辑层`、非特定语境 `透传`（Cocos 的“点击/触摸/事件/输入透传”除外）以及 `抓手`/`赋能`；改用“正在播的”“缩小”“定位”“统一处理”“写回”“通知上层”“直接传入”等直白动词。
+  - **不写废话标签**：返回类型为 `void` 的方法禁止写 `@returns 无返回值` / `@returns void`；只为有实际返回值的方法写 `@returns`。简单内部辅助函数优先用简短单行注释，不强凑全套 JSDoc。
+  - 正反例：❌ `启动弹窗 50ms 缩收关闭动画，结束后恢复关闭前缩放与最新分辨率适配并回调逻辑层。` / `@returns 无返回值。` → ✅ `播放关闭缩小动画，结束后恢复缩放并通知上层。`（`void` 方法不写 `@returns`）
 - 代码本体、配置、命令、路径、字段名、日志和报错不是风格改写对象；这些内容按 protected spans 原样保留。只有注释或说明文字可以按该 skill 调整，不能借改文风改变运行行为。
 - reviewer 的 finding、结论及其审查对象里的文档、注释和其他面向用户文本都受同一约束。纯文风问题通常记为 Minor；只有造成歧义、事实失真、错误约束或不可执行时才按实际影响升级。
 
@@ -19,6 +24,12 @@
 - 新增修改目录、移动文件或扩大审查范围时，先补查新路径上的规则；已读取且未变化的文件可以复用，规则内容变化后须重读。只检查相关路径，不递归扫描无关目录。
 - 审查包必须列出覆盖全部待审查文件的适用规则文件路径及关键约束，包含目录级规则，不能只列全局或仓库根规则。审查者先核对并补读遗漏规则，再判断实现是否符合要求。
 - hook 只作补读提醒，不因未检测到读取记录而拒绝工具调用、阻断提交或要求额外审批；收到提醒不能代替实际读取。
+
+## 会话级授权与边界持久化（防压缩丢失）
+
+- 用户给出覆盖默认规则授权（如放行单测、禁用 worktree、特殊提交方式）、明确阶段/Git 提交边界或强约束纠偏时，当轮写入 `~/.codex/session-constraints/<session_id>.md`（不写入业务仓库；拿不到 `session_id` 时跳过落盘并在回复中复述边界）。
+- 记录保持精简，固定包含：用户原话摘录、生效范围、覆盖的默认规则；撤销或调整时原位更新。
+- 压缩后 `session-compaction-reinject` / `session-context-guard` Hook 自动重注该文件与被挤出窗口的早期用户原话，继续执行前须核对仍有效的用户授权。
 
 ## 主线程消息转发
 
@@ -52,7 +63,7 @@
 
 - 默认优先使用内置工具：文件搜索用内置 `glob` 工具（不用 Bash `find`/`ls`），内容搜索用内置 `grep` 工具（不用 Bash `grep`/`rg`），读文件用内置 `read` 工具（不用 Bash `cat`/`head`/`tail`）。
 - 以下场景才适合用 Shell：统计计数（`wc`/`grep -c`）、管道组合、git 历史与对象操作、二进制/结构化数据处理、环境探测、运行测试/构建。此时可用 `rg`/`fd`/`bat`/`eza` 等高效命令。
-- macOS UTF-8 环境下需要执行 `git grep` 时，必须带 `-I`（跳过二进制文件）或改用 `-P`（PCRE2），或限定到明确的纯文本路径/扩展名（如 `-- '*.ts' '*.json'`），避免正则扫描图片/音频等二进制素材触发系统 `regexec` 内存泄漏（单次可飙至 100GB+）。
+- macOS UTF-8 环境下需要执行 `git grep` 时，必须带 `-I`（跳过二进制文件）或改用 `-P`（PCRE2），或限定到明确的纯文本路径/扩展名（如 `-- '*.ts' '*.json'`），避免正则扫描图片/音频等二进制素材触发系统 `regexec` 内存泄漏（单次可飙至 100GB+），由 `safe-git-grep` Hook 自动拦截。
 - 并行读取多个独立文件或运行多个互不依赖的只读命令时，优先使用 `multi_tool_use.parallel`，不要用 `echo "===="`、分号串联等方式制造噪音。
 - 写脚本时默认优先 Node ESM JS；见“脚本语言优先级规则”。
 
@@ -179,7 +190,7 @@
 
 - 调用 `chrome-devtools` 时优先直接向目标工具传 `pageId`，非必要不调用 `select_page`。
 - 确需调用 `select_page` 时必须显式传 `bringToFront: false`；调用 `new_page` 时必须显式传 `background: true`。
-- 后台标签页出现 rAF 节流、动画停滞或截图卡顿时，告知用户手动切页，不得擅自将浏览器拉到前台抢占焦点（仅在用户本轮明确要求切到前台时例外）。
+- 后台标签页出现 rAF 节流、动画停滞或截图卡顿时，告知用户手动切页，不得擅自将浏览器拉到前台抢占焦点（仅在用户本轮明确要求切到前台时例外；由 `no-chrome-bring-to-front` Hook 自动改参保护）。
 
 ## Superpowers 与交互工具适配
 
@@ -215,7 +226,7 @@
 - 写入或修订 `docs/superpowers/specs/*.md` 后，必须立即派 `reviewer` 执行 `REVIEW_MODE: SPEC_DOCUMENT`；Spec 未获 `Approved` 禁止进入 `writing-plans` 或写入对应 Plan。
 - 写入或修订 `docs/superpowers/plans/*.md` 后，必须立即派 `reviewer` 执行 `REVIEW_MODE: PLAN_DOCUMENT`；Plan 未获 `Approved` 禁止进入 `subagent-driven-development`、`executing-plans` 或实现阶段。
 - 文档审查的 Critical / Important finding 必须修复；修订后使用原 reviewer 的 `REVIEW_PHASE: RE_REVIEW`。用户审阅不能替代独立 reviewer。
-- `superpowers-document-review-reminder` 只负责检测、提醒和审计，不会自行派发 reviewer；收到提醒后由主线程执行上述门禁。Codex CLI 的 UI/JSON 可能把编辑显示为 `file_change`，但受信任的 hook 生命周期可实际收到 `apply_patch`；匹配的审计事件是触发的正向证据，日志缺失不能单独否定触发，需结合 hook stderr 或运行时诊断，不能只看 UI 工具标签或 agent 的口头回报。
+- 上述门禁由 `superpowers-document-review-reminder`（写入登记与提醒）+ `subagent-review-tracker`（`SubagentStart` 核销）+ `stop-guard`（`Stop` 未审拦截）形成闭环；Hook 不会自行派发 reviewer，收到提醒或拦截后由主线程执行。Codex CLI 的 UI/JSON 可能把编辑显示为 `file_change`，但受信任的 hook 生命周期可实际收到 `apply_patch`；匹配的审计事件是触发的正向证据，日志缺失不能单独否定触发，需结合 hook stderr 或运行时诊断，不能只看 UI 工具标签或 agent 的口头回报。
 
 ### Architectural 任务的 SDD 恢复材料
 
@@ -257,6 +268,7 @@
 
 ### 用户提问
 
+- 需要用户在多个方案、执行方式或选项间抉择，且当前模式提供适用提问工具（`functions.request_user_input_async` 或 Plan 模式 `functions.request_user_input`）时，正文说明差异后直接调用提问工具（推荐项置顶加 `(Recommended)`），禁止以末尾纯文本反问或冒号悬空结束本轮（由 `stop-guard` Hook 兜底）；无适用提问工具、简单是非题或开放输入时用普通文本提问。
 - `functions.request_user_input_async` 是默认优先的提问工具；当前会话提供且适用时，用它询问缺失信息、偏好、需求范围或必要确认。以实际工具名、定义和当前模式限制为准。
 - 异步问题发出后，可继续不依赖答案的工作；需要明确答案或批准的步骤必须等用户答复，不能把等待超时、预选选项或没有回复当作同意。
 - `functions.request_user_input` 仅在当前模式允许且工具可用时使用；工具出现在列表中不代表当前模式允许调用。
@@ -318,15 +330,12 @@
 
 ### 主动 Read 清单（弥补 Codex 不解析 inline @import）
 
-当判定当前会话在 CreatorFramework 项目里时，除读取 `AGENTS.local.md` 外，还必须主动读取以下文件作为高优先级补充规则：
+判定在 CreatorFramework 项目里时，显式跳过 `cocos_creator.mdc` 与 `pre-commit-review.mdc` 两个空转发壳，除读取 `AGENTS.local.md` 外按两档直读（路径均基于 `<当前 worktree 根>`）：
 
-1. `<当前 worktree 根>/.cursor/rules/cocos_creator.mdc`
-2. `<当前 worktree 根>/.cursor/rules/pre-commit-review.mdc`
-3. `<当前 worktree 根>/.cursor/rules/mcp-use.mdc`
-4. `<当前 worktree 根>/.cursor/rules/cocos-visual-verification.mdc`
-5. `<当前 worktree 根>/docs/ai/agent-reference.md`
+- **动手改代码或审查前必读**：`docs/ai/rules/{project,coding,resource-paths}.md` + 目标路径沿途局部 `AGENTS.md`。
+- **按场景触发读取**：`docs/ai/rules/code-review.md`、`docs/ai/rules/workflow.md`、`.cursor/rules/mcp-use.mdc`、`.cursor/rules/cocos-visual-verification.mdc`、`docs/ai/agent-reference.md`、`docs/agents/domain.md`、`CONTEXT.md`。
 
-文件不存在时跳过，不报错。优先级低于 `AGENTS.local.md`，但高于团队 `AGENTS.md`。
+文件不存在时跳过，不报错。优先级低于 `AGENTS.local.md`，高于团队 `AGENTS.md`。
 
 ## 项目级 AGENTS 加载兜底（OpenCodex Relay）
 

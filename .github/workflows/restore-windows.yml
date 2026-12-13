@@ -71,6 +71,34 @@ jobs:
             import path from "node:path";
             const home = process.env.FAKE_HOME;
             fs.writeFileSync(path.join(home, ".codex/AGENTS.md"), "old agents\n");
+            fs.writeFileSync(path.join(home, ".codex/config.toml"), [
+              "model = \"gpt-6.2-sol\"",
+              "",
+              "[model_providers.custom]",
+              "name = \"LocalCustom\"",
+              "base_url = \"https://ci.example/v1\"",
+              "wire_api = \"responses\"",
+              "",
+              "[features]",
+              "hooks = false",
+              "",
+              "[projects.\"/ci/kept-project\"]",
+              "trust_level = \"trusted\"",
+              "",
+              "[hooks.state.\"ci:key\"]",
+              "trusted = true",
+              "",
+              "[mcp_servers.chrome-devtools]",
+              "type = \"stdio\"",
+              "command = \"npx\"",
+              "args = [\"-y\", \"chrome-devtools-mcp@latest\", \"--autoConnect\", \"--no-usage-statistics\", \"--workspace=/\"]",
+              "",
+              "[mcp_servers.node_repl]",
+              "type = \"stdio\"",
+              "command = \"node\"",
+              "args = [\"repl.js\"]",
+              "",
+            ].join("\n"));
             fs.writeFileSync(path.join(home, ".codex/hooks/local-only.mjs"), "local-only\n");
             fs.writeFileSync(path.join(home, ".agents/skills/requesting-code-review/SKILL.md"), "old skill\n");
             fs.writeFileSync(path.join(home, ".agents/skills/shuorenhua/SKILL.md"), "keep shuorenhua\n");

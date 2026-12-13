@@ -7,7 +7,7 @@
 | 层级 | 仓库目录 | 目标位置 | 说明 |
 | --- | --- | --- | --- |
 | **Shared**（所有 `--target` 均生效） | `shared/skills/`、`shared/external-skills.json` | `~/.agents/skills/`、`~/.agents/creatorframework.json` | 3 个自维护 skills 直接恢复（旧目录移至 `~/.agents/.restore-backups/skills/` 防止重复加载）；11 个开源 skills 通过清单独立安装；`--creatorframework-path` 统一写入 `~/.agents/creatorframework.json` |
-| **Codex** | `codex/` | `~/.codex/` | 仅恢复 `AGENTS.md`、`config.toml`、`agents/`（4 项）与 `hooks/`（8 个非测试脚本）；`config.toml` 按模板渲染，不自动回拉 |
+| **Codex** | `codex/` | `~/.codex/` | 仅恢复 `AGENTS.md`、`config.toml`、`agents/`（4 项）与 `hooks/`（17 个顶层非测试脚本与 `lib/` 2 个公共库）；`config.toml` 新机按模板渲染、老机仅合并受控段并保留本机个人项，`--pull-from-home` 仅输出只读漂移诊断 |
 | **Antigravity**（含 `claude-mem`） | `antigravity/` | `~/.gemini/`、`~/.gemini/config/`、`~/.agents/rules/`、`~/.claude-mem/` | 规则文件、`plugins/codex-migrated/` 6 个受管子项、`sidecars/claude-mem-personal-distill/` 5 文件（`sidecar.json`、`prompt.md`、`scheduler-lib.mjs`、`scheduler.mjs`、`scheduler.test.mjs`）、`claude-mem/scripts/` 3 文件（`collect-personal-distill.mjs`、`antigravity-hook-wrapper.{mjs,test.mjs}`）、`workspaces/general/.claude-mem-project`，以及 5 份受控合并 JSON（`config.json` 15 个白名单路径、`claude-mem/settings.json` 36 个行为键 + 幂等补全内置 `general` 环境、`hooks.json` 仅 `"claude-mem"`、`mcp_config.json` 仅 `mcpServers["claude-mem"]`、`skills.json` 幂等合并） |
 
 以下内容不入库，也不会在恢复时清空本机既有状态：认证凭据与 OAuth 会话、`CLAUDE_MEM_OPENAI_COMPAT_API_KEY`、`CLAUDE_MEM_GEMINI_API_KEY`、设备 UUID、`CLAUDE_MEM_PROJECT_ENVIRONMENTS` 中的本机业务项目映射、`peekaboo`、市场插件安装包（`superpowers`、`gdrive`）、`engram-memory` 插件及 sidecar、`codex-migrated/agent-tools/`、`sidecar_data/`（含 `scheduler-state.json`）与运行时数据库。
@@ -73,7 +73,7 @@ npm run restore:codex       # 仅恢复 shared + codex
 npm run restore:antigravity # 仅恢复 shared + antigravity
 npm run pull                # 从本机回拉可自动同步项到仓库
 npm run skills:install      # 安装缺失的外部开源 skills
-npm run check               # 45 个脚本语法检查 + 22 个测试文件 + 静态可移植性门禁
+npm run check               # 57 个脚本语法检查 + 33 个测试文件 + 静态可移植性门禁
 ```
 
 ## 验收状态

@@ -59,6 +59,34 @@ jobs:
             import fs from "node:fs";
             import path from "node:path";
             const home = process.env.FAKE_HOME;
+            fs.writeFileSync(path.join(home, ".codex/config.toml"), [
+              "model = \"gpt-6.2-sol\"",
+              "",
+              "[model_providers.custom]",
+              "name = \"LocalCustom\"",
+              "base_url = \"https://ci.example/v1\"",
+              "wire_api = \"responses\"",
+              "",
+              "[features]",
+              "hooks = false",
+              "",
+              "[projects.\"/ci/kept-project\"]",
+              "trust_level = \"trusted\"",
+              "",
+              "[hooks.state.\"ci:key\"]",
+              "trusted = true",
+              "",
+              "[mcp_servers.chrome-devtools]",
+              "type = \"stdio\"",
+              "command = \"npx\"",
+              "args = [\"-y\", \"chrome-devtools-mcp@latest\", \"--autoConnect\", \"--no-usage-statistics\", \"--workspace=/\"]",
+              "",
+              "[mcp_servers.node_repl]",
+              "type = \"stdio\"",
+              "command = \"node\"",
+              "args = [\"repl.js\"]",
+              "",
+            ].join("\n"));
             fs.writeFileSync(path.join(home, ".gemini/config/config.json"), JSON.stringify({
               plugins: {
                 superpowers: { enabled: true, installedFrom: "marketplace" },
