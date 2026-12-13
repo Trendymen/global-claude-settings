@@ -320,12 +320,18 @@ test('tscheck 模块可安全 import 不阻塞 stdin；prefer-node-script 消除
       /patch 中写入 Python 源文件/,
     );
 
-    // CLI 入口容错
+    // CLI 入口容错（隔离 CODEX_HOOK_STATE_DIR，避免写入宿主机状态目录并保持多次跑测幂等）
+    const preferNodeStateDir = path.join(tmp, 'prefer-node-state');
+    const preferNodeEnv = {
+      ...cleanSubprocessEnv(),
+      CODEX_HOOK_STATE_DIR: preferNodeStateDir,
+    };
     const preferNodePath = fileURLToPath(new URL('./prefer-node-script.mjs', import.meta.url));
     const cliHit = spawnSync(process.execPath, [preferNodePath], {
       cwd: jsDir,
       encoding: 'utf8',
       input: JSON.stringify({ cwd: jsDir, tool_input: { command: 'python3 -c "print(1)"' } }),
+      env: preferNodeEnv,
     });
     assert.equal(cliHit.status, 0, cliHit.stderr);
     assert.match(JSON.parse(cliHit.stdout).systemMessage, /脚本语言优先级/);
@@ -334,6 +340,7 @@ test('tscheck 模块可安全 import 不阻塞 stdin；prefer-node-script 消除
       cwd: jsDir,
       encoding: 'utf8',
       input: '{invalid',
+      env: preferNodeEnv,
     });
     assert.equal(cliBad.status, 0, cliBad.stderr);
     assert.equal(cliBad.stdout, '');
