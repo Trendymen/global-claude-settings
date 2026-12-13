@@ -230,9 +230,15 @@ export function resolveCfCodexHookScript(
     .filter(Boolean);
   if (segments.length === 0) return null;
 
-  const worktreeRoot = getGitWorktreeRoot(hookCwd, { env });
+  const trimmedRoot = root.trim();
+  const rawWorktreeRoot = getGitWorktreeRoot(hookCwd, { env });
+  const validWorktreeRoot =
+    rawWorktreeRoot && isCreatorFrameworkWorkspace(rawWorktreeRoot, trimmedRoot, { env })
+      ? rawWorktreeRoot
+      : '';
+
   const candidateRoots = [];
-  for (const base of [worktreeRoot, root.trim()]) {
+  for (const base of [validWorktreeRoot, trimmedRoot]) {
     if (!base) continue;
     if (candidateRoots.some((seen) => isSamePath(seen, base))) continue;
     candidateRoots.push(base);
@@ -241,7 +247,7 @@ export function resolveCfCodexHookScript(
   for (const baseDir of candidateRoots) {
     const scriptPath = path.join(baseDir, ...segments);
     if (exists(scriptPath)) {
-      return { scriptPath, execCwd: baseDir };
+      return { scriptPath, execCwd: validWorktreeRoot || baseDir };
     }
   }
   return null;

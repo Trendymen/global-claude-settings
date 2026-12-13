@@ -3,7 +3,7 @@ import { appendFileSync, chmodSync, mkdirSync, readFileSync, statSync } from 'no
 import { homedir } from 'node:os';
 import path from 'node:path';
 
-import { isDirectExecution, normalizeFsPath } from './creatorframework-root.mjs';
+import { isDirectExecution, isSamePath, normalizeFsPath } from './creatorframework-root.mjs';
 import { getSessionId, updateSessionState, writeJson } from './lib/hook-utils.mjs';
 
 const docPattern = /(?:^|\/)docs\/superpowers\/(specs|plans)\/.+\.md$/i;
@@ -98,16 +98,41 @@ function recordPendingStopDocReview(input, { paths, modes }) {
     const modeSet = new Set([...prevModes, ...modes]);
     const mergedModes = MODE_ORDER.filter((mode) => modeSet.has(mode));
 
-    const transcriptOffsetAtWrite = txMeta.provided
-      ? txMeta.offset
-      : Number.isSafeInteger(prev?.transcriptOffsetAtWrite) && prev.transcriptOffsetAtWrite >= 0
+    const prevTranscriptPath = typeof prev?.transcriptPath === 'string' ? prev.transcriptPath : '';
+    const prevTopOffset =
+      Number.isSafeInteger(prev?.transcriptOffsetAtWrite) && prev.transcriptOffsetAtWrite >= 0
         ? prev.transcriptOffsetAtWrite
         : 0;
-    const transcriptPath = txMeta.provided
-      ? txMeta.transcriptPath
-      : typeof prev?.transcriptPath === 'string'
-        ? prev.transcriptPath
-        : '';
+    const prevModeOffsets =
+      prev?.modeOffsets && typeof prev.modeOffsets === 'object' ? prev.modeOffsets : null;
+
+    const transcriptOffsetAtWrite = txMeta.provided ? txMeta.offset : prevTopOffset;
+    const transcriptPath = txMeta.provided ? txMeta.transcriptPath : prevTranscriptPath;
+    const pathChanged = Boolean(
+      txMeta.provided &&
+        prevTranscriptPath &&
+        txMeta.transcriptPath &&
+        !isSamePath(prevTranscriptPath, txMeta.transcriptPath),
+    );
+
+    const nextModeOffsets = {};
+    for (const mode of prevModes) {
+      if (!MODE_ORDER.includes(mode)) continue;
+      if (pathChanged) {
+        nextModeOffsets[mode] = 0;
+        continue;
+      }
+      const rawPrev = prevModeOffsets ? prevModeOffsets[mode] : prevTopOffset;
+      const safePrev = Number.isSafeInteger(rawPrev) && rawPrev >= 0 ? rawPrev : 0;
+      nextModeOffsets[mode] = txMeta.provided && safePrev > txMeta.offset ? 0 : safePrev;
+    }
+
+    for (const mode of modes) {
+      if (!MODE_ORDER.includes(mode)) continue;
+      nextModeOffsets[mode] = txMeta.provided
+        ? txMeta.offset
+        : nextModeOffsets[mode] ?? transcriptOffsetAtWrite;
+    }
 
     state.pendingStopDocReview = {
       paths: mergedPaths,
@@ -115,6 +140,7 @@ function recordPendingStopDocReview(input, { paths, modes }) {
       updatedAt: new Date().toISOString(),
       transcriptOffsetAtWrite,
       transcriptPath,
+      modeOffsets: nextModeOffsets,
     };
   });
 }

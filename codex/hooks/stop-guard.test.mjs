@@ -370,7 +370,7 @@ test('P1 连续修改 Spec 与 Plan 合并去重，并支持 transcript 偏移�
         payload: {
           type: 'custom_tool_call',
           name: 'functions.exec',
-          input: 'REVIEW_MODE: SPEC_DOCUMENT REVIEW_PHASE: RE_REVIEW',
+          input: 'await send_message({ Recipient: "rev-1", Message: "REVIEW_MODE: SPEC_DOCUMENT REVIEW_PHASE: RE_REVIEW" })',
         },
       })}\n`,
       'utf8',
@@ -387,6 +387,264 @@ test('P1 连续修改 Spec 与 Plan 合并去重，并支持 transcript 偏移�
     );
     assert.equal(shrunkRes, null);
     assert.equal(readSessionState('sess-shrunk').pendingStopDocReview, null);
+
+    // 4. transcript_path 为 null 或空串时回退 pending.transcriptPath 并正常核销
+    for (const emptyTx of [null, '']) {
+      writeSessionState('sess-null-tx', {
+        pendingStopDocReview: {
+          paths: ['docs/superpowers/specs/shrunk.md'],
+          modes: ['SPEC_DOCUMENT'],
+          updatedAt: '2026-12-13T00:00:00.000Z',
+          transcriptOffsetAtWrite: 0,
+          transcriptPath: shrunkTranscript,
+        },
+      });
+      const fallbackTxRes = handleStop(
+        {
+          session_id: 'sess-null-tx',
+          stop_hook_active: false,
+          transcript_path: emptyTx,
+          last_assistant_message: '已完成。',
+        },
+        { homeDir, runDelegate: () => ({ delegated: false, status: 0, stdout: '', stderr: '' }) },
+      );
+      assert.equal(fallbackTxRes, null);
+    }
+  });
+});
+
+test('P1 严格核销校验：忽略普通 exec 文本、exec 非 reviewer spawn_agent 及省略 agent_type 的 spawn_agent', async () => {
+  const { handleStop } = await import('./stop-guard.mjs');
+
+  withIsolatedEnv(({ tmpDir, homeDir }) => {
+    const noDelegate = () => ({ delegated: false, status: 0, stdout: '', stderr: '' });
+    const fakeTx = path.join(tmpDir, 'neg-rereview.jsonl');
+    writeFileSync(
+      fakeTx,
+      [
+        // 普通 Code Mode 读写/日志文本，未调用 send_message( 或 spawn_agent(
+        JSON.stringify({
+          type: 'response_item',
+          payload: {
+            type: 'custom_tool_call',
+            name: 'exec',
+            input: 'const sample = "REVIEW_MODE: SPEC_DOCUMENT\\nREVIEW_PHASE: RE_REVIEW"; console.log(sample);',
+          },
+        }),
+        // exec 仅调用 spawn_agent 但角色为 explorer
+        JSON.stringify({
+          type: 'response_item',
+          payload: {
+            type: 'custom_tool_call',
+            name: 'functions.exec',
+            input:
+              'spawn_agent({ agent_type: "explorer", prompt: "REVIEW_MODE: SPEC_DOCUMENT\\nREVIEW_PHASE: RE_REVIEW" })',
+          },
+        }),
+        // function_call(spawn_agent) 省略 agent_type
+        JSON.stringify({
+          type: 'response_item',
+          payload: {
+            type: 'function_call',
+            name: 'spawn_agent',
+            arguments: JSON.stringify({
+              prompt: 'REVIEW_MODE: SPEC_DOCUMENT\nREVIEW_PHASE: RE_REVIEW',
+            }),
+          },
+        }),
+      ].join('\n') + '\n',
+      'utf8',
+    );
+
+    writeSessionState('sess-neg-rereview', {
+      pendingStopDocReview: {
+        paths: ['docs/superpowers/specs/strict.md'],
+        modes: ['SPEC_DOCUMENT'],
+        updatedAt: '2026-12-13T00:00:00.000Z',
+        transcriptOffsetAtWrite: 0,
+        transcriptPath: fakeTx,
+      },
+    });
+
+    const blocked = handleStop(
+      {
+        session_id: 'sess-neg-rereview',
+        stop_hook_active: false,
+        transcript_path: fakeTx,
+        last_assistant_message: '结束。',
+      },
+      { homeDir, runDelegate: noDelegate },
+    );
+    assert.equal(blocked?.decision, 'block');
+    assert.match(blocked?.reason ?? '', /REVIEW_MODE: SPEC_DOCUMENT/);
+
+    // 正例：exec 明确向 reviewer 调用 spawn_agent 可核销
+    const validExecTx = path.join(tmpDir, 'valid-exec-spawn.jsonl');
+    writeFileSync(
+      validExecTx,
+      `${JSON.stringify({
+        type: 'response_item',
+        payload: {
+          type: 'custom_tool_call',
+          name: 'exec',
+          input:
+            'spawn_agent({ agent_type: "reviewer", prompt: "REVIEW_MODE: SPEC_DOCUMENT\\nREVIEW_PHASE: RE_REVIEW" })',
+        },
+      })}\n`,
+      'utf8',
+    );
+    writeSessionState('sess-pos-exec-spawn', {
+      pendingStopDocReview: {
+        paths: ['docs/superpowers/specs/strict.md'],
+        modes: ['SPEC_DOCUMENT'],
+        updatedAt: '2026-12-13T00:00:00.000Z',
+        transcriptOffsetAtWrite: 0,
+        transcriptPath: validExecTx,
+      },
+    });
+    const cleared = handleStop(
+      {
+        session_id: 'sess-pos-exec-spawn',
+        stop_hook_active: false,
+        transcript_path: validExecTx,
+        last_assistant_message: '结束。',
+      },
+      { homeDir, runDelegate: noDelegate },
+    );
+    assert.equal(cleared, null);
+  });
+});
+
+test('P1 跨模式分偏移核销：改 Spec → 复审 Spec → 改 Plan → 复审 Plan 放行；复审后再改 Spec 仍拦截', async () => {
+  const { handleStop } = await import('./stop-guard.mjs');
+  const { handleDocumentReviewPostTool } = await import('./superpowers-document-review-reminder.mjs');
+
+  withIsolatedEnv(({ tmpDir, homeDir }) => {
+    const noDelegate = () => ({ delegated: false, status: 0, stdout: '', stderr: '' });
+    const auditLogPath = path.join(tmpDir, 'audit-cross-mode.jsonl');
+    const prevLog = process.env.CODEX_SUPERPOWERS_DOCUMENT_REVIEW_LOG;
+    process.env.CODEX_SUPERPOWERS_DOCUMENT_REVIEW_LOG = auditLogPath;
+
+    try {
+      // 路径 A：改 Spec -> 复审 Spec -> 改 Plan -> 复审 Plan -> Stop 放行
+      const txA = path.join(tmpDir, 'cross-mode-a.jsonl');
+      writeFileSync(txA, `${JSON.stringify({ type: 'session_meta', payload: {} })}\n`, 'utf8');
+
+      handleDocumentReviewPostTool({
+        session_id: 'sess-cross-a',
+        tool_name: 'apply_patch',
+        transcript_path: txA,
+        tool_input: {
+          command: '*** Begin Patch\n*** Add File: docs/superpowers/specs/flow.md\n+v1\n*** End Patch',
+        },
+      });
+      appendFileSync(
+        txA,
+        `${JSON.stringify({
+          type: 'response_item',
+          payload: {
+            type: 'function_call',
+            name: 'send_message',
+            arguments: JSON.stringify({
+              Recipient: 'rev-spec',
+              Message: 'REVIEW_MODE: SPEC_DOCUMENT\nREVIEW_PHASE: RE_REVIEW',
+            }),
+          },
+        })}\n`,
+        'utf8',
+      );
+      handleDocumentReviewPostTool({
+        session_id: 'sess-cross-a',
+        tool_name: 'apply_patch',
+        transcript_path: txA,
+        tool_input: {
+          command: '*** Begin Patch\n*** Add File: docs/superpowers/plans/flow-plan.md\n+v1\n*** End Patch',
+        },
+      });
+      appendFileSync(
+        txA,
+        `${JSON.stringify({
+          type: 'response_item',
+          payload: {
+            type: 'function_call',
+            name: 'send_message',
+            arguments: JSON.stringify({
+              Recipient: 'rev-plan',
+              Message: 'REVIEW_MODE: PLAN_DOCUMENT\nREVIEW_PHASE: RE_REVIEW',
+            }),
+          },
+        })}\n`,
+        'utf8',
+      );
+
+      const stateA = readSessionState('sess-cross-a');
+      assert.ok(
+        stateA.pendingStopDocReview.modeOffsets.SPEC_DOCUMENT <
+          stateA.pendingStopDocReview.modeOffsets.PLAN_DOCUMENT,
+      );
+
+      const resA = handleStop(
+        {
+          session_id: 'sess-cross-a',
+          stop_hook_active: false,
+          transcript_path: txA,
+          last_assistant_message: 'Spec 与 Plan 均已复审完成。',
+        },
+        { homeDir, runDelegate: noDelegate },
+      );
+      assert.equal(resA, null);
+
+      // 路径 B：改 Spec -> 复审 Spec -> 再改 Spec -> Stop 拦截（不因旧复审放行）
+      const txB = path.join(tmpDir, 'cross-mode-b.jsonl');
+      writeFileSync(txB, `${JSON.stringify({ type: 'session_meta', payload: {} })}\n`, 'utf8');
+
+      handleDocumentReviewPostTool({
+        session_id: 'sess-cross-b',
+        tool_name: 'apply_patch',
+        transcript_path: txB,
+        tool_input: {
+          command: '*** Begin Patch\n*** Add File: docs/superpowers/specs/reedit.md\n+v1\n*** End Patch',
+        },
+      });
+      appendFileSync(
+        txB,
+        `${JSON.stringify({
+          type: 'response_item',
+          payload: {
+            type: 'function_call',
+            name: 'send_message',
+            arguments: JSON.stringify({
+              Recipient: 'rev-spec',
+              Message: 'REVIEW_MODE: SPEC_DOCUMENT\nREVIEW_PHASE: RE_REVIEW',
+            }),
+          },
+        })}\n`,
+        'utf8',
+      );
+      handleDocumentReviewPostTool({
+        session_id: 'sess-cross-b',
+        tool_name: 'apply_patch',
+        transcript_path: txB,
+        tool_input: {
+          command: '*** Begin Patch\n*** Update File: docs/superpowers/specs/reedit.md\n+v2\n*** End Patch',
+        },
+      });
+
+      const resB = handleStop(
+        {
+          session_id: 'sess-cross-b',
+          stop_hook_active: false,
+          transcript_path: txB,
+          last_assistant_message: '二次修订已完成。',
+        },
+        { homeDir, runDelegate: noDelegate },
+      );
+      assert.equal(resB?.decision, 'block');
+      assert.match(resB?.reason ?? '', /REVIEW_MODE: SPEC_DOCUMENT/);
+    } finally {
+      if (prevLog === undefined) delete process.env.CODEX_SUPERPOWERS_DOCUMENT_REVIEW_LOG;
+      else process.env.CODEX_SUPERPOWERS_DOCUMENT_REVIEW_LOG = prevLog;
+    }
   });
 });
 
@@ -613,7 +871,88 @@ test('P3 提问兜底分模式：冒号悬空全模式拦截，多方案反问�
     assert.match(asyncRes?.reason ?? '', /functions\.request_user_input_async/);
     assert.doesNotMatch(asyncRes?.reason ?? '', /ask_question/);
 
-    // 4b. default 模式下 session_meta 声明 request_user_input_async 也可识别
+    // 4b. default 模式下 session_meta.base_instructions 含静态提示词时不误拦
+    const baseInstructionsTranscript = path.join(tmpDir, 'base-instructions-tx.jsonl');
+    writeFileSync(
+      baseInstructionsTranscript,
+      [
+        JSON.stringify({
+          type: 'session_meta',
+          payload: {
+            id: 'rollout-1',
+            base_instructions: {
+              text: 'Use the functions.send_message_to_user_async or functions.request_user_input_async tool, depending on which is available.',
+            },
+          },
+        }),
+        JSON.stringify({
+          type: 'turn_context',
+          payload: {
+            developer_instructions: 'Prefer functions.request_user_input_async when available.',
+          },
+        }),
+      ].join('\n') + '\n',
+      'utf8',
+    );
+    assert.equal(
+      detectMissedPromptTool(choiceMessage, {
+        permission_mode: 'default',
+        transcript_path: baseInstructionsTranscript,
+      }),
+      null,
+    );
+    assert.equal(
+      handleStop(
+        {
+          session_id: 'sess-base-instructions',
+          permission_mode: 'default',
+          transcript_path: baseInstructionsTranscript,
+          turn_id: 'turn-base-1',
+          last_assistant_message: choiceMessage,
+        },
+        { homeDir, runDelegate: noDelegate },
+      ),
+      null,
+    );
+
+    // 4c. default 模式下 response_item(type="additional_tools") 通过嵌套 namespace.tools 声明时拦截
+    const additionalToolsTranscript = path.join(tmpDir, 'additional-tools-tx.jsonl');
+    writeFileSync(
+      additionalToolsTranscript,
+      `${JSON.stringify({
+        type: 'response_item',
+        payload: {
+          type: 'additional_tools',
+          tools: [
+            {
+              type: 'namespace',
+              name: 'functions',
+              tools: [{ name: 'request_user_input_async', description: 'ask user' }],
+            },
+          ],
+        },
+      })}\n`,
+      'utf8',
+    );
+    const additionalDetected = detectMissedPromptTool(choiceMessage, {
+      permission_mode: 'default',
+      transcript_path: additionalToolsTranscript,
+    });
+    assert.equal(additionalDetected?.kind, 'choices');
+    const additionalRes = handleStop(
+      {
+        session_id: 'sess-additional-tools',
+        permission_mode: 'default',
+        transcript_path: additionalToolsTranscript,
+        turn_id: 'turn-add-1',
+        last_assistant_message: choiceMessage,
+      },
+      { homeDir, runDelegate: noDelegate },
+    );
+    assert.equal(additionalRes?.decision, 'block');
+    assert.match(additionalRes?.reason ?? '', /functions\.request_user_input_async/);
+
+    // 4d. default 模式下扁平结构化 tools 声明仍可识别
     const metaTranscript = path.join(tmpDir, 'meta-tx.jsonl');
     writeFileSync(
       metaTranscript,
@@ -628,6 +967,15 @@ test('P3 提问兜底分模式：冒号悬空全模式拦截，多方案反问�
       transcript_path: metaTranscript,
     });
     assert.equal(metaDetected?.kind, 'choices');
+
+    // 4e. default 模式下复合结尾（多方案反问后紧接冒号悬空）不因 choices 跳过而漏检冒号悬空
+    const compositeMessage = '方案 A：保留。\n方案 B：改写。\n你选哪个？请确认以下两点：';
+    const compositeDetected = detectMissedPromptTool(compositeMessage, {
+      permission_mode: 'default',
+      transcript_path: baseInstructionsTranscript,
+    });
+    assert.equal(compositeDetected?.kind, 'dangling_colon');
+    assert.doesNotMatch(compositeDetected?.reason ?? '', /ask_question/);
 
     // 5. 排除纯是非题、开放输入、已完成陈述与代码块误报
     const negatives = [

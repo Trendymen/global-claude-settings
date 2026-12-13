@@ -230,6 +230,10 @@ test('CLI 写入可审计的文档审查事件并记录 pendingStopDocReview', a
     ]);
     assert.deepEqual(mergedState.pendingStopDocReview?.modes, ['SPEC_DOCUMENT', 'PLAN_DOCUMENT']);
     assert.equal(mergedState.pendingStopDocReview?.transcriptOffsetAtWrite, secondOffset);
+    assert.deepEqual(mergedState.pendingStopDocReview?.modeOffsets, {
+      SPEC_DOCUMENT: secondOffset,
+      PLAN_DOCUMENT: secondOffset,
+    });
     assert.ok(mergedState.pendingStopDocReview?.transcriptPath);
   } finally {
     await rm(directory, { recursive: true, force: true });

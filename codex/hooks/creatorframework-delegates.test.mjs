@@ -92,11 +92,16 @@ function runScript(scriptPath, { cwd, homeDir, stateDir, cfStateDir, payload, ex
   });
 }
 
-test('creatorframework-root: getHookCwd 支持 workspace_cwd 与缺失 cwd 回退，resolveCfCodexHookScript 优先当前 worktree 后回退主仓根', async () => {
-  const { getHookCwd, resolveCfCodexHookScript, runCreatorFrameworkDelegate } = await import(
+test('creatorframework-root: getHookCwd 支持 workspace_cwd 与缺失 cwd 回退，resolveCfCodexHookScript 优先当前 worktree 后回退主仓根且保留 worktree execCwd', async () => {
+  const { getHookCwd, isSamePath, resolveCfCodexHookScript, runCreatorFrameworkDelegate } = await import(
     './creatorframework-root.mjs'
   );
+  const { runCreatorFrameworkAgentsReminder } = await import('./creatorframework-agents-reminder.mjs');
+  const { runCreatorFrameworkTscheckReminder } = await import('./creatorframework-tscheck-reminder.mjs');
   const fixture = setupWorkspaceFixture();
+  const prevCfRoot = process.env.CREATOR_FRAMEWORK_ROOT;
+  delete process.env.CREATOR_FRAMEWORK_ROOT;
+  const isolatedEnv = cleanEnv();
 
   try {
     // 1. workspace_cwd 紧跟 cwd 之后，空串或不存在目录时回退有效 workspace_cwd
@@ -111,15 +116,29 @@ test('creatorframework-root: getHookCwd 支持 workspace_cwd 与缺失 cwd 回�
     );
     assert.equal(getHookCwd({ cwd: fixture.mainRepo, workspace_cwd: fixture.linkedWt }), fixture.mainRepo);
 
-    // 2. 仅主仓存在 cf-codex-hook.mjs 时，linked worktree 回退主仓根
+    // 2. 仅主仓存在 cf-codex-hook.mjs 时，linked worktree 回退主仓脚本但 execCwd 保持当前 linked worktree
     const mainScript = path.join(fixture.mainRepo, 'agent-tools', 'hooks', 'cf-codex-hook.mjs');
     mkdirSync(path.dirname(mainScript), { recursive: true });
     writeFileSync(mainScript, 'process.stdout.write(JSON.stringify({ from: "main" }));\n', 'utf8');
 
-    const resolvedFallback = resolveCfCodexHookScript(fixture.linkedWt, fixture.mainRepo);
+    const resolvedFallback = resolveCfCodexHookScript(fixture.linkedWt, fixture.mainRepo, {
+      env: isolatedEnv,
+    });
     assert.ok(resolvedFallback);
     assert.equal(path.basename(resolvedFallback.scriptPath), 'cf-codex-hook.mjs');
     assert.ok(resolvedFallback.scriptPath.includes('CreatorFramework'));
+    assert.equal(isSamePath(resolvedFallback.execCwd, fixture.linkedWt), true);
+
+    // 2b. 无关 git 仓库即便存在同名脚本，也不会被 resolveCfCodexHookScript 当作 CreatorFramework worktree 候选
+    const otherScript = path.join(fixture.otherRepo, 'agent-tools', 'hooks', 'cf-codex-hook.mjs');
+    mkdirSync(path.dirname(otherScript), { recursive: true });
+    writeFileSync(otherScript, 'process.stdout.write("unrelated");\n', 'utf8');
+    const resolvedFromOther = resolveCfCodexHookScript(fixture.otherRepo, fixture.mainRepo, {
+      env: isolatedEnv,
+    });
+    assert.ok(resolvedFromOther);
+    assert.equal(isSamePath(resolvedFromOther.scriptPath, mainScript), true);
+    assert.equal(isSamePath(resolvedFromOther.execCwd, fixture.mainRepo), true);
 
     // 3. linked worktree 也有 cf-codex-hook.mjs 时，优先当前 worktree
     const wtScript = path.join(fixture.linkedWt, 'agent-tools', 'hooks', 'cf-codex-hook.mjs');
@@ -134,9 +153,12 @@ test('creatorframework-root: getHookCwd 支持 workspace_cwd 与缺失 cwd 回�
       'utf8',
     );
 
-    const resolvedWt = resolveCfCodexHookScript(fixture.linkedWt, fixture.mainRepo);
+    const resolvedWt = resolveCfCodexHookScript(fixture.linkedWt, fixture.mainRepo, {
+      env: isolatedEnv,
+    });
     assert.ok(resolvedWt);
     assert.ok(resolvedWt.scriptPath.includes('cf-linked-wt'));
+    assert.equal(isSamePath(resolvedWt.execCwd, fixture.linkedWt), true);
 
     // 4. runCreatorFrameworkDelegate 原样转发 stdin 并返回结果对象，不直接写 stdout
     const rawPayload = JSON.stringify({
@@ -147,6 +169,7 @@ test('creatorframework-root: getHookCwd 支持 workspace_cwd 与缺失 cwd 回�
     const delegateRes = runCreatorFrameworkDelegate({
       rawInput: rawPayload,
       homeDir: fixture.homeDir,
+      env: isolatedEnv,
       args: ['--event=pre-tool-use'],
     });
     assert.equal(delegateRes.delegated, true);
@@ -160,10 +183,36 @@ test('creatorframework-root: getHookCwd 支持 workspace_cwd 与缺失 cwd 回�
     const nonCfRes = runCreatorFrameworkDelegate({
       input: { cwd: fixture.otherRepo },
       homeDir: fixture.homeDir,
+      env: isolatedEnv,
       args: ['--event=pre-tool-use'],
     });
     assert.deepEqual(nonCfRes, { delegated: false, stdout: '', stderr: '', status: 0 });
+
+    // 6. 移除委托脚本后，agents-reminder 与 tscheck-reminder 回退路径正确传递显式入参 cwd
+    rmSync(mainScript, { force: true });
+    rmSync(wtScript, { force: true });
+
+    const agentsFallbackByCwd = runCreatorFrameworkAgentsReminder({
+      input: { cwd: fixture.otherRepo },
+      cwd: fixture.linkedWt,
+      homeDir: fixture.homeDir,
+      env: isolatedEnv,
+    });
+    assert.match(agentsFallbackByCwd?.systemMessage ?? '', /CreatorFramework AGENTS 提醒/);
+
+    const tscheckFallbackByCwd = runCreatorFrameworkTscheckReminder({
+      input: {
+        cwd: fixture.otherRepo,
+        tool_input: { command: '*** Update File: assets/scripts/Demo.ts\n+const ok = true;' },
+      },
+      cwd: fixture.linkedWt,
+      homeDir: fixture.homeDir,
+      env: isolatedEnv,
+    });
+    assert.match(tscheckFallbackByCwd?.systemMessage ?? '', /\[tscheck 提醒\]/);
   } finally {
+    if (prevCfRoot === undefined) delete process.env.CREATOR_FRAMEWORK_ROOT;
+    else process.env.CREATOR_FRAMEWORK_ROOT = prevCfRoot;
     rmSync(fixture.root, { recursive: true, force: true });
   }
 });

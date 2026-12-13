@@ -30,6 +30,10 @@ const REVIEW_MODE_PLAN_RE =
 const ASYNC_PROMPT_TOOL_NAME = 'request_user_input_async';
 const ASYNC_PROMPT_TOOL_CALL_RE = /\brequest_user_input_async\s*\(/;
 const ASYNC_PROMPT_TOOL_EXACT_RE = /^(?:functions\.)?request_user_input_async$/;
+const EXEC_SEND_MESSAGE_CALL_RE = /\bsend_message\s*\(/;
+const EXEC_SPAWN_AGENT_CALL_RE = /\bspawn_agent\s*\(/;
+const EXEC_SPAWN_REVIEWER_ROLE_RE =
+  /['"]?(?:agent_type|agentType|role|type)['"]?\s*:\s*['"`]reviewer['"`]/i;
 
 const NAMED_OPTION_RE =
   /(方案|选项|方式|路径|策略|模式|路线|做法|Option|Approach)\s*([A-Fa-f]|[1-6]|[一二三四五六])(?![A-Za-z0-9_])/gi;
@@ -98,6 +102,7 @@ function forEachTranscriptLineInRange(filePath, startOffset, onLine) {
     fd = openSync(normalized, 'r');
     const chunkBuf = Buffer.allocUnsafe(READ_CHUNK_BYTES);
     let pos = safeStart;
+    let lineStartOffset = safeStart;
     let carryChunks = [];
 
     while (pos < fileStat.size) {
@@ -122,7 +127,9 @@ function forEachTranscriptLineInRange(filePath, startOffset, onLine) {
           lineBuf = slice.subarray(cursor, nlIdx);
         }
 
-        const shouldStop = onLine(lineBuf);
+        const currentLineStart = lineStartOffset;
+        lineStartOffset += lineBuf.length + 1;
+        const shouldStop = onLine(lineBuf, currentLineStart);
         if (shouldStop === true) return;
         cursor = nlIdx + 1;
       }
@@ -134,7 +141,7 @@ function forEachTranscriptLineInRange(filePath, startOffset, onLine) {
 
     if (carryChunks.length > 0) {
       const trailingBuf = carryChunks.length === 1 ? carryChunks[0] : Buffer.concat(carryChunks);
-      onLine(trailingBuf);
+      onLine(trailingBuf, lineStartOffset);
     }
   } catch {
     // 日志不存在或读取失败时静默放过
@@ -160,17 +167,17 @@ function extractTextFromCallArguments(rawArgs, { isSpawnAgent = false } = {}) {
         args = parsed;
       }
     } catch {
-      return trimmed;
+      return isSpawnAgent ? '' : trimmed;
     }
   }
 
-  if (typeof args === 'string') return args;
+  if (typeof args === 'string') return isSpawnAgent ? '' : args;
   if (!args || typeof args !== 'object') return '';
 
   if (isSpawnAgent) {
     const rawRole = args.agent_type ?? args.agentType ?? args.role ?? args.type ?? '';
     const role = typeof rawRole === 'string' ? rawRole.trim().toLowerCase() : '';
-    if (role && role !== 'reviewer') return '';
+    if (role !== 'reviewer') return '';
   }
 
   const parts = [];
@@ -188,8 +195,18 @@ function extractTextFromCallArguments(rawArgs, { isSpawnAgent = false } = {}) {
   }
 }
 
-function extractClearedModesFromRecord(record, clearedModes) {
-  if (!record || typeof record !== 'object') return;
+// 仅放行真正调用 send_message 或向 reviewer 调用 spawn_agent 的 exec 片段
+function isExecReReviewDispatch(execText) {
+  if (EXEC_SEND_MESSAGE_CALL_RE.test(execText)) return true;
+  if (EXEC_SPAWN_AGENT_CALL_RE.test(execText)) {
+    return EXEC_SPAWN_REVIEWER_ROLE_RE.test(execText);
+  }
+  return false;
+}
+
+function extractClearedModesFromRecord(record) {
+  const matchedModes = [];
+  if (!record || typeof record !== 'object') return matchedModes;
   const payload =
     record.type === 'response_item' && record.payload && typeof record.payload === 'object'
       ? record.payload
@@ -206,23 +223,30 @@ function extractClearedModesFromRecord(record, clearedModes) {
   } else if (payload.type === 'custom_tool_call') {
     const toolName = String(payload.name ?? '').trim();
     if (toolName === 'exec' || toolName === 'functions.exec') {
-      if (typeof payload.input === 'string') {
-        text = payload.input;
-      } else if (payload.input && typeof payload.input === 'object') {
-        text = extractTextFromCallArguments(payload.input);
+      const rawExecText =
+        typeof payload.input === 'string'
+          ? payload.input
+          : payload.input && typeof payload.input === 'object'
+            ? extractTextFromCallArguments(payload.input)
+            : '';
+      if (rawExecText && isExecReReviewDispatch(rawExecText)) {
+        text = rawExecText;
       }
     }
   }
 
-  if (!text || !REVIEW_PHASE_RE_REVIEW_RE.test(text)) return;
-  if (REVIEW_MODE_SPEC_RE.test(text)) clearedModes.add('SPEC_DOCUMENT');
-  if (REVIEW_MODE_PLAN_RE.test(text)) clearedModes.add('PLAN_DOCUMENT');
+  if (!text || !REVIEW_PHASE_RE_REVIEW_RE.test(text)) return matchedModes;
+  if (REVIEW_MODE_SPEC_RE.test(text)) matchedModes.push('SPEC_DOCUMENT');
+  if (REVIEW_MODE_PLAN_RE.test(text)) matchedModes.push('PLAN_DOCUMENT');
+  return matchedModes;
 }
 
-// 从写入偏移之后扫描日志，识别针对 SPEC_DOCUMENT / PLAN_DOCUMENT 的 RE_REVIEW 核销
-function scanClearedDocReviewModes(transcriptPath, pending) {
+// 按各模式各自写入偏移增量扫描日志，识别 SPEC_DOCUMENT / PLAN_DOCUMENT 复审核销
+function scanClearedDocReviewModes(transcriptPath, pending, pendingModes) {
   const clearedModes = new Set();
-  if (!transcriptPath) return clearedModes;
+  if (!transcriptPath || !Array.isArray(pendingModes) || pendingModes.length === 0) {
+    return clearedModes;
+  }
 
   const normalizedPath = normalizeFsPath(transcriptPath);
   if (!normalizedPath) return clearedModes;
@@ -237,20 +261,34 @@ function scanClearedDocReviewModes(transcriptPath, pending) {
   }
 
   const savedPath = typeof pending?.transcriptPath === 'string' ? pending.transcriptPath : '';
-  const savedOffset = pending?.transcriptOffsetAtWrite;
   const pathChanged = Boolean(savedPath && !isSamePath(savedPath, normalizedPath));
-
-  let startOffset = 0;
-  if (
+  const fallbackOffset =
     !pathChanged &&
-    Number.isSafeInteger(savedOffset) &&
-    savedOffset >= 0 &&
-    savedOffset <= fileSize
-  ) {
-    startOffset = savedOffset;
+    Number.isSafeInteger(pending?.transcriptOffsetAtWrite) &&
+    pending.transcriptOffsetAtWrite >= 0 &&
+    pending.transcriptOffsetAtWrite <= fileSize
+      ? pending.transcriptOffsetAtWrite
+      : 0;
+  const rawModeOffsets =
+    pending?.modeOffsets && typeof pending.modeOffsets === 'object' ? pending.modeOffsets : null;
+
+  const modeStartOffsets = new Map();
+  let minStartOffset = fileSize;
+  for (const mode of pendingModes) {
+    const raw = rawModeOffsets ? rawModeOffsets[mode] : undefined;
+    let candidate;
+    if (pathChanged) {
+      candidate = 0;
+    } else if (raw !== undefined) {
+      candidate = Number.isSafeInteger(raw) && raw >= 0 && raw <= fileSize ? raw : 0;
+    } else {
+      candidate = fallbackOffset;
+    }
+    modeStartOffsets.set(mode, candidate);
+    if (candidate < minStartOffset) minStartOffset = candidate;
   }
 
-  forEachTranscriptLineInRange(normalizedPath, startOffset, (lineBuf) => {
+  forEachTranscriptLineInRange(normalizedPath, minStartOffset, (lineBuf, lineStartOffset) => {
     if (!lineBuf || lineBuf.length === 0) return false;
     const rawLine = lineBuf.toString('utf8').trim();
     if (!rawLine || !/RE_REVIEW/i.test(rawLine)) return false;
@@ -261,8 +299,13 @@ function scanClearedDocReviewModes(transcriptPath, pending) {
     } catch {
       return false;
     }
-    extractClearedModesFromRecord(parsed, clearedModes);
-    return clearedModes.size >= 2;
+    const recordModes = extractClearedModesFromRecord(parsed);
+    for (const mode of recordModes) {
+      if (modeStartOffsets.has(mode) && lineStartOffset >= modeStartOffsets.get(mode)) {
+        clearedModes.add(mode);
+      }
+    }
+    return clearedModes.size >= pendingModes.length;
   });
 
   return clearedModes;
@@ -287,8 +330,9 @@ function filterPathsForModes(paths, modes) {
   return filtered.length > 0 ? filtered : paths;
 }
 
-function listContainsAsyncPromptTool(list) {
-  if (!Array.isArray(list)) return false;
+// 递归检查扁平或命名空间嵌套的工具声明列表
+function listContainsAsyncPromptTool(list, depth = 0) {
+  if (!Array.isArray(list) || depth > 5) return false;
   for (const item of list) {
     if (typeof item === 'string' && ASYNC_PROMPT_TOOL_EXACT_RE.test(item.trim())) {
       return true;
@@ -296,6 +340,15 @@ function listContainsAsyncPromptTool(list) {
     if (item && typeof item === 'object') {
       const name = String(item.name ?? item.function?.name ?? '').trim();
       if (ASYNC_PROMPT_TOOL_EXACT_RE.test(name)) return true;
+      if (Array.isArray(item.tools) && listContainsAsyncPromptTool(item.tools, depth + 1)) {
+        return true;
+      }
+      if (
+        Array.isArray(item.available_tools) &&
+        listContainsAsyncPromptTool(item.available_tools, depth + 1)
+      ) {
+        return true;
+      }
     }
   }
   return false;
@@ -304,10 +357,11 @@ function listContainsAsyncPromptTool(list) {
 function recordIndicatesAsyncPromptTool(record) {
   if (!record || typeof record !== 'object') return false;
   const recordType = String(record.type ?? '').trim();
-  const payload =
-    recordType === 'response_item' && record.payload && typeof record.payload === 'object'
+  const innerPayload =
+    record.payload && typeof record.payload === 'object' && !Array.isArray(record.payload)
       ? record.payload
-      : record;
+      : null;
+  const payload = recordType === 'response_item' && innerPayload ? innerPayload : record;
 
   if (payload.type === 'message') return false;
 
@@ -326,29 +380,13 @@ function recordIndicatesAsyncPromptTool(record) {
     return false;
   }
 
-  if (
+  // 仅检查结构化工具声明字段，不扫描 base_instructions 等静态提示文本
+  return (
     listContainsAsyncPromptTool(record.tools) ||
     listContainsAsyncPromptTool(record.available_tools) ||
-    listContainsAsyncPromptTool(payload.tools) ||
-    listContainsAsyncPromptTool(payload.available_tools)
-  ) {
-    return true;
-  }
-
-  if (
-    recordType === 'session_meta' ||
-    recordType === 'turn_context' ||
-    recordType === 'tools' ||
-    recordType === 'tool_declarations'
-  ) {
-    try {
-      return JSON.stringify(payload).includes(ASYNC_PROMPT_TOOL_NAME);
-    } catch {
-      return false;
-    }
-  }
-
-  return false;
+    listContainsAsyncPromptTool(innerPayload?.tools) ||
+    listContainsAsyncPromptTool(innerPayload?.available_tools)
+  );
 }
 
 function transcriptHasAsyncPromptTool(transcriptPath) {
@@ -465,45 +503,40 @@ function hasDanglingConfirmColon(rawContent, cleaned) {
   return DANGLING_CONFIRM_COLON_PATTERNS.some((re) => re.test(endingLine));
 }
 
-function classifyMissedPromptText(content) {
-  const cleaned = stripIgnoredMarkdown(content);
-  if (!cleaned) return null;
-  if (hasMultipleChoiceOptions(cleaned) && hasChoiceEndingQuestion(cleaned)) {
-    return 'choices';
-  }
-  if (hasDanglingConfirmColon(content, cleaned)) {
-    return 'dangling_colon';
-  }
-  return null;
-}
-
 /** 检测末条回复是否漏用提问工具或冒号悬空，未命中返回 null。 */
 export function detectMissedPromptTool(content, input = {}) {
   if (typeof content !== 'string' || !content.trim()) return null;
 
-  const kind = classifyMissedPromptText(content);
-  if (!kind) return null;
+  const cleaned = stripIgnoredMarkdown(content);
+  if (!cleaned) return null;
+
+  const isChoices = hasMultipleChoiceOptions(cleaned) && hasChoiceEndingQuestion(cleaned);
+  const isDanglingColon = hasDanglingConfirmColon(content, cleaned);
+  if (!isChoices && !isDanglingColon) return null;
 
   const hasPromptTool = hasAvailablePromptTool(input);
-  if (kind === 'choices') {
-    if (!hasPromptTool) return null;
+  if (isChoices && hasPromptTool) {
     return {
-      kind,
+      kind: 'choices',
       hasPromptTool: true,
       reason:
         '[选项提问门禁提醒] 本轮回复列出了多个方案或选项并在末尾询问用户选择，但未调用提问工具。请直接调用 functions.request_user_input_async（Plan 模式下调用 functions.request_user_input）弹出选项卡片（推荐项置顶加 (Recommended)），不必重复前面的方案正文。',
     };
   }
 
-  const reason = hasPromptTool
-    ? '[选项提问门禁提醒] 本轮回复以冒号引出待确认或待选择事项，但未附问题也未调用提问工具就结束了。若需用户抉择，请直接调用 functions.request_user_input_async（Plan 模式下调用 functions.request_user_input）弹出选项卡片（推荐项置顶加 (Recommended)）；若只需普通文本追问，请补全具体问题，不必重复前文。'
-    : '[输出完整性提醒] 本轮回复以冒号引出待确认或待选择事项，但未附具体问题就结束了。请补全具体问题或选项后再结束本轮，不必重复前文。';
+  if (isDanglingColon) {
+    const reason = hasPromptTool
+      ? '[选项提问门禁提醒] 本轮回复以冒号引出待确认或待选择事项，但未附问题也未调用提问工具就结束了。若需用户抉择，请直接调用 functions.request_user_input_async（Plan 模式下调用 functions.request_user_input）弹出选项卡片（推荐项置顶加 (Recommended)）；若只需普通文本追问，请补全具体问题，不必重复前文。'
+      : '[输出完整性提醒] 本轮回复以冒号引出待确认或待选择事项，但未附具体问题就结束了。请补全具体问题或选项后再结束本轮，不必重复前文。';
 
-  return {
-    kind: 'dangling_colon',
-    hasPromptTool,
-    reason,
-  };
+    return {
+      kind: 'dangling_colon',
+      hasPromptTool,
+      reason,
+    };
+  }
+
+  return null;
 }
 
 /** 处理 Stop 事件，按 P1 文档审查、P2 tscheck、P3 提问兜底顺序裁决。 */
@@ -515,9 +548,6 @@ export function handleStop(input, deps = {}) {
   }
 
   const sessionId = getSessionId(input);
-  const inputHasTranscriptKey =
-    Object.prototype.hasOwnProperty.call(input, 'transcript_path') ||
-    Object.prototype.hasOwnProperty.call(input, 'transcriptPath');
   const explicitTranscriptPath = getTranscriptPath(input);
 
   // P1: Superpowers Spec/Plan 写入后未审查门禁（最高优先级）
@@ -532,13 +562,11 @@ export function handleStop(input, deps = {}) {
       return { blocked: false };
     }
 
-    const effectiveTranscriptPath = inputHasTranscriptKey
-      ? explicitTranscriptPath
-      : typeof pending.transcriptPath === 'string'
-        ? pending.transcriptPath
-        : '';
+    const effectiveTranscriptPath =
+      explicitTranscriptPath ||
+      (typeof pending.transcriptPath === 'string' ? pending.transcriptPath : '');
 
-    const clearedModes = scanClearedDocReviewModes(effectiveTranscriptPath, pending);
+    const clearedModes = scanClearedDocReviewModes(effectiveTranscriptPath, pending, modes);
     const remainingModes = modes.filter((mode) => !clearedModes.has(mode));
 
     state.pendingStopDocReview = null;

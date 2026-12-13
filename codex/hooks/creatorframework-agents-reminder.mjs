@@ -17,12 +17,12 @@ import { writeJson } from './lib/hook-utils.mjs';
 const DELEGATE_SCRIPT_PATH = 'agent-tools/hooks/cf-codex-hook.mjs';
 
 /** 构造 AGENTS 轻量回退提醒文案，不适用时返回空串。 */
-export function buildAgentsReminder({ input, homeDir, env } = {}) {
+export function buildAgentsReminder({ input, homeDir, cwd, env } = {}) {
   const root = loadCreatorFrameworkRoot({ homeDir, env });
-  const cwd = getHookCwd(input);
-  const gitRoot = getGitWorktreeRoot(cwd, { env });
+  const resolvedCwd = cwd ?? getHookCwd(input);
+  const gitRoot = getGitWorktreeRoot(resolvedCwd, { env });
   const hasLocalAgents = Boolean(gitRoot) && existsSync(path.join(gitRoot, 'AGENTS.local.md'));
-  const creatorFramework = Boolean(root) && isCreatorFrameworkWorkspace(cwd, root, { env });
+  const creatorFramework = Boolean(root) && isCreatorFrameworkWorkspace(resolvedCwd, root, { env });
   if (!creatorFramework && !hasLocalAgents) return '';
 
   return [
@@ -67,7 +67,7 @@ export function runCreatorFrameworkAgentsReminder({
     return parseDelegateJsonOutput(delegated.stdout);
   }
 
-  const message = buildAgentsReminder({ input: parsedInput, homeDir, env });
+  const message = buildAgentsReminder({ input: parsedInput, homeDir, cwd, env });
   return message ? { systemMessage: message } : null;
 }
 

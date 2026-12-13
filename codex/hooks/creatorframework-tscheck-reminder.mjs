@@ -45,11 +45,11 @@ export function hasTypeScriptEdit(input) {
 }
 
 /** 构造 tscheck 轻量回退提醒文案，不适用时返回空串。 */
-export function buildCreatorFrameworkTscheckReminder({ input, homeDir, env } = {}) {
+export function buildCreatorFrameworkTscheckReminder({ input, homeDir, cwd, env } = {}) {
   const root = loadCreatorFrameworkRoot({ homeDir, env });
   if (!root || !hasTypeScriptEdit(input)) return '';
-  const cwd = getHookCwd(input);
-  if (!isCreatorFrameworkWorkspace(cwd, root, { env })) return '';
+  const resolvedCwd = cwd ?? getHookCwd(input);
+  if (!isCreatorFrameworkWorkspace(resolvedCwd, root, { env })) return '';
 
   return '[tscheck 提醒] 检测到 CreatorFramework 的 TypeScript 文件编辑。结束任务前运行 `node agent-tools/tscheck.mjs --changed`；如需裁剪输出，使用 `--tail=30`。如果 `--changed` 命中 0 个文件，改用显式文件路径检查。';
 }
@@ -86,7 +86,7 @@ export function runCreatorFrameworkTscheckReminder({
     return parseDelegateJsonOutput(delegated.stdout);
   }
 
-  const message = buildCreatorFrameworkTscheckReminder({ input: parsedInput, homeDir, env });
+  const message = buildCreatorFrameworkTscheckReminder({ input: parsedInput, homeDir, cwd, env });
   return message ? { systemMessage: message } : null;
 }
 
