@@ -26,7 +26,7 @@ const TMP_STALE_TTL_MS = 60 * 60 * 1000;
 const CLEANUP_INTERVAL_MS = 10 * 60 * 1000;
 const CLEANUP_STAMP_FILE = '.cleanup-ts';
 const LOCK_STALE_MS = 10 * 1000;
-const LOCK_MAX_ATTEMPTS = 25;
+const LOCK_MAX_ATTEMPTS = 60;
 const TRANSIENT_FS_CODES = new Set(['EPERM', 'EACCES', 'EBUSY']);
 const WINDOWS_RESERVED_NAME_RE = /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)/i;
 const WAIT_BUFFER =
@@ -88,6 +88,21 @@ function readTextWithRetry(filePath, maxAttempts = 4) {
     }
   }
   throw lastError;
+}
+
+function unlinkWithRetry(targetPath, { maxAttempts = 4, unlinkFn = unlinkSync } = {}) {
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    try {
+      unlinkFn(targetPath);
+      return;
+    } catch (err) {
+      if (err?.code === 'ENOENT') return;
+      if (!TRANSIENT_FS_CODES.has(err?.code) || attempt === maxAttempts - 1) {
+        throw err;
+      }
+      sleepSync(10 * (attempt + 1));
+    }
+  }
 }
 
 function cleanGitProcessEnv(baseEnv = process.env) {
@@ -243,7 +258,13 @@ export function getStateFilePath(conversationId) {
 }
 
 // 按时间间隔节流清理过期状态文件，仅处理普通文件不跟随软链
-function cleanupExpiredStates(stateDir, activeFileName, activeLockName = '', chmodFn = chmodSync) {
+function cleanupExpiredStates(
+  stateDir,
+  activeFileName,
+  activeLockName = '',
+  chmodFn = chmodSync,
+  renameFn = renameSync,
+) {
   const now = Date.now();
   const stampPath = path.join(stateDir, CLEANUP_STAMP_FILE);
   try {
@@ -282,11 +303,18 @@ function cleanupExpiredStates(stateDir, activeFileName, activeLockName = '', chm
     }
   }
 
+  // 用同目录临时文件原子替换 .cleanup-ts，防止软链穿透覆写外部文件
+  const stampTmpPath = path.join(stateDir, `.tmp-stamp-${process.pid}-${randomBytes(6).toString('hex')}`);
   try {
-    writeFileSync(stampPath, String(now), { encoding: 'utf8', mode: 0o600 });
-    tryChmod(stampPath, 0o600, chmodFn);
+    writeFileSync(stampTmpPath, String(now), { encoding: 'utf8', mode: 0o600 });
+    tryChmod(stampTmpPath, 0o600, chmodFn);
+    renameWithRetry(stampTmpPath, stampPath, { renameFn });
   } catch {
-    // 节流标记写入失败不影响主流程
+    try {
+      unlinkSync(stampTmpPath);
+    } catch {
+      // 忽略节流临时文件清理失败
+    }
   }
 }
 
@@ -306,10 +334,19 @@ function acquireStateLock(
   for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
     try {
       const fd = openSync(lockPath, 'wx', 0o600);
+      let wroteToken = false;
       try {
         writeSync(fd, `${lockToken}\n`);
+        wroteToken = true;
       } finally {
         closeSync(fd);
+        if (!wroteToken) {
+          try {
+            unlinkSync(lockPath);
+          } catch {
+            // 忽略空锁清理失败
+          }
+        }
       }
       tryChmod(lockPath, 0o600, chmod);
       return lockToken;
@@ -321,15 +358,17 @@ function acquireStateLock(
             unlinkSync(lockPath);
             continue;
           }
-        } catch {
-          // 锁已被其他进程释放，直接进入下一轮争抢
+        } catch (staleErr) {
+          if (staleErr?.code !== 'ENOENT') {
+            sleepSync(15 + (attempt % 4) * 5);
+          }
           continue;
         }
-        sleepSync(10 + (attempt % 4) * 5);
+        sleepSync(15 + (attempt % 4) * 5);
         continue;
       }
       if (TRANSIENT_FS_CODES.has(err?.code)) {
-        sleepSync(10 + (attempt % 4) * 5);
+        sleepSync(15 + (attempt % 4) * 5);
         continue;
       }
       return '';
@@ -343,7 +382,7 @@ function releaseStateLock(lockPath, lockToken) {
   try {
     const current = readTextWithRetry(lockPath).trim();
     if (current === lockToken) {
-      unlinkSync(lockPath);
+      unlinkWithRetry(lockPath);
     }
   } catch {
     // 忽略锁文件已移除或读取异常
@@ -383,7 +422,7 @@ export function writeConversationState(
     writeFileSync(tmpPath, payload, { encoding: 'utf8', mode: 0o600 });
     tryChmod(tmpPath, 0o600, chmod);
     renameWithRetry(tmpPath, filePath, { renameFn: rename });
-    cleanupExpiredStates(stateDir, fileName, lockName, chmod);
+    cleanupExpiredStates(stateDir, fileName, lockName, chmod, rename);
     return true;
   } catch {
     try {
@@ -574,25 +613,4 @@ export function extractToolPaths(input) {
 
   collect(args);
   return [...new Set(rawPaths)];
-}
-
-export function isPythonProjectDir(dirPath) {
-  if (!dirPath) return false;
-  const gitInfo = getGitInfo(dirPath);
-  const checkRoots = [...new Set([gitInfo.worktreeRoot, dirPath].filter(Boolean))];
-  const markers = [
-    'pyproject.toml',
-    'setup.py',
-    'setup.cfg',
-    'Pipfile',
-    'requirements.txt',
-    'manage.py',
-    'poetry.lock',
-  ];
-  for (const root of checkRoots) {
-    for (const marker of markers) {
-      if (existsSync(path.join(root, marker))) return true;
-    }
-  }
-  return false;
 }

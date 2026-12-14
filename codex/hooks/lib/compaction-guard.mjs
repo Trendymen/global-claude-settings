@@ -41,28 +41,144 @@ const RULE_TARGET_DIRECTIVE_RE =
 const ENGLISH_OVERRIDE_RE =
   /\b(?:for\s+this\s+(?:session|task|phase)|override\s+(?:the\s+)?default|allow\s+(?:unit\s+|automated\s+)?tests?|enable\s+tdd|skip\s+worktree|do\s+not\s+(?:use\s+worktree|modify\s+business|squash\s+prior|touch\s+prior)|revoke\s+(?:the\s+)?(?:test|worktree|session)\s+(?:override|authorization|permission))\b/i;
 
-const SENSITIVE_CONTENT_RE =
-  /(?:\b(?:[a-z0-9]+[_-])*(?:api[ _-]?key|access[ _-]?token|refresh[ _-]?token|client[ _-]?secret|password|passwd|secret|token|authorization|cookie)\b|密码|口令|密钥|验证码|凭据|令牌)['"]?(?:\s*(?:是|为|[:：=])\s*['"`]?[^\s'"`,，。;；\]})]+|\s+['"`]?[A-Za-z0-9_+/.=-]{3,})|\bBearer\s+[A-Za-z0-9._~+/-]{6,}|\b(?:sk|ghp|gho|xox[baprs])[-_][A-Za-z0-9_-]{8,}|\bgithub_pat_[A-Za-z0-9_]{8,}|\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}|-----BEGIN [A-Z ]*PRIVATE KEY-----|\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b|(?<!\d)1[3-9]\d{9}(?!\d)/i;
+const DIRECT_SENSITIVE_RE =
+  /\b(?:Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}|\b(?:sk|ghp|gho|xox[baprs])[-_][A-Za-z0-9_-]{8,}|\bgithub_pat_[A-Za-z0-9_]{8,}|\bAIza[0-9A-Za-z_-]{16,}|\bAKIA[0-9A-Z]{16}\b|\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}|-----BEGIN [A-Z ]*PRIVATE KEY-----|(?<!\d)1[3-9]\d{9}(?!\d)/i;
+const EMAIL_RE = /(?<![A-Za-z0-9._%+-])[A-Z0-9._%+-]{1,64}@[A-Z0-9.-]{1,253}\.[A-Z]{2,}\b/i;
+const SENSITIVE_LABEL_VALUE_RE =
+  /(?:(?<![A-Za-z0-9])(api[ _-]?key|access[ _-]?token|refresh[ _-]?token|client[ _-]?secret|password|passwd|secret|token|authorization|cookie)\b|(密码|口令|密钥|验证码|凭据|令牌))['"`]?(?:(\s*(?:是|为|[:：=])\s*)(['"`]?[^\s'"`,，。;；\]})]+['"`]?)|(\s+)(['"`]?[A-Za-z0-9_+/.=-]{3,}['"`]?))/gi;
 const SENSITIVE_LABEL_ONLY_RE =
-  /(?:\b(?:[a-z0-9]+[_-])*(?:api[ _-]?key|access[ _-]?token|refresh[ _-]?token|client[ _-]?secret|password|passwd|secret|token|authorization|cookie)\b|密码|口令|密钥|验证码|凭据|令牌)['"]?\s*[:：=]\s*['"]?\s*$/i;
+  /^\s*(?:[-*•]\s*)?['"`]?(?:(?:[A-Za-z0-9_-]{1,48}[_-])?(?:api[ _-]?key|access[ _-]?token|refresh[ _-]?token|client[ _-]?secret|password|passwd|secret|token|authorization|cookie)|密码|口令|密钥|验证码|凭据|令牌)['"`]?\s*[:：=]\s*['"`]?\s*$/i;
+const SAFE_NON_CREDENTIAL_VALUES = new Set([
+  'null', 'undefined', 'true', 'false', 'none', 'empty', 'string', 'number', 'boolean', 'object',
+  'array', 'any', 'unknown', 'void', 'refresh', 'parser', 'validation', 'validator', 'header',
+  'headers', 'field', 'module', 'config', 'logic', 'check', 'handler', 'service', 'store',
+  'cache', 'manager', 'helper', 'util', 'utils', 'test', 'tests', 'mode', 'type', 'name',
+  'key', 'value', 'path', 'file', 'dir', 'env', 'default', 'optional', 'required', 'enabled',
+  'disabled', 'bearer', 'basic', 'oauth', 'jwt', 'json', 'text', 'auto', 'manual', 'custom',
+]);
+const SAFE_ENUM_CONST_RE = /^[A-Z]{2,}(?:_[A-Z]{2,}){1,2}$/;
+const PLACEHOLDER_VALUE_RE = /^(?:<[^>]+>|\$\{[^}]+\}|\{\{[^}]+\}\})$/;
+const ASCII_CREDENTIAL_RE = /^[A-Za-z0-9_+/.=@!$%^&*-]+$/;
+
 const EXPLICIT_BOUNDARY_RE =
-  /(?:不要|不得|禁止|严禁|不许|别|仅限|只允许|只准|必须|一律|始终).{0,35}(?:修改|改动|编辑|提交|合并|推送|发布|部署|安装|重启|运行|执行|读取|保存|输出|发送|测试|使用|调用|worktree|文件|代码|配置|仓库|权限|凭据|信息|范围|阶段|继续)|\b(?:never|do not|must not|only|must)\s+(?:modify|edit|commit|merge|push|deploy|install|restart|run|read|save|send|use)\b/i;
+  /(?:不要|不得|禁止|严禁|不许|别|仅限|只允许|只准|必须|一律|始终).{0,35}(?:修改|改动|改|动|编辑|提交|合并|推送|发布|部署|安装|重启|运行|执行|读取|保存|输出|发送|测试|使用|调用|worktree|文件|代码|模块|配置|仓库|权限|凭据|信息|范围|阶段|继续)|\b(?:never|do not|must not|only|must)\s+(?:modify|edit|commit|merge|push|deploy|install|restart|run|read|save|send|use)\b/i;
 const STRONG_CORRECTION_RE =
   /(?:记住|以后(?:都|一律)?|后续(?:都|一律)?|再次强调|特别注意|纠正|说过|强调过).{0,50}(?:必须|不要|不得|禁止|只|仅|一律|使用|修改|提交|执行|测试|工作|处理)/;
 
-function containsSensitiveContent(text) {
-  return typeof text === 'string' && SENSITIVE_CONTENT_RE.test(text);
+function stripOuterQuotes(raw) {
+  const trimmed = String(raw ?? '').trim();
+  if (trimmed.length >= 2) {
+    const first = trimmed[0];
+    const last = trimmed[trimmed.length - 1];
+    if ((first === '"' && last === '"') || (first === "'" && last === "'") || (first === '`' && last === '`')) {
+      return { value: trimmed.slice(1, -1), wasQuoted: true };
+    }
+  }
+  return { value: trimmed.replace(/^['"`]+|['"`]+$/g, ''), wasQuoted: false };
 }
 
-function selectImportantUserPrompt(text) {
+function isLikelyCredentialValue(rawValue, { hasSeparator, isChineseLabel, enLabel }) {
+  const { value, wasQuoted } = stripOuterQuotes(rawValue);
+  if (value.length < 3 || PLACEHOLDER_VALUE_RE.test(value)) return false;
+  if (SAFE_NON_CREDENTIAL_VALUES.has(value.toLowerCase())) return false;
+
+  const hasDigit = /\d/.test(value);
+  const hasMixedCase = /[a-z]/.test(value) && /[A-Z]/.test(value);
+  const hasCredPunct = /[_+/.=-]/.test(value);
+
+  if (!hasSeparator) {
+    if (!ASCII_CREDENTIAL_RE.test(value)) return false;
+    if (hasDigit && value.length >= 4) return true;
+    if (hasMixedCase && value.length >= 8) return true;
+    if (/[+/=]/.test(value) && value.length >= 8) return true;
+    if (value.length >= 20 && hasCredPunct) return true;
+    if (wasQuoted && value.length >= 6 && (hasDigit || hasMixedCase || hasCredPunct)) return true;
+    return false;
+  }
+
+  if (
+    SAFE_ENUM_CONST_RE.test(value) &&
+    value.length <= 20 &&
+    !/(?:SECRET|TOKEN|PASS|KEY|CRED|AUTH)/i.test(value)
+  ) {
+    return false;
+  }
+  if (hasDigit || hasMixedCase || hasCredPunct) return true;
+  if (isChineseLabel && ASCII_CREDENTIAL_RE.test(value) && value.length >= 4) return true;
+  if (/^(?:password|passwd)$/i.test(enLabel) && ASCII_CREDENTIAL_RE.test(value) && value.length >= 4) {
+    return true;
+  }
+  return ASCII_CREDENTIAL_RE.test(value) && value.length >= 8;
+}
+
+/** 检测文本是否包含凭据、密钥或个人隐私信息。 */
+export function containsSensitiveContent(text) {
+  if (typeof text !== 'string' || !text) return false;
+  if (DIRECT_SENSITIVE_RE.test(text)) return true;
+  if (text.includes('@') && EMAIL_RE.test(text)) return true;
+
+  SENSITIVE_LABEL_VALUE_RE.lastIndex = 0;
+  let match;
+  while ((match = SENSITIVE_LABEL_VALUE_RE.exec(text)) !== null) {
+    const enLabel = match[1] ?? '';
+    const isChineseLabel = Boolean(match[2]);
+    const hasSeparator = Boolean(match[3]);
+    const rawValue = hasSeparator ? match[4] : match[6];
+    if (isLikelyCredentialValue(rawValue, { hasSeparator, isChineseLabel, enLabel })) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function matchesImportantClause(clause, includeBroadBoundaries) {
+  if (matchesDirectivePatterns(clause)) return true;
+  if (!includeBroadBoundaries) return false;
+  return EXPLICIT_BOUNDARY_RE.test(clause) || STRONG_CORRECTION_RE.test(clause);
+}
+
+function extractImportantClausesFromSentence(sentence, { includeBroadBoundaries }) {
+  if (QUESTION_START_RE.test(sentence)) return [];
+
+  if (!isQuestionOrExplanationClause(sentence) && matchesImportantClause(sentence, includeBroadBoundaries)) {
+    return [sentence];
+  }
+
+  if (/[，,]/.test(sentence)) {
+    const sentenceHasQuestion =
+      /[？?]$/.test(sentence) || /(?:吗|呢)[？?]?$/.test(sentence) || INQUIRY_PHRASE_RE.test(sentence);
+    const subClauses = sentence
+      .split(/[，,]/)
+      .map((part) => part.trim())
+      .filter(Boolean);
+    if (
+      sentenceHasQuestion &&
+      subClauses.length >= 2 &&
+      TAG_QUESTION_SUFFIX_RE.test(subClauses[subClauses.length - 1])
+    ) {
+      return [];
+    }
+    const kept = [];
+    for (const sub of subClauses) {
+      if (isQuestionOrExplanationClause(sub)) continue;
+      if (sentenceHasQuestion && HYPOTHETICAL_START_RE.test(sub)) continue;
+      if (matchesImportantClause(sub, includeBroadBoundaries)) kept.push(sub);
+    }
+    return kept;
+  }
+
+  return [];
+}
+
+/** 仅提取非敏感且属于边界、授权或强纠偏的重要句子。 */
+export function selectImportantUserPrompt(text) {
   const normalized = normalizeBodyLines(text);
   if (!normalized || containsSensitiveContent(normalized)) return '';
-  return splitCandidateSentences(normalized)
-    .filter((sentence) =>
-      !isQuestionOrExplanationClause(sentence) &&
-      (matchesDirectivePatterns(sentence) || EXPLICIT_BOUNDARY_RE.test(sentence) || STRONG_CORRECTION_RE.test(sentence)),
-    )
-    .join('\n');
+  const selected = [];
+  for (const sentence of splitCandidateSentences(normalized)) {
+    selected.push(...extractImportantClausesFromSentence(sentence, { includeBroadBoundaries: true }));
+  }
+  return selected.join('\n');
 }
 
 function promptPriority(text) {
@@ -139,33 +255,9 @@ export function shouldPromptConstraintPersistence(prompt) {
   const text = normalizeBodyLines(prompt);
   if (!text) return false;
 
-  const sentences = splitCandidateSentences(text);
-  for (const sentence of sentences) {
-    if (QUESTION_START_RE.test(sentence)) continue;
-
-    if (!isQuestionOrExplanationClause(sentence) && matchesDirectivePatterns(sentence)) {
+  for (const sentence of splitCandidateSentences(text)) {
+    if (extractImportantClausesFromSentence(sentence, { includeBroadBoundaries: false }).length > 0) {
       return true;
-    }
-
-    if (/[，,]/.test(sentence)) {
-      const sentenceHasQuestion =
-        /[？?]$/.test(sentence) || /(?:吗|呢)[？?]?$/.test(sentence) || INQUIRY_PHRASE_RE.test(sentence);
-      const subClauses = sentence
-        .split(/[，,]/)
-        .map((part) => part.trim())
-        .filter(Boolean);
-      if (
-        sentenceHasQuestion &&
-        subClauses.length >= 2 &&
-        TAG_QUESTION_SUFFIX_RE.test(subClauses[subClauses.length - 1])
-      ) {
-        continue;
-      }
-      for (const sub of subClauses) {
-        if (isQuestionOrExplanationClause(sub)) continue;
-        if (sentenceHasQuestion && HYPOTHETICAL_START_RE.test(sub)) continue;
-        if (matchesDirectivePatterns(sub)) return true;
-      }
     }
   }
   return false;
@@ -593,6 +685,8 @@ function readConstraintsContent(sessionId, maxChars = MAX_CONSTRAINTS_CHARS) {
   let skipNext = false;
   const safeLines = lines.filter((line) => {
     if (skipNext) {
+      if (line.trim().length === 0) return false;
+      if (SENSITIVE_LABEL_ONLY_RE.test(line)) return false;
       skipNext = false;
       return false;
     }

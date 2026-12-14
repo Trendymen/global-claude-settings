@@ -4,6 +4,11 @@ import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
+import {
+  handleNoChromeBringToFront,
+  userExplicitlyAllowsForeground,
+} from './no-chrome-bring-to-front.mjs';
+
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const HOOK_SCRIPT = path.join(__dirname, 'no-chrome-bring-to-front.mjs');
 
@@ -122,7 +127,9 @@ test('用户明确要求切到前台时放行；否定句、疑问句、撤销�
     '请将浏览器调到前台',
     '请将当前页面显示到前台',
     '请打开网页并切到前台',
+    '请把页面切到前台，帮我检查取消按钮样式',
     'Please bring this tab to the front',
+    'Please bring Chrome to the front',
   ]) {
     assert.deepEqual(runHook(makeSelect(prompt)), { decision: 'allow' }, `应放行: ${prompt}`);
   }
@@ -134,6 +141,7 @@ test('用户明确要求切到前台时放行；否定句、疑问句、撤销�
     '请把规则中的切到前台改为后台',
     '规则引用：“请把页面切到前台”',
     '```txt\n请把页面切到前台\n```\n检查这段配置',
+    '```txt\n请把页面切到前台\n未闭合代码块示例',
     '> 请把页面切到前台\n看看日志',
     '把页面切到前台吗？',
     '切到前台好不好',
@@ -146,6 +154,8 @@ test('用户明确要求切到前台时放行；否定句、疑问句、撤销�
     '请检查把页面切到前台的实现',
     'Please do not bring the browser to the front',
     '请把页面切到前台，算了，取消这个请求',
+    '请把页面切到前台，还是不用了',
+    '取消切到前台',
     '只是查看页面',
   ]) {
     assert.deepEqual(
@@ -159,6 +169,17 @@ test('用户明确要求切到前台时放行；否定句、疑问句、撤销�
       `应强制后台: ${prompt}`,
     );
   }
+
+  // 重复失配后缀必须保持线性耗时，不得触发指数级回溯
+  const adversarial = `切到前台${'给我看一下'.repeat(40)}x`;
+  const t0 = performance.now();
+  assert.equal(userExplicitlyAllowsForeground(adversarial), false);
+  const elapsedMs = performance.now() - t0;
+  assert.ok(elapsedMs < 50, `预期线性耗时 <50ms，实际 ${elapsedMs.toFixed(2)}ms`);
+  assert.equal(
+    handleNoChromeBringToFront(makeSelect(adversarial))?.overwrite?.Arguments?.bringToFront,
+    false,
+  );
 });
 
 test('非 chrome-devtools 工具、其他 MCP 服务及非法输入均直接放行', () => {

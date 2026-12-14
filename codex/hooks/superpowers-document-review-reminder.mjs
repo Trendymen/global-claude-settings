@@ -5,7 +5,7 @@ import { homedir } from 'node:os';
 import path from 'node:path';
 
 import { isDirectExecution, normalizeFsPath } from './creatorframework-root.mjs';
-import { getSessionId, updateSessionState, writeJson } from './lib/hook-utils.mjs';
+import { getSessionId, isFailedToolResponse, updateSessionState, writeJson } from './lib/hook-utils.mjs';
 
 const DOC_PATTERN = /(?:^|\/)docs\/superpowers\/(specs|plans)\/.+\.md$/;
 const MODE_ORDER = ['SPEC_DOCUMENT', 'PLAN_DOCUMENT'];
@@ -46,8 +46,7 @@ function patchOperations(input) {
   if (input?.tool_name !== 'apply_patch' || typeof input?.tool_input?.command !== 'string') {
     return [];
   }
-  if (input.error || input.tool_response?.isError === true ||
-      (typeof input.tool_response?.exit_code === 'number' && input.tool_response.exit_code !== 0)) return [];
+  if (isFailedToolResponse(input)) return [];
   const operations = [];
   for (const line of input.tool_input.command.split(/\r?\n/)) {
     const header = /^\*\*\* (Add|Update|Delete) File: (.+)$/.exec(line);

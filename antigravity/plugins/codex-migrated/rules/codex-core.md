@@ -115,7 +115,7 @@ trigger: always_on
 - `general`（默认 `inherit`）：目标明确后的功能实现、跨模块根因判断和问题修复。
 - `explorer`（默认 `flash`）：只读定位文件、符号、调用链和可验证事实。
 - `reviewer`（默认 `inherit`）：只读审查，继承主代理模型；仅接收有界审查包，不接收主会话历史。
-- `architect`（默认 `inherit`）：独立候选方案设计，适用于 Superpowers 和 Matt 的方案探索；继承主代理模型；可执行一次性研究脚本，默认不实现功能、不写最终 Spec/Plan。
+- `architect`（默认 `inherit`）：独立候选方案设计，适用于 Superpowers 和 Matt 的方案探索；继承主代理模型；只读任务禁止落盘，其他任务落盘须有明确授权；默认不实现功能、不写最终 Spec/Plan。
 - **禁止使用 `superpowers` 插件内置的 `requesting-code-review`**；涉及实现 Task、重大功能或合并前审查时，**必须**使用用户级 `requesting-code-review` skill（`{{HOME}}/.agents/skills/requesting-code-review/SKILL.md`）。
 
 ### 子代理上下文路由

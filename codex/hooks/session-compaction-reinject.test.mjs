@@ -38,10 +38,12 @@ import {
 } from './lib/hook-utils.mjs';
 import {
   buildCompactionReinjectMessage,
+  containsSensitiveContent,
   countTranscriptCompactionsFast,
   extractFallbackUserPromptsFromTranscript,
   inspectCompactionState,
   recordUserPrompt,
+  selectImportantUserPrompt,
 } from './lib/compaction-guard.mjs';
 import { handleCompactionEvent } from './session-compaction-reinject.mjs';
 import { handleSessionContextGuard } from './session-context-guard.mjs';
@@ -812,10 +814,56 @@ test('早期重注只保留边界并优先明确约束，旧状态和回退日�
 
     const constraintsPath = getSessionConstraintsPath('sensitive-constraints');
     mkdirSync(path.dirname(constraintsPath), { recursive: true });
-    writeFileSync(constraintsPath, `- 本会话禁止修改文件\n- api_key: ${secret}\n- password:\n  ${secret}\n`);
+    writeFileSync(
+      constraintsPath,
+      [
+        '- 本会话禁止修改文件',
+        `- api_key: ${secret}`,
+        '- password:',
+        '',
+        `  ${secret}`,
+        'API_KEY:',
+        '密码:',
+        'MyActualSecretChained',
+      ].join('\n') + '\n',
+    );
     const fromConstraints = buildCompactionReinjectMessage({ sessionId: 'sensitive-constraints' });
     assert.match(fromConstraints, /本会话禁止修改文件/);
     assert.doesNotMatch(fromConstraints, new RegExp(secret));
+    assert.doesNotMatch(fromConstraints, /MyActualSecretChained/);
+
+    // 开发术语讨论不被误杀、长重复前缀线性耗时、逗号混合授权保留高信号子句
+    for (const safeText of [
+      '本会话禁止修改 token refresh 逻辑',
+      '本会话不要动 cookie parser 模块',
+      'Allow unit tests for token refresh module',
+      '本会话禁止改动 password validation 单测',
+      '协议 token: REVIEW_MODE 不要改',
+    ]) {
+      assert.equal(containsSensitiveContent(safeText), false, `不应误杀: ${safeText}`);
+      assert.ok(selectImportantUserPrompt(safeText).length > 0, `应保留: ${safeText}`);
+    }
+    for (const sensitiveText of [
+      'password: MySecret123',
+      'token=abc123def456',
+      'Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.sig12345678',
+      'sk-proj-1234567890abcdef',
+      '密码：secret123',
+      'API_KEY: xyz_987654',
+    ]) {
+      assert.equal(containsSensitiveContent(sensitiveText), true, `应拦截: ${sensitiveText}`);
+    }
+    const t0 = performance.now();
+    assert.equal(containsSensitiveContent(`${'a-'.repeat(6000)}x`), false);
+    assert.ok(performance.now() - t0 < 50, '长重复前缀必须线性耗时');
+    assert.equal(
+      selectImportantUserPrompt('本次任务放行单测，顺便说说为什么默认禁止单测'),
+      '本次任务放行单测',
+    );
+    assert.equal(
+      selectImportantUserPrompt('本次任务许可全面自动化测试，另外这个改动会影响主仓吗？'),
+      '本次任务许可全面自动化测试',
+    );
   });
 });
 

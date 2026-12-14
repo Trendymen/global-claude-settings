@@ -6,6 +6,8 @@ import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
+import { handlePreInvocation } from './pre-invocation-reminders.mjs';
+
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const HOOK_SCRIPT = path.join(__dirname, 'pre-invocation-reminders.mjs');
 
@@ -432,6 +434,46 @@ test('pre-invocation: 高信号授权触发持久化提醒并按 promptHash 去�
     assert.equal(withoutId.injectSteps?.length, 1);
     assert.match(withoutId.injectSteps[0].systemMessage.systemMessage, /会话约束持久化提醒/);
     assert.deepEqual(JSON.parse(readFileSync(defaultStatePath, 'utf8')), { sentinel: 'untouched' });
+
+    // 锁竞争超时降级时必须读取磁盘既有状态，不重放历史已去重提醒，且不丢失新提醒
+    const prevPluginData = process.env.PLUGIN_DATA;
+    const prevCfRoot = process.env.CREATOR_FRAMEWORK_ROOT;
+    process.env.PLUGIN_DATA = dataDir;
+    process.env.CREATOR_FRAMEWORK_ROOT = path.join(tmp, 'cf-none');
+    try {
+      const lockPath = path.join(stateDir, 'conv-persist.lock');
+      writeFileSync(lockPath, 'held-by-other-process\n', 'utf8');
+      const lockedRepeat = handlePreInvocation(
+        {
+          conversationId: 'conv-persist',
+          cwd: plainDir,
+          transcriptPath: path.join(tmp, 'missing-transcript.jsonl'),
+          artifactDirectoryPath: artifactDir,
+          lastUserInput: '3.本次任务许可全面自动化测试，并主仓库追踪',
+        },
+        { lockOptions: { maxAttempts: 1, staleMs: 60_000 } },
+      );
+      assert.deepEqual(lockedRepeat, {}, '锁竞争降级时不得重放已去重的历史提醒');
+
+      const lockedNew = handlePreInvocation(
+        {
+          conversationId: 'conv-persist',
+          cwd: plainDir,
+          transcriptPath: path.join(tmp, 'missing-transcript.jsonl'),
+          artifactDirectoryPath: artifactDir,
+          lastUserInput: '这次不用 worktree，直接在当前分支改',
+        },
+        { lockOptions: { maxAttempts: 1, staleMs: 60_000 } },
+      );
+      assert.equal(lockedNew.injectSteps?.length, 1);
+      assert.match(lockedNew.injectSteps[0].systemMessage.systemMessage, /会话约束持久化提醒/);
+      rmSync(lockPath, { force: true });
+    } finally {
+      if (prevPluginData === undefined) delete process.env.PLUGIN_DATA;
+      else process.env.PLUGIN_DATA = prevPluginData;
+      if (prevCfRoot === undefined) delete process.env.CREATOR_FRAMEWORK_ROOT;
+      else process.env.CREATOR_FRAMEWORK_ROOT = prevCfRoot;
+    }
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }

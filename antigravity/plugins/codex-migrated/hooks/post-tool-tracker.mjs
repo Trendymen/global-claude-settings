@@ -22,6 +22,15 @@ function getToolArgs(input) {
   return args && typeof args === 'object' ? args : {};
 }
 
+function hasInputError(error) {
+  if (error === true) return true;
+  if (typeof error === 'string') return error.trim().length > 0;
+  if (error && typeof error === 'object') {
+    return Array.isArray(error) ? error.length > 0 : Object.keys(error).length > 0;
+  }
+  return false;
+}
+
 function extractDocModesFromText(text) {
   if (typeof text !== 'string' || !text) return [];
   const modes = new Set();
@@ -33,7 +42,7 @@ function extractDocModesFromText(text) {
 
 function extractInvokedReviewerDocModes(args) {
   const modes = new Set();
-  const directType = String(args.TypeName ?? args.typeName ?? '').trim();
+  const directType = String(args.TypeName ?? args.typeName ?? '').trim().toLowerCase();
   if (directType === 'reviewer') {
     for (const mode of extractDocModesFromText(String(args.Prompt ?? args.prompt ?? ''))) {
       modes.add(mode);
@@ -45,7 +54,7 @@ function extractInvokedReviewerDocModes(args) {
       ? args.subagents
       : [];
   for (const item of list) {
-    if (String(item?.TypeName ?? item?.typeName ?? '').trim() !== 'reviewer') continue;
+    if (String(item?.TypeName ?? item?.typeName ?? '').trim().toLowerCase() !== 'reviewer') continue;
     for (const mode of extractDocModesFromText(String(item?.Prompt ?? item?.prompt ?? ''))) {
       modes.add(mode);
     }
@@ -59,30 +68,37 @@ function extractReReviewDocModes(args) {
   return extractDocModesFromText(text);
 }
 
-function clearPendingDocModes(state, coveredModes) {
-  const pending = state.pendingStopDocReview;
-  if (!pending || !Array.isArray(pending.modes) || pending.modes.length === 0) return;
-  const coveredSet = new Set(coveredModes);
-  const remainingModes = pending.modes.filter((mode) => !coveredSet.has(mode));
-  if (remainingModes.length === pending.modes.length) return;
-  if (remainingModes.length === 0) {
-    state.pendingStopDocReview = null;
-    return;
-  }
+function removeCoveredDocModes(record, coveredSet) {
+  if (!record || !Array.isArray(record.modes) || record.modes.length === 0) return record;
+  const remainingModes = record.modes.filter((mode) => !coveredSet.has(mode));
+  if (remainingModes.length === record.modes.length) return record;
+  if (remainingModes.length === 0) return null;
   const remainingSet = new Set(remainingModes);
-  const remainingPaths = Array.isArray(pending.paths)
-    ? pending.paths.filter((docPath) => {
+  const remainingPaths = Array.isArray(record.paths)
+    ? record.paths.filter((docPath) => {
         const match = SUPERPOWERS_DOC_RE.exec(docPath);
         if (!match) return true;
         const mode = match[1].toLowerCase() === 'specs' ? 'SPEC_DOCUMENT' : 'PLAN_DOCUMENT';
         return remainingSet.has(mode);
       })
     : [];
-  state.pendingStopDocReview = {
-    ...pending,
+  return {
+    ...record,
     modes: remainingModes,
     paths: remainingPaths,
   };
+}
+
+function clearPendingDocModes(state, coveredModes) {
+  const coveredSet = new Set(coveredModes);
+  if (state.pendingStopDocReview) {
+    state.pendingStopDocReview = removeCoveredDocModes(state.pendingStopDocReview, coveredSet);
+  }
+  if (state.pendingReminders && typeof state.pendingReminders === 'object' && state.pendingReminders.docReview) {
+    const nextReminder = removeCoveredDocModes(state.pendingReminders.docReview, coveredSet);
+    if (nextReminder) state.pendingReminders.docReview = nextReminder;
+    else delete state.pendingReminders.docReview;
+  }
 }
 
 function appendDocReviewAuditLog(event) {
@@ -107,7 +123,7 @@ function mergeUnique(existing, additions) {
 
 export function handlePostToolUse(input) {
   if (!input || typeof input !== 'object') return {};
-  if (typeof input.error === 'string' && input.error.trim()) return {};
+  if (hasInputError(input.error)) return {};
 
   const toolName = extractToolName(input);
   const conversationId = getConversationId(input);

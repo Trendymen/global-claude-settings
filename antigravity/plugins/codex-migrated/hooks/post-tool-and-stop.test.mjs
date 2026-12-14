@@ -447,6 +447,71 @@ test('post-tool + stop-guard: 仅监听 edit_file/write_file，并支持 Subagen
       ),
       {},
     );
+
+    // 4. 同轮写完文档立刻派发 Reviewer（不区分大小写）应同步清除 pendingReminders.docReview，下次 PreInvocation 不注入过时提醒
+    runHook(
+      POST_TOOL_SCRIPT,
+      {
+        conversationId: 'conv-sync-clear',
+        cwd: repo,
+        toolCall: { name: 'write_file', args: { Path: path.join(repo, 'docs/superpowers/specs/sync-s.md') } },
+      },
+      env,
+    );
+    runHook(
+      POST_TOOL_SCRIPT,
+      {
+        conversationId: 'conv-sync-clear',
+        cwd: repo,
+        toolCall: {
+          name: 'invoke_subagent',
+          args: {
+            TypeName: 'Reviewer',
+            Prompt: 'REVIEW_MODE: SPEC_DOCUMENT\nREVIEW_PHASE: INITIAL',
+          },
+        },
+      },
+      env,
+    );
+    assert.deepEqual(
+      runHook(
+        PRE_INVOCATION_SCRIPT,
+        { conversationId: 'conv-sync-clear', cwd: repo, lastUserInput: '继续' },
+        env,
+      ),
+      {},
+      '已派发 reviewer 核销后，PreInvocation 不应再注入过时文档审查提醒',
+    );
+    assert.deepEqual(
+      runHook(
+        STOP_SCRIPT,
+        { conversationId: 'conv-sync-clear', terminationReason: 'NO_TOOL_CALL', continuationActive: false },
+        env,
+      ),
+      {},
+    );
+
+    // 5. input.error 为布尔 true 或非空对象时跳过登记
+    for (const errValue of [true, { message: 'write failed' }]) {
+      runHook(
+        POST_TOOL_SCRIPT,
+        {
+          conversationId: 'conv-err-types',
+          cwd: repo,
+          error: errValue,
+          toolCall: { name: 'write_file', args: { Path: path.join(repo, 'docs/superpowers/specs/err-s.md') } },
+        },
+        env,
+      );
+    }
+    assert.deepEqual(
+      runHook(
+        STOP_SCRIPT,
+        { conversationId: 'conv-err-types', terminationReason: 'NO_TOOL_CALL', continuationActive: false },
+        env,
+      ),
+      {},
+    );
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }

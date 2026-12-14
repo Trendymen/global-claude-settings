@@ -4,6 +4,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readFileSync,
   readdirSync,
   realpathSync,
   renameSync,
@@ -18,6 +19,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
+import * as hookUtilsModule from './lib/hook-utils.mjs';
 import {
   getConversationId,
   getCreatorFrameworkRoot,
@@ -312,12 +314,25 @@ test('conversationId 提取清洗、空 ID 绝不读写 default 状态文件，�
     );
     assert.deepEqual(readConversationState('default'), { sentinel: true });
     assert.equal(existsSync(path.join(stateDir, '.json')), false);
+    assert.equal('isPythonProjectDir' in hookUtilsModule, false, '死导出 isPythonProjectDir 应已移除');
   });
 });
 
 test('状态写盘支持原子替换、0700/0600 权限、过期清理、软链保护、瞬态重试与 lockToken 校验', async () => {
   await withTempPluginData(async ({ root, dataDir, stateDir }) => {
-    // 1. 原子写盘、权限与 7 天过期清理
+    const tryCreateSymlink = (target, linkPath) => {
+      try {
+        symlinkSync(target, linkPath);
+        return true;
+      } catch (err) {
+        if (process.platform === 'win32' && err?.code === 'EPERM') {
+          return false;
+        }
+        throw err;
+      }
+    };
+
+    // 1. 原子写盘、权限与 7 天过期清理（含 .cleanup-ts 软链防穿透和 10 分钟节流）
     mkdirSync(stateDir, { recursive: true, mode: 0o700 });
     const staleFile = path.join(stateDir, 'stale-conv.json');
     writeFileSync(staleFile, JSON.stringify({ old: true }), { mode: 0o600 });
@@ -331,7 +346,12 @@ test('状态写盘支持原子替换、0700/0600 权限、过期清理、软链�
     writeFileSync(externalFile, '{"keep":true}', 'utf8');
     utimesSync(externalFile, eightDaysAgo, eightDaysAgo);
     const symlinkJson = path.join(stateDir, 'old-link.json');
-    symlinkSync(externalFile, symlinkJson);
+    const createdStateLink = tryCreateSymlink(externalFile, symlinkJson);
+
+    const externalStampTarget = path.join(root, 'stamp-target.txt');
+    writeFileSync(externalStampTarget, 'original-untouched', 'utf8');
+    const stampPath = path.join(stateDir, '.cleanup-ts');
+    const createdStampLink = tryCreateSymlink(externalStampTarget, stampPath);
 
     assert.equal(writeConversationState('conv-perm', { ok: true }), true);
     const stateFile = path.join(stateDir, 'conv-perm.json');
@@ -339,12 +359,28 @@ test('状态写盘支持原子替换、0700/0600 权限、过期清理、软链�
     assert.equal(files.some((name) => name.startsWith('.tmp-')), false);
     assert.equal(files.includes('stale-conv.json'), false);
     assert.equal(files.includes('recent-conv.json'), true);
-    assert.equal(existsSync(symlinkJson), true);
-    assert.equal(existsSync(externalFile), true);
+    if (createdStateLink) {
+      assert.equal(existsSync(symlinkJson), true);
+      assert.equal(existsSync(externalFile), true);
+    }
+    if (createdStampLink) {
+      assert.equal(
+        readFileSync(externalStampTarget, 'utf8'),
+        'original-untouched',
+        '.cleanup-ts 原子替换不得穿透软链覆写外部文件',
+      );
+    }
     if (process.platform !== 'win32') {
       assert.equal(statSync(stateDir).mode & 0o777, 0o700);
       assert.equal(statSync(stateFile).mode & 0o777, 0o600);
     }
+
+    // 10 分钟节流窗口内再次写盘，不重复扫目录删除新增过期文件
+    const throttledStale = path.join(stateDir, 'added-during-throttle.json');
+    writeFileSync(throttledStale, JSON.stringify({ throttled: true }), { mode: 0o600 });
+    utimesSync(throttledStale, eightDaysAgo, eightDaysAgo);
+    assert.equal(writeConversationState('conv-throttled', { v: 2 }), true);
+    assert.equal(existsSync(throttledStale), true, '10 分钟节流窗口内不应重复扫目录清理');
 
     // 2. chmod 遇 EPERM 容错，rename 遇 EBUSY 重试后成功
     let renameCalls = 0;

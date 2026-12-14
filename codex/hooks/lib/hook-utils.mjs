@@ -382,6 +382,73 @@ export function extractPatchText(input) {
   return typeof input?.patch === 'string' ? input.patch : '';
 }
 
+const FAILED_EXIT_TEXT_RE =
+  /(?:(?:Process|Command)\s+exited\s+with\s+code\s+(-?[1-9]\d*)|\bexit(?:_code|Code|\s+code|\s+status)\s*[:=]\s*(-?[1-9]\d*))/i;
+const FAILED_STATUS_TEXT_RE = /^(?:error|failed|failure)$/i;
+
+function isNonEmptyErrorField(value) {
+  if (value === true) return true;
+  if (typeof value === 'string') return value.trim().length > 0;
+  if (value && typeof value === 'object') {
+    return Array.isArray(value) ? value.length > 0 : Object.keys(value).length > 0;
+  }
+  return false;
+}
+
+function isFailedResponseValue(value, depth = 0) {
+  if (depth > 4 || value == null) return false;
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (!trimmed) return false;
+    if (trimmed.startsWith('{')) {
+      try {
+        const parsed = JSON.parse(trimmed);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          return isFailedResponseValue(parsed, depth + 1);
+        }
+      } catch {
+        // 非合法 JSON 时回退文本退出码匹配
+      }
+    }
+    return FAILED_EXIT_TEXT_RE.test(trimmed);
+  }
+  if (typeof value !== 'object' || Array.isArray(value)) return false;
+
+  if (
+    value.isError === true ||
+    value.is_error === true ||
+    value.ok === false ||
+    value.success === false ||
+    isNonEmptyErrorField(value.error)
+  ) {
+    return true;
+  }
+
+  for (const key of ['exit_code', 'exitCode', 'status']) {
+    const field = value[key];
+    if (typeof field === 'number' && Number.isFinite(field) && field !== 0) {
+      return true;
+    }
+  }
+  if (typeof value.status === 'string' && FAILED_STATUS_TEXT_RE.test(value.status.trim())) {
+    return true;
+  }
+
+  for (const nestedKey of ['metadata', 'result', 'response']) {
+    if (nestedKey in value && isFailedResponseValue(value[nestedKey], depth + 1)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** 判断工具调用结果是否表示执行失败。 */
+export function isFailedToolResponse(input) {
+  if (!input || typeof input !== 'object') return false;
+  if (isNonEmptyErrorField(input.error)) return true;
+  return isFailedResponseValue(input.tool_response, 0);
+}
+
 /** 构造 PreToolUse 拒绝响应。 */
 export function buildPreToolDeny(reason) {
   return {

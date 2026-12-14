@@ -111,11 +111,26 @@ test('忽略 exec、伪造字段、删除和移出；移动进入或移动到另
       event(root, [], { tool_name: 'apply_patch', tool_input: { command: 'read docs/superpowers/specs/a.md' } }),
       event(root, [], { tool_name: 'apply_patch', tool_input: { command }, tool_response: { isError: true } }),
       event(root, [], { tool_name: 'apply_patch', tool_input: { command }, tool_response: { exit_code: 1 } }),
+      event(root, [], { tool_name: 'apply_patch', tool_input: { command }, tool_response: { is_error: true } }),
+      event(root, [], { tool_name: 'apply_patch', tool_input: { command }, tool_response: { ok: false } }),
+      event(root, [], { tool_name: 'apply_patch', tool_input: { command }, tool_response: { status: 'failed' } }),
+      event(root, [], { tool_name: 'apply_patch', tool_input: { command }, tool_response: { metadata: { exit_code: 1 } } }),
+      event(root, [], { tool_name: 'apply_patch', tool_input: { command }, tool_response: '{"result":{"success":false}}' }),
+      event(root, [], { tool_name: 'apply_patch', tool_input: { command }, tool_response: 'Process exited with code 1' }),
     ]) {
       assert.equal(handleDocumentReviewPostTool(input), null);
       assert.equal(buildReminder(input), '');
       assert.equal(buildAuditEvent(input).emitted, false);
     }
+    // NaN / status='ok' / exit_code=0 不应被误判为失败态
+    assert.ok(
+      handleDocumentReviewPostTool(
+        event(root, ['*** Add File: docs/superpowers/specs/a.md'], {
+          tool_response: { exit_code: Number.NaN, status: 'ok', metadata: { exit_code: 0 } },
+        }),
+      ),
+    );
+    writeSessionState('session', {});
     handleDocumentReviewPostTool(event(root, ['*** Add File: docs/superpowers/specs/a.md']));
     const original = path.join(root, 'docs/superpowers/specs/a.md');
     const moved = path.join(root, 'docs/superpowers/plans/moved.md');

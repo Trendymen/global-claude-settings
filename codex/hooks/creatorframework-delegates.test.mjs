@@ -533,15 +533,30 @@ test('三个事件入口按需委托，脚本缺失时保留轻量提示', () =>
     assert.equal(tscheckFallback.status, 0, tscheckFallback.stderr);
     assert.match(JSON.parse(tscheckFallback.stdout).systemMessage, /\[tscheck 提醒\]/);
 
-    // apply_patch 返回各类失败态 tool_response 时，必须跳过 trackTypeScript
+    // apply_patch 返回各类失败态 tool_response（对象、嵌套对象、JSON 字符串与非 JSON 文本）时跳过 trackTypeScript
     for (const failedResponse of [
       { isError: true },
       { is_error: true },
       { ok: false },
       { success: false },
+      { error: 'patch rejected' },
+      { error: true },
+      { error: { code: 'E_PATCH' } },
       { exit_code: 1 },
       { exitCode: 2 },
       { status: 1 },
+      { status: 'error' },
+      { status: 'FAILED' },
+      { status: 'failure' },
+      { metadata: { exit_code: 1 } },
+      { result: { ok: false } },
+      { response: { error: 'apply failed' } },
+      JSON.stringify({ ok: false, error: 'failed' }),
+      JSON.stringify({ metadata: { exit_code: 1 } }),
+      'Process exited with code 1\nfailed to apply patch',
+      'Command exited with code -1',
+      'exit_code: 2',
+      'exitCode=127',
     ]) {
       const failedPatch = runScript(POST_TOOL_TRACKER, {
         cwd: fixture.linkedWt,
@@ -560,23 +575,46 @@ test('三个事件入口按需委托，脚本缺失时保留轻量提示', () =>
       assert.equal(failedPatch.stdout, '', `失败态 tool_response=${JSON.stringify(failedResponse)} 不应触发提醒`);
     }
 
-    // 成功态 tool_response（ok=true / exit_code=0 / status=0）仍照常触发提醒
-    const okPatch = runScript(POST_TOOL_TRACKER, {
-      cwd: fixture.linkedWt,
-      homeDir: fixture.homeDir,
-      stateDir: fixture.stateDir,
-      cfStateDir: fixture.cfStateDir,
-      payload: {
-        session_id: 's-fallback',
+    // 成功态 tool_response（对象、JSON 字符串与 0 退出码文本）仍照常触发提醒
+    for (const okResponse of [
+      { ok: true, exit_code: 0, status: 0 },
+      { status: 'ok', metadata: { exit_code: 0 } },
+      JSON.stringify({ ok: true, status: 'ok', metadata: { exit_code: 0 } }),
+      'Process exited with code 0\nSuccess',
+    ]) {
+      const okPatch = runScript(POST_TOOL_TRACKER, {
         cwd: fixture.linkedWt,
-        tool_name: 'apply_patch',
-        tool_input: { command: '*** Update File: assets/scripts/Demo.ts\n+const x = 1;' },
-        tool_response: { ok: true, exit_code: 0, status: 0 },
-      },
-    });
-    assert.equal(okPatch.status, 0, okPatch.stderr);
-    assert.match(JSON.parse(okPatch.stdout).systemMessage, /\[tscheck 提醒\]/);
+        homeDir: fixture.homeDir,
+        stateDir: fixture.stateDir,
+        cfStateDir: fixture.cfStateDir,
+        payload: {
+          session_id: 's-fallback',
+          cwd: fixture.linkedWt,
+          tool_name: 'apply_patch',
+          tool_input: { command: '*** Update File: assets/scripts/Demo.ts\n+const x = 1;' },
+          tool_response: okResponse,
+        },
+      });
+      assert.equal(okPatch.status, 0, okPatch.stderr);
+      assert.match(JSON.parse(okPatch.stdout).systemMessage, /\[tscheck 提醒\]/);
+    }
   } finally {
     rmSync(fixture.root, { recursive: true, force: true });
   }
+});
+
+test('isFailedToolResponse 进程内校验 NaN 容错与嵌套对象语义', async () => {
+  const { isFailedToolResponse } = await import('./lib/hook-utils.mjs');
+  assert.equal(
+    isFailedToolResponse({ tool_response: { exit_code: Number.NaN, status: 'ok', error: '' } }),
+    false,
+  );
+  assert.equal(
+    isFailedToolResponse({ tool_response: { exitCode: Number.POSITIVE_INFINITY, error: {} } }),
+    false,
+  );
+  assert.equal(isFailedToolResponse({ error: { reason: 'boom' } }), true);
+  assert.equal(isFailedToolResponse({ tool_response: { metadata: { exit_code: 1 } } }), true);
+  assert.equal(isFailedToolResponse({ tool_response: '{"result":{"status":"failed"}}' }), true);
+  assert.equal(isFailedToolResponse({ tool_response: '{"result":{"status":"ok","exit_code":0}}' }), false);
 });

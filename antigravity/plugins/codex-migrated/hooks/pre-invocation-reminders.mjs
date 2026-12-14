@@ -11,6 +11,7 @@ import {
   getGitInfo,
   isDirectExecution,
   normalizeFsPath,
+  readConversationState,
   readStdinJson,
   resolveCandidateCwds,
   sha256,
@@ -99,35 +100,28 @@ function buildDocReviewText(docReview) {
   return lines.join('\n');
 }
 
-function collectPreInvocationMessages(input, state) {
-  const messages = [];
-  sanitizeRecordedUserPrompts(state);
+// 在锁外完成耗时只读探测（git、transcript 和约束文件读取），缩窄持锁临界区
+function precomputePreInvocationData(input, prefetchedState) {
+  const draftState =
+    prefetchedState?.compactionGuard && typeof prefetchedState.compactionGuard === 'object'
+      ? { compactionGuard: { ...prefetchedState.compactionGuard } }
+      : {};
+  const compaction = evaluateCompactionGuard(input, draftState);
+  const compactionDraft = {
+    message: compaction.message,
+    dirty: compaction.dirty,
+    nextGuard: draftState.compactionGuard ?? null,
+  };
 
-  // 0. 压缩感知与防失忆重要指令重注（每次新 CHECKPOINT 仅注入 1 次）
-  const compaction = evaluateCompactionGuard(input, state);
-  if (compaction.message) messages.push(compaction.message);
-
-  // 1. Superpowers 技能分流提醒与高信号会话约束持久化提醒（按 conversationId + hash(lastUserInput) 去重）
   const lastUserInput = typeof input.lastUserInput === 'string' ? input.lastUserInput : '';
   const trimmedPrompt = lastUserInput.trim();
-  if (trimmedPrompt) {
-    const promptHash = sha256(trimmedPrompt);
-    if (state.lastSuperpowersPromptHash !== promptHash) {
-      state.lastSuperpowersPromptHash = promptHash;
-      const spReminder = buildSuperpowersReminder(trimmedPrompt);
-      if (spReminder) messages.push(spReminder);
-    }
-    if (state.lastConstraintReminderPromptHash !== promptHash) {
-      state.lastConstraintReminderPromptHash = promptHash;
-      const constraintReminder = buildConstraintPersistReminder(
-        trimmedPrompt,
-        input.artifactDirectoryPath,
-      );
-      if (constraintReminder) messages.push(constraintReminder);
-    }
-  }
+  const promptHash = trimmedPrompt ? sha256(trimmedPrompt) : '';
+  const spReminder = trimmedPrompt ? buildSuperpowersReminder(trimmedPrompt) : '';
+  const constraintReminder = trimmedPrompt
+    ? buildConstraintPersistReminder(trimmedPrompt, input.artifactDirectoryPath)
+    : '';
 
-  // 2. 通用本地 AGENTS 提醒（项目已有 .agents/hooks.json 时由项目原生钩子负责，全局跳过避免重复）
+  let agentsCandidate = null;
   const candidateCwds = resolveCandidateCwds(input);
   for (const dir of candidateCwds) {
     const gitInfo = getGitInfo(dir);
@@ -136,14 +130,80 @@ function collectPreInvocationMessages(input, state) {
     }
     if (gitInfo.isCreatorFramework || gitInfo.hasLocalAgents) {
       const repoKey = gitInfo.worktreeRoot || normalizeFsPath(dir);
-      const remindedRoots = Array.isArray(state.remindedAgentRoots)
-        ? state.remindedAgentRoots
-        : [];
-      if (repoKey && !remindedRoots.includes(repoKey)) {
-        state.remindedAgentRoots = [...remindedRoots, repoKey];
-        messages.push(buildAgentsReminderText(gitInfo));
+      if (repoKey) {
+        agentsCandidate = {
+          repoKey,
+          text: buildAgentsReminderText(gitInfo),
+        };
       }
       break;
+    }
+  }
+
+  return {
+    compactionDraft,
+    promptHash,
+    spReminder,
+    constraintReminder,
+    agentsCandidate,
+  };
+}
+
+// 锁内仅做纯内存去重与状态合并，不运行子进程或大文件扫描
+function mergePreInvocationState(state, precomputed) {
+  const messages = [];
+  sanitizeRecordedUserPrompts(state);
+
+  // 0. 压缩感知与防失忆重要指令重注（按最新状态二次核对，避免并发重复注入）
+  const { compactionDraft } = precomputed;
+  if (compactionDraft.nextGuard) {
+    const currentGuard =
+      state.compactionGuard && typeof state.compactionGuard === 'object' ? state.compactionGuard : null;
+    const sameTranscript = Boolean(
+      currentGuard?.transcriptPath && currentGuard.transcriptPath === compactionDraft.nextGuard.transcriptPath,
+    );
+    const currentInjected = Number.isInteger(currentGuard?.lastInjectedCheckpointCount)
+      ? currentGuard.lastInjectedCheckpointCount
+      : 0;
+    const nextInjected = Number.isInteger(compactionDraft.nextGuard.lastInjectedCheckpointCount)
+      ? compactionDraft.nextGuard.lastInjectedCheckpointCount
+      : 0;
+    const alreadyInjected = sameTranscript && nextInjected > 0 && currentInjected >= nextInjected;
+
+    if (!alreadyInjected) {
+      if (compactionDraft.message) {
+        messages.push(compactionDraft.message);
+        state.compactionGuard = compactionDraft.nextGuard;
+      } else if (
+        compactionDraft.dirty &&
+        (!sameTranscript || (currentGuard?.lastSize ?? -1) <= (compactionDraft.nextGuard.lastSize ?? 0))
+      ) {
+        state.compactionGuard = {
+          ...compactionDraft.nextGuard,
+          lastInjectedCheckpointCount: Math.max(currentInjected, nextInjected),
+        };
+      }
+    }
+  }
+
+  // 1. Superpowers 技能分流提醒与高信号会话约束持久化提醒（按 conversationId + promptHash 去重）
+  if (precomputed.promptHash) {
+    if (state.lastSuperpowersPromptHash !== precomputed.promptHash) {
+      state.lastSuperpowersPromptHash = precomputed.promptHash;
+      if (precomputed.spReminder) messages.push(precomputed.spReminder);
+    }
+    if (state.lastConstraintReminderPromptHash !== precomputed.promptHash) {
+      state.lastConstraintReminderPromptHash = precomputed.promptHash;
+      if (precomputed.constraintReminder) messages.push(precomputed.constraintReminder);
+    }
+  }
+
+  // 2. 通用本地 AGENTS 提醒去重
+  if (precomputed.agentsCandidate) {
+    const remindedRoots = Array.isArray(state.remindedAgentRoots) ? state.remindedAgentRoots : [];
+    if (!remindedRoots.includes(precomputed.agentsCandidate.repoKey)) {
+      state.remindedAgentRoots = [...remindedRoots, precomputed.agentsCandidate.repoKey];
+      messages.push(precomputed.agentsCandidate.text);
     }
   }
 
@@ -165,20 +225,28 @@ function collectPreInvocationMessages(input, state) {
   return messages;
 }
 
-export function handlePreInvocation(input) {
+export function handlePreInvocation(input, options = {}) {
   if (!input || typeof input !== 'object') return {};
 
   const conversationId = getConversationId(input);
+  const prefetchedState = readConversationState(conversationId);
+  const precomputed = precomputePreInvocationData(input, prefetchedState);
+
   let computedMessages;
-  const lockedMessages = updateConversationState(conversationId, (state) => {
-    computedMessages = collectPreInvocationMessages(input, state);
-    return computedMessages;
-  });
+  const lockedMessages = updateConversationState(
+    conversationId,
+    (state) => {
+      computedMessages = mergePreInvocationState(state, precomputed);
+      return computedMessages;
+    },
+    options.lockOptions,
+  );
 
   let messages = lockedMessages ?? computedMessages;
   if (!messages) {
-    // 锁竞争未进入回调时，退化为只读计算无副作用提醒
-    messages = collectPreInvocationMessages(input, {});
+    // 锁竞争未进入回调时，读取磁盘已有状态副本只读去重，绝不拿空状态重放历史提醒
+    const fallbackState = readConversationState(conversationId);
+    messages = mergePreInvocationState(fallbackState, precomputed);
   }
 
   if (messages.length === 0) return {};

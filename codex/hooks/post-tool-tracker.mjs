@@ -1,28 +1,13 @@
 #!/usr/bin/env node
 import { isDirectExecution } from './creatorframework-root.mjs';
-import { extractPatchText, extractToolCommand, extractToolName } from './lib/hook-utils.mjs';
+import {
+  extractPatchText,
+  extractToolCommand,
+  extractToolName,
+  isFailedToolResponse,
+} from './lib/hook-utils.mjs';
 import { checkIndependently, combineNotices, delegateProjectEvent, runCommandHook } from './lib/creatorframework-delegate.mjs';
 import { handleDocumentReviewPostTool } from './superpowers-document-review-reminder.mjs';
-
-function isFailedToolResponse(input) {
-  if (input?.error) return true;
-  const response = input?.tool_response;
-  if (!response || typeof response !== 'object') return false;
-  if (
-    response.isError === true ||
-    response.is_error === true ||
-    response.ok === false ||
-    response.success === false
-  ) {
-    return true;
-  }
-  for (const key of ['exit_code', 'exitCode', 'status']) {
-    if (typeof response[key] === 'number' && response[key] !== 0) {
-      return true;
-    }
-  }
-  return false;
-}
 
 export function hasTypeScriptEdit(input) {
   return /^\*\*\* (?:(?:Add|Update|Delete) File|Move to):[ \t]*[^\r\n]+\.tsx?[ \t]*\r?$/im.test(extractPatchText(input));

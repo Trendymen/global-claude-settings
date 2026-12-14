@@ -7,7 +7,10 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 import { writeSessionState } from './lib/hook-utils.mjs';
-import { handleNoChromeBringToFront } from './no-chrome-bring-to-front.mjs';
+import {
+  handleNoChromeBringToFront,
+  userExplicitlyAllowsForeground,
+} from './no-chrome-bring-to-front.mjs';
 import { handleSessionContextGuard } from './session-context-guard.mjs';
 
 const HOOK_SCRIPT = path.join(
@@ -197,7 +200,9 @@ test('仅本轮明确肯定请求可切前台，引用、问题、否定与撤�
       '请将浏览器调到前台',
       '请将当前页面显示到前台',
       '请打开网页并切到前台',
+      '请把页面切到前台，帮我检查取消按钮样式',
       'Please bring this tab to the front',
+      'Please bring Chrome to the front',
     ]) {
       handleSessionContextGuard({ session_id: sessionId, turn_id: 'current', prompt });
       assert.equal(handleNoChromeBringToFront(toolInput), null, prompt);
@@ -209,6 +214,7 @@ test('仅本轮明确肯定请求可切前台，引用、问题、否定与撤�
       '配置里写了 bringToFront: true，检查代码',
       '请把规则中的切到前台改为后台',
       '规则引用：“请把页面切到前台”',
+      '```txt\n请把页面切到前台\n未闭合代码块示例',
       '把页面切到前台吗？',
       '切到前台好不好',
       '能否把页面切到前台',
@@ -231,11 +237,20 @@ test('仅本轮明确肯定请求可切前台，引用、问题、否定与撤�
       '请检查把页面切到前台的实现',
       'Please do not bring the browser to the front',
       '请把页面切到前台，算了，取消这个请求',
+      '请把页面切到前台，还是不用了',
+      '取消切到前台',
       '只是查看页面',
     ]) {
       handleSessionContextGuard({ session_id: sessionId, turn_id: 'current', prompt });
       assert.equal(handleNoChromeBringToFront(toolInput)?.hookSpecificOutput?.updatedInput?.bringToFront, false, prompt);
     }
+
+    // 重复失配后缀必须保持线性耗时，不得触发指数级回溯
+    const adversarial = `切到前台${'给我看一下'.repeat(40)}x`;
+    const t0 = performance.now();
+    assert.equal(userExplicitlyAllowsForeground(adversarial), false);
+    const elapsedMs = performance.now() - t0;
+    assert.ok(elapsedMs < 50, `预期线性耗时 <50ms，实际 ${elapsedMs.toFixed(2)}ms`);
     writeSessionState(sessionId, { lastUserInput: '请把页面切到前台' });
     assert.equal(handleNoChromeBringToFront(toolInput)?.hookSpecificOutput?.updatedInput?.bringToFront, false);
     assert.equal(handleNoChromeBringToFront({ ...toolInput, session_id: '', lastUserInput: '请把页面切到前台' })?.hookSpecificOutput?.updatedInput?.bringToFront, false);

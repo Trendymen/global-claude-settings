@@ -455,11 +455,17 @@ test('敏感内容过滤、高信号指令筛选、sanitizeRecordedUserPrompts �
   const sensitiveSamples = [
     `OPENAI_API_KEY=${secretToken}`,
     `access_token: ${secretToken}`,
+    `API_KEY: xyz_987654`,
+    `password: MySecret123`,
+    `token=abc123def456`,
+    `密码：secret123`,
     `密码：MyPass123456`,
     `Authorization: Bearer abcdef1234567890`,
     `sk-proj-1234567890abcdef`,
     `ghp_1234567890abcdef`,
     `github_pat_1234567890abcdef`,
+    `AIzaSyA1234567890abcdef12345`,
+    `AKIAIOSFODNN7EXAMPLE`,
     `eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signature123456`,
     '-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA\n-----END RSA PRIVATE KEY-----',
     '联系邮箱 dev.tester@example.com',
@@ -469,6 +475,38 @@ test('敏感内容过滤、高信号指令筛选、sanitizeRecordedUserPrompts �
     assert.equal(containsSensitiveContent(sample), true, `应识别敏感内容: ${sample}`);
     assert.equal(selectImportantUserPrompt(`本会话禁止修改代码，${sample}`), '', `敏感输入不应保留: ${sample}`);
   }
+
+  // 开发术语讨论绝不能被误杀
+  const devTermConstraints = [
+    '本会话禁止修改 token refresh 逻辑',
+    '本会话不要动 cookie parser 模块',
+    'Allow unit tests for token refresh module',
+    '本会话禁止改动 password validation 单测',
+    '协议 token: REVIEW_MODE 不要改',
+  ];
+  for (const safeText of devTermConstraints) {
+    assert.equal(containsSensitiveContent(safeText), false, `不应误杀开发术语: ${safeText}`);
+    assert.ok(selectImportantUserPrompt(safeText).length > 0, `应保留开发术语约束: ${safeText}`);
+  }
+
+  // 抗回溯性能：长重复前缀必须线性耗时，不得退化为 O(N^2)
+  const longPrefix = `${'a-'.repeat(6000)}x`;
+  const t0 = performance.now();
+  assert.equal(containsSensitiveContent(longPrefix), false);
+  const elapsedMs = performance.now() - t0;
+  assert.ok(elapsedMs < 50, `预期线性耗时 <50ms，实际 ${elapsedMs.toFixed(2)}ms`);
+
+  // 逗号混合授权追问：仅保留高信号授权/约束子句，提案问句与假设问句仍排除
+  assert.equal(
+    selectImportantUserPrompt('本次任务放行单测，顺便说说为什么默认禁止单测'),
+    '本次任务放行单测',
+  );
+  assert.equal(
+    selectImportantUserPrompt('本次任务许可全面自动化测试，另外这个改动会影响主仓吗？'),
+    '本次任务许可全面自动化测试',
+  );
+  assert.equal(selectImportantUserPrompt('本次任务放行单测，好吗？'), '');
+  assert.equal(selectImportantUserPrompt('如果本次任务放行单测，会不会影响默认规则？'), '');
 
   assert.equal(containsSensitiveContent('本会话放行单测，不要修改业务仓库'), false);
   assert.equal(selectImportantUserPrompt('帮我看看今天天气怎么样'), '');
@@ -493,7 +531,7 @@ test('敏感内容过滤、高信号指令筛选、sanitizeRecordedUserPrompts �
   assert.equal(legacyState.userPrompts[1].text, undefined);
   assert.equal(legacyState.userPrompts[2].text, '本会话放行单测，不修改业务仓库');
 
-  // transcript 提取与 session_constraints.md 均过滤敏感信息，且明确边界优先于强纠偏
+  // transcript 提取与 session_constraints.md 均过滤敏感信息（含跨空行与连续标签），且明确边界优先于强纠偏
   const tmp = mkdtempSync(path.join(tmpdir(), 'hook-cg-sensitive-'));
   try {
     const transcriptPath = path.join(tmp, 'sensitive.jsonl');
@@ -518,7 +556,11 @@ test('敏感内容过滤、高信号指令筛选、sanitizeRecordedUserPrompts �
         '- 本会话放行单测',
         `- Cookie: ${secretToken}`,
         '密码:',
-        'next-line-secret-value',
+        '',
+        'MyActualSecretAfterBlankLine',
+        'API_KEY:',
+        '密码:',
+        'MyActualSecretAfterChainedLabels',
         '-----BEGIN PRIVATE KEY-----',
         'PRIVATE_KEY_BODY_LINE',
         '-----END PRIVATE KEY-----',
@@ -531,7 +573,10 @@ test('敏感内容过滤、高信号指令筛选、sanitizeRecordedUserPrompts �
     assert.match(constraints.content, /本会话放行单测/);
     assert.match(constraints.content, /禁止修改业务仓库/);
     assert.doesNotMatch(constraints.content, new RegExp(secretToken));
-    assert.doesNotMatch(constraints.content, /next-line-secret-value|PRIVATE_KEY_BODY_LINE/);
+    assert.doesNotMatch(
+      constraints.content,
+      /MyActualSecretAfterBlankLine|MyActualSecretAfterChainedLabels|PRIVATE_KEY_BODY_LINE/,
+    );
 
     const state = {};
     const res = evaluateCompactionGuard({ transcriptPath, artifactDirectoryPath: artifactDir }, state);
