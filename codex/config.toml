@@ -270,15 +270,12 @@ status_line = ["model-with-reasoning", "current-dir", "git-branch", "context-rem
 hide_rate_limit_model_nudge = true
 
 [mcp_servers.chrome-devtools]
-type = "stdio"
 command = "npx"
 args = ["-y", "chrome-devtools-mcp@latest", "--autoConnect", "--no-usage-statistics"]
 
 [mcp_servers.playwright]
-type = "stdio"
 command = "npx"
 args = ["@playwright/mcp@latest"]
 
 [mcp_servers.ben-cocos-mcp]
-type = "http"
 url = "http://127.0.0.1:3334/mcp"
