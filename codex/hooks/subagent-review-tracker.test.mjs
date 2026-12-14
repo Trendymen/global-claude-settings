@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
-import { readSessionState } from './lib/hook-utils.mjs';
+import { readSessionState, writeSessionState } from './lib/hook-utils.mjs';
 import { handleDocumentReviewPostTool } from './superpowers-document-review-reminder.mjs';
 import { handleSubagentStart, handleSubagentStop } from './subagent-review-tracker.mjs';
 
@@ -226,5 +226,79 @@ test('CLI 按 hook_event_name 分发启动与结束事件', () => {
     assert.equal(result.status, 0, result.stderr);
     assert.equal(result.stdout, '');
     assert.equal(readSessionState('session').pendingStopDocReview, null);
+  });
+});
+
+test('跨平台路径规范化：Windows 正斜杠/大小写/8.3 短路径与 POSIX 符号链接均可准确匹配，无盘符相对路径仍拒绝', () => {
+  fixture((root) => {
+    const winCanonical = 'C:\\Work\\runneradmin\\Temp\\repo\\docs\\superpowers\\specs\\Demo.md';
+    const doc = {
+      mode: 'SPEC_DOCUMENT',
+      scope: `doc-${'a'.repeat(32)}`,
+      path: winCanonical,
+      sha256: 'b'.repeat(64),
+      revision: 'c'.repeat(32),
+    };
+    const fakeWinRealpath = (target) =>
+      target.replace(/RUNNER~1/i, 'runneradmin').replace(/^[a-z]:/, (drive) => drive.toUpperCase());
+    const winOptions = {
+      platform: 'win32',
+      realpath: fakeWinRealpath,
+      readHash: (docPath) => (docPath === winCanonical ? doc.sha256 : null),
+    };
+
+    const seedWinState = () => {
+      writeSessionState('session', { pendingStopDocReview: { documents: [doc] } });
+      start('win-reviewer');
+    };
+
+    // 1. Windows 无盘符路径与相对路径必须拒绝
+    seedWinState();
+    for (const badPath of ['/docs/superpowers/specs/Demo.md', 'docs/superpowers/specs/Demo.md', 'C:docs\\Demo.md']) {
+      handleSubagentStop(
+        {
+          hook_event_name: 'SubagentStop',
+          session_id: 'session',
+          agent_id: 'win-reviewer',
+          agent_type: 'reviewer',
+          last_assistant_message: report([{ ...doc, path: badPath }]),
+        },
+        winOptions,
+      );
+    }
+    assert.deepEqual(readSessionState('session').pendingStopDocReview.documents, [doc]);
+
+    // 2. Windows 正斜杠、小写盘符与路径大小写、8.3 短路径均正常核销
+    for (const variantPath of [
+      'C:/Work/runneradmin/Temp/repo/docs/superpowers/specs/Demo.md',
+      'c:\\work\\runneradmin\\temp\\repo\\docs\\superpowers\\specs\\demo.md',
+      'c:/Work/RUNNER~1/Temp/repo/docs/superpowers/specs/Demo.md',
+    ]) {
+      seedWinState();
+      handleSubagentStop(
+        {
+          hook_event_name: 'SubagentStop',
+          session_id: 'session',
+          agent_id: 'win-reviewer',
+          agent_type: 'reviewer',
+          last_assistant_message: report([{ ...doc, path: variantPath }]),
+        },
+        winOptions,
+      );
+      assert.equal(readSessionState('session').pendingStopDocReview, null, `预期匹配 Windows 路径变体: ${variantPath}`);
+    }
+
+    // 3. POSIX 符号链接路径应解析回规范真实路径并正常核销
+    if (process.platform !== 'win32') {
+      const repoDir = path.join(root, 'real-repo');
+      const linkDir = path.join(root, 'link-repo');
+      const posixDoc = register(repoDir, 'docs/superpowers/specs/link.md', 'linked');
+      symlinkSync(repoDir, linkDir);
+      start('posix-reviewer');
+      const symlinkReportPath = path.join(linkDir, 'docs/superpowers/specs/link.md');
+      assert.notEqual(symlinkReportPath, posixDoc.path);
+      stop(report([{ ...posixDoc, path: symlinkReportPath }]), 'posix-reviewer');
+      assert.equal(readSessionState('session').pendingStopDocReview, null);
+    }
   });
 });

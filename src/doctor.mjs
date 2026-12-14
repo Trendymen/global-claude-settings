@@ -7,6 +7,7 @@ import path from 'node:path';
 import { findMissingExternalSkills } from './external-skills.mjs';
 import { evaluateLegacySymlinks } from './install-core.mjs';
 import { SHARED_SKILLS } from './targets/shared.mjs';
+import { parseTomlBlocks } from './toml-merge.mjs';
 
 const PLACEHOLDER_RE = /\{\{(?:HOME|CODEX_HOME|NODE_BIN|BUN_BIN)\}\}/;
 const DEFAULT_WORKER_HOST = '127.0.0.1';
@@ -120,7 +121,7 @@ export function probeTcpPort({ host, port, timeoutMs = DEFAULT_WORKER_TIMEOUT_MS
   });
 }
 
-function safeReadJsonFile(fsImpl, filePath) {
+function safeReadTextFile(fsImpl, filePath) {
   let lstat;
   try {
     lstat = fsImpl.lstatSync(filePath);
@@ -147,9 +148,16 @@ function safeReadJsonFile(fsImpl, filePath) {
     return { status: 'error', error: `读取失败 (${err?.code || 'IO_ERROR'})` };
   }
 
+  return { status: 'ok', raw, mtimeMs: lstat.mtimeMs };
+}
+
+function safeReadJsonFile(fsImpl, filePath) {
+  const textRead = safeReadTextFile(fsImpl, filePath);
+  if (textRead.status !== 'ok') return textRead;
+
   let parsed;
   try {
-    parsed = JSON.parse(raw);
+    parsed = JSON.parse(textRead.raw);
   } catch {
     return { status: 'error', error: 'JSON 语法损坏' };
   }
@@ -158,7 +166,121 @@ function safeReadJsonFile(fsImpl, filePath) {
     return { status: 'error', error: 'JSON 顶层必须是对象' };
   }
 
-  return { status: 'ok', raw, data: parsed, mtimeMs: lstat.mtimeMs };
+  return { status: 'ok', raw: textRead.raw, data: parsed, mtimeMs: textRead.mtimeMs };
+}
+
+function readTomlSingleLineString(line, startIdx) {
+  const quote = line[startIdx];
+  if (quote === "'") {
+    const endIdx = line.indexOf("'", startIdx + 1);
+    if (endIdx === -1) return { value: null, nextIdx: line.length };
+    return { value: line.slice(startIdx + 1, endIdx), nextIdx: endIdx + 1 };
+  }
+  let idx = startIdx + 1;
+  while (idx < line.length) {
+    if (line[idx] === '\\') {
+      idx += 2;
+      continue;
+    }
+    if (line[idx] === '"') {
+      const rawLiteral = line.slice(startIdx, idx + 1);
+      try {
+        return { value: JSON.parse(rawLiteral), nextIdx: idx + 1 };
+      } catch {
+        return { value: line.slice(startIdx + 1, idx), nextIdx: idx + 1 };
+      }
+    }
+    idx += 1;
+  }
+  return { value: null, nextIdx: line.length };
+}
+
+function scanCodexHookLines(lines, { topLevelOnly = false } = {}) {
+  const hookCommands = [];
+  let deprecatedTimeoutCount = 0;
+  let multilineQuote = null;
+  const timeoutRe = topLevelOnly
+    ? /(?:^|[{,]\s*)hooks(?:\.[A-Za-z0-9_-]+)*\.timeoutSec\s*=/g
+    : /(?:^|[{,]\s*)(?:[A-Za-z0-9_.-]+\.)?timeoutSec\s*=/g;
+
+  for (const line of lines) {
+    let idx = 0;
+    let codeBuf = '';
+
+    while (idx < line.length) {
+      if (multilineQuote === '"""') {
+        if (line[idx] === '\\') {
+          idx += 2;
+          continue;
+        }
+        if (line.startsWith('"""', idx)) {
+          multilineQuote = null;
+          idx += 3;
+          continue;
+        }
+        idx += 1;
+        continue;
+      }
+      if (multilineQuote === "'''") {
+        if (line.startsWith("'''", idx)) {
+          multilineQuote = null;
+          idx += 3;
+          continue;
+        }
+        idx += 1;
+        continue;
+      }
+
+      const ch = line[idx];
+      if (ch === '#') break;
+      if (line.startsWith('"""', idx)) {
+        multilineQuote = '"""';
+        codeBuf += ' ';
+        idx += 3;
+        continue;
+      }
+      if (line.startsWith("'''", idx)) {
+        multilineQuote = "'''";
+        codeBuf += ' ';
+        idx += 3;
+        continue;
+      }
+      if (ch === '"' || ch === "'") {
+        const isHookCommand = !topLevelOnly && /(?:^|[{,]\s*)(?:[A-Za-z0-9_.-]+\.)?command\s*=\s*$/.test(codeBuf);
+        const parsedStr = readTomlSingleLineString(line, idx);
+        if (isHookCommand && typeof parsedStr.value === 'string') {
+          hookCommands.push(parsedStr.value);
+        }
+        codeBuf += ' ';
+        idx = parsedStr.nextIdx;
+        continue;
+      }
+
+      codeBuf += ch;
+      idx += 1;
+    }
+
+    const hits = codeBuf.match(timeoutRe);
+    if (hits) deprecatedTimeoutCount += hits.length;
+  }
+
+  return { hookCommands, deprecatedTimeoutCount };
+}
+
+function inspectCodexHookToml(parsedToml) {
+  const hookCommands = [];
+  let deprecatedTimeoutCount = scanCodexHookLines(parsedToml.headerLines ?? [], {
+    topLevelOnly: true,
+  }).deprecatedTimeoutCount;
+
+  for (const block of parsedToml.blocks ?? []) {
+    if (block.name !== 'hooks' && !block.name.startsWith('hooks.')) continue;
+    const result = scanCodexHookLines(block.lines ?? []);
+    hookCommands.push(...result.hookCommands);
+    deprecatedTimeoutCount += result.deprecatedTimeoutCount;
+  }
+
+  return { hookCommands, deprecatedTimeoutCount };
 }
 
 function extractClaudeMemHookCommands(hooksObj) {
@@ -362,7 +484,8 @@ export async function runDoctor({
   if (includeCodex) {
     const codexConfigPath = pathApi.join(codexHome, 'config.toml');
     const codexAgentsPath = pathApi.join(codexHome, 'AGENTS.md');
-    if (!fs.existsSync(codexConfigPath)) {
+    const configRead = safeReadTextFile(fs, codexConfigPath);
+    if (configRead.status === 'missing') {
       addCheck(
         'codex:config',
         'codex',
@@ -370,39 +493,88 @@ export async function runDoctor({
         `未找到 ${codexConfigPath}（尚未执行 Codex 恢复）`,
         '运行 npm run restore:codex 恢复 Codex 配置。',
       );
+    } else if (configRead.status === 'error') {
+      addCheck(
+        'codex:config',
+        'codex',
+        'error',
+        `~/.codex/config.toml 读取失败: ${configRead.error}`,
+        '请检查文件权限、目录占位或符号链接后重新运行 npm run restore:codex。',
+      );
     } else {
-      const configRaw = fs.readFileSync(codexConfigPath, 'utf8');
-      const agentsRaw = fs.existsSync(codexAgentsPath) ? fs.readFileSync(codexAgentsPath, 'utf8') : '';
-      if (PLACEHOLDER_RE.test(configRaw) || PLACEHOLDER_RE.test(agentsRaw)) {
+      const agentsRead = safeReadTextFile(fs, codexAgentsPath);
+      if (agentsRead.status === 'error') {
         addCheck(
-          'codex:placeholders',
+          'codex:agents',
           'codex',
           'error',
-          '~/.codex/config.toml 或 AGENTS.md 存在未渲染的占位符（{{CODEX_HOME}} / {{HOME}}）',
-          '请重新运行 npm run restore:codex 重新渲染。',
+          `~/.codex/AGENTS.md 读取失败: ${agentsRead.error}`,
+          '请检查文件权限、目录占位或符号链接后重新运行 npm run restore:codex。',
         );
-      } else {
-        const missingHooks = [];
-        let hookRefCount = 0;
-        for (const match of configRaw.matchAll(/^\s*command\s*=\s*(['"])(.*?)\1/gm)) {
-          const tokens = splitCommandTokens(match[2]);
-          if (tokens.length >= 2 && /(?:^|[\\/])node(?:\.exe)?$/i.test(tokens[0])) {
-            hookRefCount += 1;
-            if (!fs.existsSync(tokens[1])) {
-              missingHooks.push(tokens[1]);
-            }
-          }
-        }
-        if (missingHooks.length > 0) {
+      }
+
+      let parsedToml = null;
+      try {
+        parsedToml = parseTomlBlocks(configRead.raw, codexConfigPath);
+      } catch (err) {
+        addCheck(
+          'codex:config',
+          'codex',
+          'error',
+          `~/.codex/config.toml TOML 语法错误: ${err?.message || '解析失败'}`,
+          '请修复 TOML 语法后重新运行 npm run restore:codex。',
+        );
+      }
+
+      if (parsedToml) {
+        const agentsRaw = agentsRead.status === 'ok' ? agentsRead.raw : '';
+        if (PLACEHOLDER_RE.test(configRead.raw) || PLACEHOLDER_RE.test(agentsRaw)) {
           addCheck(
-            'codex:hooks',
+            'codex:placeholders',
             'codex',
             'error',
-            `config.toml 引用的 ${missingHooks.length} 个 Codex hook 脚本不存在: ${missingHooks.join(', ')}`,
-            '请重新运行 npm run restore:codex 恢复 ~/.codex/hooks/。',
+            '~/.codex/config.toml 或 AGENTS.md 存在未渲染的占位符（{{CODEX_HOME}} / {{HOME}}）',
+            '请重新运行 npm run restore:codex 重新渲染。',
           );
         } else {
-          addCheck('codex:hooks', 'codex', 'ok', `Codex config.toml 与 ${hookRefCount} 个已注册 hook 脚本均存在且无残留占位符`);
+          const { hookCommands, deprecatedTimeoutCount } = inspectCodexHookToml(parsedToml);
+          if (deprecatedTimeoutCount > 0) {
+            addCheck(
+              'codex:hooks-timeout',
+              'codex',
+              'error',
+              `Codex config.toml 的 hooks 段使用了无效键名 timeoutSec（共 ${deprecatedTimeoutCount} 处），请改用 timeout`,
+              '请将 hooks 段中的 timeoutSec 改为 timeout，或重新运行 npm run restore:codex。',
+            );
+          }
+
+          const missingHooks = [];
+          let hookRefCount = 0;
+          for (const cmd of hookCommands) {
+            const tokens = splitCommandTokens(cmd);
+            if (tokens.length >= 2 && /(?:^|[\\/])node(?:\.exe)?$/i.test(tokens[0])) {
+              hookRefCount += 1;
+              if (!fs.existsSync(tokens[1])) {
+                missingHooks.push(tokens[1]);
+              }
+            }
+          }
+          if (missingHooks.length > 0) {
+            addCheck(
+              'codex:hooks',
+              'codex',
+              'error',
+              `config.toml 引用的 ${missingHooks.length} 个 Codex hook 脚本不存在: ${missingHooks.join(', ')}`,
+              '请重新运行 npm run restore:codex 恢复 ~/.codex/hooks/。',
+            );
+          } else {
+            addCheck(
+              'codex:hooks',
+              'codex',
+              'ok',
+              `Codex config.toml 语法有效，${hookRefCount} 个已注册 hook 脚本均存在且无残留占位符`,
+            );
+          }
         }
       }
     }

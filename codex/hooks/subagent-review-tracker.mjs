@@ -5,6 +5,7 @@ import path from 'node:path';
 
 import { isDirectExecution } from './creatorframework-root.mjs';
 import { getSessionId, readStdinJson, updateSessionState } from './lib/hook-utils.mjs';
+import { absolutePath, sameCanonicalPath } from './superpowers-document-review-reminder.mjs';
 
 function identity(input) {
   if (!input || typeof input !== 'object' || Array.isArray(input)) return null;
@@ -14,8 +15,17 @@ function identity(input) {
   return { sessionId: getSessionId(input), agentId: input.agent_id.trim() };
 }
 
-function parseReport(message) {
+function isAbsoluteDocumentPath(filePath, platform = process.platform) {
+  if (typeof filePath !== 'string' || !filePath) return false;
+  if (platform === 'win32') {
+    return /^(?:[A-Za-z]:[\\/]|(?:\\\\|\/\/)[^\\/]+[\\/][^\\/]+)/.test(filePath);
+  }
+  return path.posix.isAbsolute(filePath);
+}
+
+function parseReport(message, options = {}) {
   if (typeof message !== 'string') return null;
+  const platform = options.platform ?? process.platform;
   const lines = message.trim().split(/\r?\n/);
   const first = /^## Verdict: (Approved|Issues Found)$/.exec(lines[0]);
   const last = /^## 审查结果: (Approved|Issues Found)$/.exec(lines.at(-1));
@@ -28,10 +38,13 @@ function parseReport(message) {
       if (!item || typeof item !== 'object' || Array.isArray(item)) return null;
       if (!['SPEC_DOCUMENT', 'PLAN_DOCUMENT'].includes(item.mode)) return null;
       if (typeof item.scope !== 'string' || !/^doc-[a-f0-9]{32}$/.test(item.scope)) return null;
-      if (typeof item.path !== 'string' || !path.isAbsolute(item.path)) return null;
+      if (!isAbsoluteDocumentPath(item.path, platform)) return null;
       if (typeof item.sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(item.sha256)) return null;
       if (typeof item.revision !== 'string' || !/^[a-f0-9]{32}$/.test(item.revision)) return null;
-      documents.push(item);
+      documents.push({
+        ...item,
+        path: absolutePath(item.path, undefined, { platform, realpath: options.realpath }),
+      });
     } catch {
       return null;
     }
@@ -41,9 +54,12 @@ function parseReport(message) {
   return { verdict: first[1], documents };
 }
 
-function sameDocument(left, right) {
-  return left.path === right.path && left.mode === right.mode &&
-    left.scope === right.scope && left.sha256 === right.sha256 && left.revision === right.revision;
+function sameDocument(left, right, platform = process.platform) {
+  return sameCanonicalPath(left.path, right.path, platform) &&
+    left.mode === right.mode &&
+    left.scope === right.scope &&
+    left.sha256 === right.sha256 &&
+    left.revision === right.revision;
 }
 
 function currentHash(documentPath) {
@@ -80,10 +96,15 @@ export function handleSubagentStart(input) {
 }
 
 /** 核对 reviewer 的最终报告并更新待审文档。 */
-export function handleSubagentStop(input) {
+export function handleSubagentStop(input, options = {}) {
   const info = identity(input);
   if (!info) return null;
-  const report = parseReport(input?.last_assistant_message);
+  const platform = options.platform ?? process.platform;
+  const readHash = typeof options.readHash === 'function' ? options.readHash : currentHash;
+  const report = parseReport(input?.last_assistant_message, {
+    platform,
+    realpath: options.realpath,
+  });
   const firstLine = typeof input.last_assistant_message === 'string'
     ? input.last_assistant_message.trim().split(/\r?\n/, 1)[0] : '';
   const codeReview = /^## (?:Spec Compliance|Code Quality): (?:PASS|FAIL)$/.test(firstLine);
@@ -108,16 +129,16 @@ export function handleSubagentStop(input) {
     const previousScopes = new Set(Array.isArray(reviewer.scopes) ? reviewer.scopes : []);
     const scopes = new Set(previousScopes);
     for (const item of report.documents) {
-      if (started.some((original) => sameDocument(original, item))) scopes.add(item.scope);
+      if (started.some((original) => sameDocument(original, item, platform))) scopes.add(item.scope);
     }
     reviewer.scopes = [...scopes];
     const pending = state.pendingStopDocReview;
     if (report.verdict !== 'Approved' || !Array.isArray(pending?.documents)) return;
     const kept = pending.documents.filter((document) => {
-      const item = report.documents.find((candidate) => sameDocument(document, candidate));
-      if (!item || !scopes.has(item.scope) || currentHash(document.path) !== document.sha256) return true;
+      const item = report.documents.find((candidate) => sameDocument(document, candidate, platform));
+      if (!item || !scopes.has(item.scope) || readHash(document.path) !== document.sha256) return true;
       if (previousScopes.has(item.scope)) return false;
-      return !started.some((original) => sameDocument(original, item));
+      return !started.some((original) => sameDocument(original, item, platform));
     });
     pending.documents = kept;
     if (!kept.length && !(Array.isArray(pending.legacyPaths) && pending.legacyPaths.length)) {
