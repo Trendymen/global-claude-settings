@@ -42,7 +42,9 @@ const ENGLISH_OVERRIDE_RE =
   /\b(?:for\s+this\s+(?:session|task|phase)|override\s+(?:the\s+)?default|allow\s+(?:unit\s+|automated\s+)?tests?|enable\s+tdd|skip\s+worktree|do\s+not\s+(?:use\s+worktree|modify\s+business|squash\s+prior|touch\s+prior)|revoke\s+(?:the\s+)?(?:test|worktree|session)\s+(?:override|authorization|permission))\b/i;
 
 const DIRECT_SENSITIVE_RE =
-  /\b(?:Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}|\b(?:sk|ghp|gho|xox[baprs])[-_][A-Za-z0-9_-]{8,}|\bgithub_pat_[A-Za-z0-9_]{8,}|\bAIza[0-9A-Za-z_-]{16,}|\bAKIA[0-9A-Z]{16}\b|\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}|-----BEGIN [A-Z ]*PRIVATE KEY-----|(?<!\d)1[3-9]\d{9}(?!\d)/i;
+  /\b(?:sk|ghp|gho|xox[baprs])[-_][A-Za-z0-9_-]{8,}|\bgithub_pat_[A-Za-z0-9_]{8,}|\bAIza[0-9A-Za-z_-]{16,}|\bAKIA[0-9A-Z]{16}\b|\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}|-----BEGIN [A-Z ]*PRIVATE KEY-----|(?<!\d)1[3-9]\d{9}(?!\d)/i;
+const BEARER_SCHEME_RE = /\bBearer\s+([A-Za-z0-9._~+/=-]{6,})/gi;
+const BASIC_SCHEME_RE = /(?:\b(?:Authorization|authorization)\s*:\s*(?:Basic|basic)|\bBasic)\s+([A-Za-z0-9+/=-]{8,})/g;
 const EMAIL_RE = /(?<![A-Za-z0-9._%+-])[A-Z0-9._%+-]{1,64}@[A-Z0-9.-]{1,253}\.[A-Z]{2,}\b/i;
 const SENSITIVE_LABEL_VALUE_RE =
   /(?:(?<![A-Za-z0-9])(api[ _-]?key|access[ _-]?token|refresh[ _-]?token|client[ _-]?secret|password|passwd|secret|token|authorization|cookie)\b|(密码|口令|密钥|验证码|凭据|令牌))['"`]?(?:(\s*(?:是|为|[:：=])\s*)(['"`]?[^\s'"`,，。;；\]})]+['"`]?)|(\s+)(['"`]?[A-Za-z0-9_+/.=-]{3,}['"`]?))/gi;
@@ -55,10 +57,47 @@ const SAFE_NON_CREDENTIAL_VALUES = new Set([
   'cache', 'manager', 'helper', 'util', 'utils', 'test', 'tests', 'mode', 'type', 'name',
   'key', 'value', 'path', 'file', 'dir', 'env', 'default', 'optional', 'required', 'enabled',
   'disabled', 'bearer', 'basic', 'oauth', 'jwt', 'json', 'text', 'auto', 'manual', 'custom',
+  'authorization', 'authentication', 'middleware', 'layout', 'settings', 'token',
 ]);
 const SAFE_ENUM_CONST_RE = /^[A-Z]{2,}(?:_[A-Z]{2,}){1,2}$/;
 const PLACEHOLDER_VALUE_RE = /^(?:<[^>]+>|\$\{[^}]+\}|\{\{[^}]+\}\})$/;
 const ASCII_CREDENTIAL_RE = /^[A-Za-z0-9_+/.=@!$%^&*-]+$/;
+
+function isPlainEnglishWord(value) {
+  return /^[a-z]+$/.test(value) || /^[A-Z][a-z]+$/.test(value);
+}
+
+function isLikelyBasicCredential(value) {
+  if (value.length < 8) return false;
+  if (SAFE_NON_CREDENTIAL_VALUES.has(value.toLowerCase()) || isPlainEnglishWord(value)) return false;
+  const hasDigit = /\d/.test(value);
+  const hasMixedCase = /[a-z]/.test(value) && /[A-Z]/.test(value);
+  const hasBase64Punct = /[+/=]/.test(value);
+  return hasDigit || hasMixedCase || hasBase64Punct;
+}
+
+function isLikelyBearerCredential(value) {
+  if (value.length < 6) return false;
+  if (SAFE_NON_CREDENTIAL_VALUES.has(value.toLowerCase()) || isPlainEnglishWord(value)) return false;
+  const hasDigit = /\d/.test(value);
+  const hasMixedCase = /[a-z]/.test(value) && /[A-Z]/.test(value);
+  const hasTokenPunct = /[._~+/-]/.test(value);
+  return hasDigit || hasMixedCase || hasTokenPunct || value.length >= 16;
+}
+
+function hasAuthSchemeCredential(text) {
+  BASIC_SCHEME_RE.lastIndex = 0;
+  let match;
+  while ((match = BASIC_SCHEME_RE.exec(text)) !== null) {
+    if (isLikelyBasicCredential(match[1])) return true;
+  }
+
+  BEARER_SCHEME_RE.lastIndex = 0;
+  while ((match = BEARER_SCHEME_RE.exec(text)) !== null) {
+    if (isLikelyBearerCredential(match[1])) return true;
+  }
+  return false;
+}
 
 const EXPLICIT_BOUNDARY_RE =
   /(?:不要|不得|禁止|严禁|不许|别|仅限|只允许|只准|必须|一律|始终).{0,35}(?:修改|改动|改|动|编辑|提交|合并|推送|发布|部署|安装|重启|运行|执行|读取|保存|输出|发送|测试|使用|调用|worktree|文件|代码|模块|配置|仓库|权限|凭据|信息|范围|阶段|继续)|\b(?:never|do not|must not|only|must)\s+(?:modify|edit|commit|merge|push|deploy|install|restart|run|read|save|send|use)\b/i;
@@ -115,6 +154,7 @@ function isLikelyCredentialValue(rawValue, { hasSeparator, isChineseLabel, enLab
 export function containsSensitiveContent(text) {
   if (typeof text !== 'string' || !text) return false;
   if (DIRECT_SENSITIVE_RE.test(text)) return true;
+  if (hasAuthSchemeCredential(text)) return true;
   if (text.includes('@') && EMAIL_RE.test(text)) return true;
 
   SENSITIVE_LABEL_VALUE_RE.lastIndex = 0;

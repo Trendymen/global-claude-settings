@@ -19,7 +19,7 @@ const FORBID_FOREGROUND_RE =
 const STANDALONE_REVOKE_CLAUSE_RE =
   /^(?:(?:还是|先|那就|那就先|我|麻烦|请)\s*){0,2}(?:算了|不用了|不要了|取消(?:吧|了|掉)?|撤销(?:吧|了)?|撤回(?:吧|了)?|never\s*mind|cancel(?:\s+(?:it|that|this))?|revoke(?:\s+(?:it|that|this))?)$/i;
 const TARGETED_REVOKE_CLAUSE_RE =
-  /(?:取消|撤销|撤回|cancel|revoke)\s*(?:这个|该|刚才(?:的)?|前面(?:的)?|上面(?:的)?|上次(?:的)?|此|the|this|that|my)?\s*(?:请求|操作|指令|动作|切(?:换)?(?:到)?前台|前台(?:切换|打开|显示)|request|action|command|foreground)/i;
+  /(?:取消|撤销|撤回|cancel|revoke)\s{0,4}(?:(?:这个|该|刚才(?:的)?|前面(?:的)?|上面(?:的)?|上次(?:的)?|此|the|this|that|my)\s{0,4})?(?:请求|操作|指令|动作|切(?:换)?(?:到)?前台|前台(?:切换|打开|显示)|request|action|command|foreground)/i;
 
 // 去掉元数据、代码块、引用和引号，只保留用户本轮真实请求
 export function extractCleanUserRequest(rawInput) {

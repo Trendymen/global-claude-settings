@@ -353,6 +353,33 @@ test('pre-invocation: 无压缩跳过（含 >10 条用户输入与约束文件�
     assert.doesNotMatch(cp3Msg, /EXAMPLE_SECRET_123456/);
     assert.doesNotMatch(cp3Msg, /第 4 轮普通请求/);
     assert.doesNotMatch(cp3Msg, /ADDITIONAL_METADATA/);
+
+    // 5. 同路径 transcript 原地截断重写后（仅剩 1 次 CHECKPOINT），必须重置去重并正常注入新约束
+    writeFileSync(
+      transcriptPath,
+      [
+        makeTranscriptUserLine('重写后的新会话请求：本会话禁止修改配置', 1),
+        makeTranscriptCheckpointLine(10),
+      ].join('\n') + '\n',
+      'utf8',
+    );
+    const afterTruncate = runHook(
+      HOOK_SCRIPT,
+      {
+        conversationId: 'conv-cp',
+        cwd: plainDir,
+        transcriptPath,
+        artifactDirectoryPath: artifactDir,
+        lastUserInput: '继续',
+      },
+      env,
+    );
+    assert.equal(afterTruncate.injectSteps?.length, 1, '同路径 transcript 截断重写后应正常触发重注');
+    assert.match(afterTruncate.injectSteps[0].systemMessage.systemMessage, /第 1 次 CHECKPOINT 压缩/);
+    assert.match(
+      afterTruncate.injectSteps[0].systemMessage.systemMessage,
+      /本次任务许可全面自动化测试，并主仓库追踪/,
+    );
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }

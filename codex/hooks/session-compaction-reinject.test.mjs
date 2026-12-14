@@ -839,6 +839,12 @@ test('早期重注只保留边界并优先明确约束，旧状态和回退日�
       'Allow unit tests for token refresh module',
       '本会话禁止改动 password validation 单测',
       '协议 token: REVIEW_MODE 不要改',
+      'Allow unit tests for basic layout',
+      'Do not modify basic config',
+      '本会话禁止修改 basic settings 组件',
+      '本会话不要改 Basic authentication 逻辑',
+      '本会话禁止修改 Bearer authorization 中间件',
+      '本会话不要改 Bearer header 格式',
     ]) {
       assert.equal(containsSensitiveContent(safeText), false, `不应误杀: ${safeText}`);
       assert.ok(selectImportantUserPrompt(safeText).length > 0, `应保留: ${safeText}`);
@@ -846,7 +852,10 @@ test('早期重注只保留边界并优先明确约束，旧状态和回退日�
     for (const sensitiveText of [
       'password: MySecret123',
       'token=abc123def456',
+      'Bearer abcdef1234567890',
       'Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.sig12345678',
+      'Authorization: Basic dXNlcjpwYXNzMTIz',
+      'Basic dXNlcjpwYXNzMTIz',
       'sk-proj-1234567890abcdef',
       '密码：secret123',
       'API_KEY: xyz_987654',

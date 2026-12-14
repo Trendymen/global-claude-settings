@@ -154,7 +154,7 @@ function mergePreInvocationState(state, precomputed) {
   const messages = [];
   sanitizeRecordedUserPrompts(state);
 
-  // 0. 压缩感知与防失忆重要指令重注（按最新状态二次核对，避免并发重复注入）
+  // 0. 压缩感知与防失忆重要指令重注（核对同路径且未原地截断/重写后去重）
   const { compactionDraft } = precomputed;
   if (compactionDraft.nextGuard) {
     const currentGuard =
@@ -162,13 +162,17 @@ function mergePreInvocationState(state, precomputed) {
     const sameTranscript = Boolean(
       currentGuard?.transcriptPath && currentGuard.transcriptPath === compactionDraft.nextGuard.transcriptPath,
     );
+    const sameUnresetFile =
+      sameTranscript &&
+      currentGuard.headHash === compactionDraft.nextGuard.headHash &&
+      (currentGuard.lastSize ?? 0) <= (compactionDraft.nextGuard.lastSize ?? 0);
     const currentInjected = Number.isInteger(currentGuard?.lastInjectedCheckpointCount)
       ? currentGuard.lastInjectedCheckpointCount
       : 0;
     const nextInjected = Number.isInteger(compactionDraft.nextGuard.lastInjectedCheckpointCount)
       ? compactionDraft.nextGuard.lastInjectedCheckpointCount
       : 0;
-    const alreadyInjected = sameTranscript && nextInjected > 0 && currentInjected >= nextInjected;
+    const alreadyInjected = sameUnresetFile && nextInjected > 0 && currentInjected >= nextInjected;
 
     if (!alreadyInjected) {
       if (compactionDraft.message) {
@@ -176,11 +180,11 @@ function mergePreInvocationState(state, precomputed) {
         state.compactionGuard = compactionDraft.nextGuard;
       } else if (
         compactionDraft.dirty &&
-        (!sameTranscript || (currentGuard?.lastSize ?? -1) <= (compactionDraft.nextGuard.lastSize ?? 0))
+        (!sameUnresetFile || (currentGuard?.lastSize ?? -1) <= (compactionDraft.nextGuard.lastSize ?? 0))
       ) {
         state.compactionGuard = {
           ...compactionDraft.nextGuard,
-          lastInjectedCheckpointCount: Math.max(currentInjected, nextInjected),
+          lastInjectedCheckpointCount: sameUnresetFile ? Math.max(currentInjected, nextInjected) : nextInjected,
         };
       }
     }

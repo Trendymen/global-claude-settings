@@ -174,6 +174,7 @@ test('用户明确要求切到前台时放行；否定句、疑问句、撤销�
   const adversarial = `切到前台${'给我看一下'.repeat(40)}x`;
   const t0 = performance.now();
   assert.equal(userExplicitlyAllowsForeground(adversarial), false);
+  assert.equal(userExplicitlyAllowsForeground(`取消${' '.repeat(5000)}x`), false);
   const elapsedMs = performance.now() - t0;
   assert.ok(elapsedMs < 50, `预期线性耗时 <50ms，实际 ${elapsedMs.toFixed(2)}ms`);
   assert.equal(

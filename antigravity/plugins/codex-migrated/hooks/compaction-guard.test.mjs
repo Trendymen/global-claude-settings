@@ -461,6 +461,8 @@ test('敏感内容过滤、高信号指令筛选、sanitizeRecordedUserPrompts �
     `密码：secret123`,
     `密码：MyPass123456`,
     `Authorization: Bearer abcdef1234567890`,
+    `Authorization: Basic dXNlcjpwYXNzMTIz`,
+    `Basic dXNlcjpwYXNzMTIz`,
     `sk-proj-1234567890abcdef`,
     `ghp_1234567890abcdef`,
     `github_pat_1234567890abcdef`,
@@ -483,6 +485,12 @@ test('敏感内容过滤、高信号指令筛选、sanitizeRecordedUserPrompts �
     'Allow unit tests for token refresh module',
     '本会话禁止改动 password validation 单测',
     '协议 token: REVIEW_MODE 不要改',
+    'Allow unit tests for basic layout',
+    'Do not modify basic config',
+    '本会话禁止修改 basic settings 组件',
+    '本会话不要改 Basic authentication 逻辑',
+    '本会话禁止修改 Bearer authorization 中间件',
+    '本会话不要改 Bearer header 格式',
   ];
   for (const safeText of devTermConstraints) {
     assert.equal(containsSensitiveContent(safeText), false, `不应误杀开发术语: ${safeText}`);
