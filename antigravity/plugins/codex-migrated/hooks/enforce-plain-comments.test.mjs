@@ -278,21 +278,21 @@ test('路径跳过、Windows 反斜杠路径与入参口径一致性', () => {
     handleEnforcePlainComments(makeWritePayload('/repo/docs/guide.md', '// 记录在途动画')),
     { decision: 'allow' },
   );
-  // 插件 hooks 自身与测试文件跳过（含 Windows 反斜杠）
-  assert.deepEqual(
-    handleEnforcePlainComments(
-      makeWritePayload('C:\\repo\\codex-migrated\\hooks\\sample.mjs', '// 记录在途动画'),
-    ),
-    { decision: 'allow' },
-  );
-  assert.deepEqual(
-    handleEnforcePlainComments(makeWritePayload('C:\\repo\\src\\Popup.test.ts', '// 记录在途动画')),
-    { decision: 'allow' },
-  );
-  assert.deepEqual(
-    handleEnforcePlainComments(makeWritePayload('/repo/src/Popup.spec.tsx', '// 记录在途动画')),
-    { decision: 'allow' },
-  );
+  // 插件 hooks、Codex hooks、agent-tools hooks 与测试文件跳过（含 Windows 反斜杠）
+  for (const skippedPath of [
+    'C:\\repo\\codex-migrated\\hooks\\sample.mjs',
+    '/repo/codex/hooks/enforce-plain-comments.mjs',
+    'C:\\repo\\codex\\hooks\\sample.mjs',
+    '/repo/agent-tools/hooks/sample.mjs',
+    'C:\\repo\\src\\Popup.test.ts',
+    '/repo/src/Popup.spec.tsx',
+  ]) {
+    assert.deepEqual(
+      handleEnforcePlainComments(makeWritePayload(skippedPath, '// 记录在途动画')),
+      { decision: 'allow' },
+      `预期跳过路径: ${skippedPath}`,
+    );
+  }
   // Windows 普通代码文件正常拦截
   assert.equal(
     handleEnforcePlainComments(makeWritePayload('C:\\repo\\src\\Popup.ts', '// 记录在途动画')).decision,

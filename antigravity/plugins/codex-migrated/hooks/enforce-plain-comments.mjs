@@ -10,7 +10,7 @@ import {
 
 const CODE_FILE_RE = /\.(?:[cm]?[jt]sx?)$/i;
 const SKIP_PATH_RE =
-  /(?:^|\/)codex-migrated\/hooks\/|\.(?:test|spec)\.[cm]?[jt]sx?$/i;
+  /(?:^|\/)(?:codex\/hooks|codex-migrated\/hooks|agent-tools\/hooks)\/|\.(?:test|spec)\.[cm]?[jt]sx?$/i;
 
 const CJK_RE = /[\u4e00-\u9fff]/g;
 const POINTLESS_RETURNS_RE =
