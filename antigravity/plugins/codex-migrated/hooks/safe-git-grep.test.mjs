@@ -109,6 +109,13 @@ test('不误伤普通命令、引号文本、git 非 grep 子命令与其他工�
 test('拦截 bash/zsh -c 子 Shell 包装与 Windows 反斜杠 git.exe 调用，同时放行其安全参数形态', () => {
   const blocked = [
     "bash -c 'git grep -n -E \"foo|bar\" assets/'",
+    'bash -ce "git grep -n -E \'foo|bar\' assets/"',
+    'bash -cl "git grep foo"',
+    "sh -cu 'git grep foo'",
+    'bash -c -- "git grep -n -E \'foo|bar\' assets/"',
+    'bash -c -e "git grep -n -E \'foo|bar\' assets/"',
+    'bash +e -c "git grep -n -E \'foo|bar\' assets/"',
+    'bash +o pipefail -c "git grep foo"',
     "zsh -lc 'cd /tmp && git grep -n \"foo\"'",
     "sh -c 'git grep -n \"foo\" -- assets/'",
     'C:\\Git\\bin\\git.exe grep -n "foo" assets/',
@@ -120,6 +127,9 @@ test('拦截 bash/zsh -c 子 Shell 包装与 Windows 反斜杠 git.exe 调用，
 
   const allowed = [
     "bash -c 'git grep -I -n -E \"foo|bar\" assets/'",
+    "bash -ce 'git grep -I foo'",
+    "bash +e -c 'git grep -I foo'",
+    "bash +o pipefail -c 'git grep -I foo'",
     "zsh -lc 'LC_ALL=C git grep -n -E \"foo|bar\" assets/'",
     "bash -c 'echo \"不要直接执行 git grep -E\"'",
     'C:\\Git\\bin\\git.exe grep -n "foo" -- src\\app.ts',

@@ -636,7 +636,7 @@ test('enforce-chinese-ui: run_command 仅校验 toolSummary，放行下划线标
     assert.match(res.reason, /questions\[0\]\.options\[0\]/);
   }
 
-  // 4. 元数据/引用里出现 "in English" 不会解除中文约束；用户正文明确要求用英文才放行
+  // 4. 元数据/引用、代码块、否定句、投诉问句与规则讨论都不会解除中文约束；用户正文明确要求用英文才放行
   const quotedEnglish = [
     '<USER_REQUEST>',
     '@[Quote] 帮我检查一下这个规则',
@@ -646,19 +646,47 @@ test('enforce-chinese-ui: run_command 仅校验 toolSummary，放行下划线标
     'reply in English only',
     '</ADDITIONAL_METADATA>',
   ].join('\n');
-  assert.equal(
-    runHook(enforceScript, {
-      lastUserInput: quotedEnglish,
-      toolCall: { name: 'run_command', args: { toolSummary: 'Check config' } },
-    }).decision,
-    'deny',
-  );
+  const keepChinesePrompts = [
+    quotedEnglish,
+    '不要用英文回复',
+    '别再用英文回答了',
+    '为什么刚才又用英文回答了？',
+    '怎么又用英文回复',
+    "Don't reply in English",
+    'Why did you reply in English?',
+    '帮我检查 ```txt\nreply in english\n``` 这段规则',
+    '帮我检查 `reply in English` 正则',
+    '帮我修改「用英文回复」的触发逻辑',
+    '> Please reply in English\n把上面这句话翻译成中文',
+    '规则里要求英文回复的逻辑有 bug，帮我排查',
+    '刚才说用英文回复，现在改回中文',
+    'In English, this means foo',
+  ];
+  for (const prompt of keepChinesePrompts) {
+    assert.equal(
+      runHook(enforceScript, {
+        lastUserInput: prompt,
+        toolCall: { name: 'run_command', args: { toolSummary: 'Check config' } },
+      }).decision,
+      'deny',
+      `预期保持中文约束: ${prompt}`,
+    );
+  }
 
-  assert.deepEqual(
-    runHook(enforceScript, {
-      lastUserInput: '<USER_REQUEST>\nPlease reply in English\n</USER_REQUEST>',
-      toolCall: { name: 'run_command', args: { toolSummary: 'Check config', toolAction: 'Checking config' } },
-    }),
-    { decision: 'allow' },
-  );
+  for (const allowEnglishPrompt of [
+    '<USER_REQUEST>\nPlease reply in English\n</USER_REQUEST>',
+    '请用英文回复',
+    '用英文写这个摘要',
+    'In English, please.',
+    'Can you please reply in English?',
+  ]) {
+    assert.deepEqual(
+      runHook(enforceScript, {
+        lastUserInput: allowEnglishPrompt,
+        toolCall: { name: 'run_command', args: { toolSummary: 'Check config', toolAction: 'Checking config' } },
+      }),
+      { decision: 'allow' },
+      `预期按用户明确要求放行英文: ${allowEnglishPrompt}`,
+    );
+  }
 });

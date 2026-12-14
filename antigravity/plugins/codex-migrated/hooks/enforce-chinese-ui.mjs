@@ -10,7 +10,18 @@ import {
 const HAS_CJK_RE = /[\u4e00-\u9fff]/;
 const HAS_LATIN_RE = /[A-Za-z]/;
 const USER_WANTS_ENGLISH_RE =
-  /(?:用英文|用英语|英文回答|英文回复|英语回答|英语回复|in\s+english|reply\s+in\s+english|respond\s+in\s+english|speak\s+english)/i;
+  /(?:用英文|用英语|英文回答|英文回复|英语回答|英语回复|\b(?:reply|respond|answer|write|explain|talk|chat|output|summarize|communicate)\b.{0,20}\bin\s+english\b|\b(?:use|speak)\s+english\b|^\s*please\s+in\s+english\.?\s*$|\bin\s+english\s*,?\s*please\b)/i;
+const BARE_IN_ENGLISH_SENTENCE_RE = /^\s*(?:please\s+)?in\s+english(?:\s*,?\s*please)?\.?\s*$/i;
+const FORBID_ENGLISH_RE =
+  /(?:不要|别|勿|请勿|切勿|禁止|不得|不许|别再|不要再|不用|不需要|不想|拒绝|停止|没让|不是让).{0,12}(?:用英文|用英语|英文|英语|english)|(?:改回|换回|只用|坚持用|统一用)中文|\b(?:do\s+not|don't|never|stop|avoid|no(?:\s+more)?|not)\s+(?:(?:reply(?:ing)?|respond(?:ing)?|answer(?:ing)?|writ(?:e|ing)|speak(?:ing)?|us(?:e|ing)|explain(?:ing)?)\s+)?(?:in\s+)?english\b/i;
+const POLITE_ENGLISH_REQUEST_RE =
+  /(?:^|,\s*)(?:can|could|would)\s+you\s+(?:please\s+)?(?:(?:reply|respond|answer|write|explain|summarize)\s+(?:to\s+me\s+)?in\s+english|speak\s+english)\b/i;
+const QUESTION_COMPLAINT_RE =
+  /(?:为什么|为何|咋|怎么|是不是|是否|能否|能不能|可不可以|可以吗|行吗|行不行|好不好|(?:吗|呢)\s*$)/;
+const ENGLISH_QUESTION_HEAD_RE =
+  /^\s*(?:why|how|when|where|did|does|is|are|was|were|should)\b/i;
+const META_ENGLISH_MENTION_RE =
+  /(?:配置|规则|文档|代码|钩子|hook|正则|参数|字段|选项|示例|引用|字符串|文本|测试|用例|单测|文案|逻辑|问题|bug|误杀|误报|拦截|约束|限制)(?:文件|说明|内容|设置)?(?:中|里|上|写|显示|提及|包含|要求|为|的|有关|相关|出现).{0,24}(?:英文|英语|english)|(?:英文|英语|english)(?:回答|回复|输出|交流)?(?:的|时(?:的)?|这类|相关(?:的)?).{0,12}(?:问题|原因|现象|行为|故障|实现|代码|规则|设置|配置|测试|用例|逻辑|拦截|误判|误报|bug)/i;
 const ENGLISH_RESPONSE_STARTER_RE =
   /^(?:yes|no|keep|use|skip|run|create|delete|update|enable|disable|continue|cancel|proceed|ignore|allow|deny|auto|manual|switch|start|stop|only|all)(?=\s|[,:;!?]|\.(?:\s|$)|$)/i;
 const SINGLE_PROSE_STARTER_RE =
@@ -24,6 +35,40 @@ const AMBIGUOUS_CLI_HEAD_RE =
 // 未加引号的参数中出现英文句子功能词时，不按纯 CLI 命令放行
 const CLI_PROSE_WORD_RE =
   /(?:^|\s)(?:the|a|an|is|are|was|were|be|been|being|should|would|could|must|will|can|cannot|please|instead|before|after|because|when|while|whether|without|already|directly|automatically|manually|currently|only|just|still|also|then|into|onto|about|around|through)(?=\s|$)/i;
+
+// 去掉元数据、代码块、引用和引号，只保留用户本轮真实请求
+function extractCleanUserRequest(rawInput) {
+  const base = extractUserRequestText(rawInput);
+  if (!base) return '';
+  return base
+    .replace(/```[\s\S]*?(?:```|$)/g, ' ')
+    .replace(/^\s*>.*$/gm, ' ')
+    .replace(/`[^`]*`|\[引用:[^\]]*\]|“[^”]*”|‘[^’]*’|「[^」]*」|『[^』]*』|"[^"]*"/g, ' ')
+    .replace(/(?<![A-Za-z])'[^'\n]+'(?![A-Za-z])/g, ' ')
+    .trim();
+}
+
+/** 判断本轮用户输入是否明确要求用英文回复。 */
+export function userExplicitlyWantsEnglish(lastUserInput) {
+  const cleaned = extractCleanUserRequest(lastUserInput);
+  if (!cleaned) return false;
+  if (FORBID_ENGLISH_RE.test(cleaned)) return false;
+  return cleaned.split(/[。；;！!\n]/).some((part) => {
+    const sentence = part.trim();
+    if (!sentence) return false;
+    if (/[？]/.test(sentence) || QUESTION_COMPLAINT_RE.test(sentence)) return false;
+    if (/[?]/.test(sentence)) {
+      return POLITE_ENGLISH_REQUEST_RE.test(sentence);
+    }
+    if (ENGLISH_QUESTION_HEAD_RE.test(sentence)) return false;
+    if (BARE_IN_ENGLISH_SENTENCE_RE.test(sentence)) return true;
+    return sentence.split(/[，,]/).some((clause) => {
+      const trimmed = clause.trim();
+      if (!trimmed || META_ENGLISH_MENTION_RE.test(trimmed)) return false;
+      return USER_WANTS_ENGLISH_RE.test(trimmed);
+    });
+  });
+}
 
 function isPureEnglishText(value) {
   if (typeof value !== 'string') return false;
@@ -140,8 +185,7 @@ export function handleEnforceChineseUi(input) {
     return { decision: 'allow' };
   }
 
-  const userPrompt = extractUserRequestText(input.lastUserInput).replace(/\[引用:[^\]]*\]/g, ' ').trim();
-  if (userPrompt && USER_WANTS_ENGLISH_RE.test(userPrompt)) {
+  if (userExplicitlyWantsEnglish(input.lastUserInput)) {
     return { decision: 'allow' };
   }
 
