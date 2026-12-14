@@ -8,20 +8,6 @@
       }
     ]
   },
-  "codex-migrated-prefer-node-script": {
-    "PreToolUse": [
-      {
-        "matcher": "run_command|edit_file|write_file",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "node ./hooks/prefer-node-script.mjs",
-            "timeout": 10
-          }
-        ]
-      }
-    ]
-  },
   "codex-migrated-safe-git-grep": {
     "PreToolUse": [
       {

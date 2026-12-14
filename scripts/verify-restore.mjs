@@ -48,7 +48,6 @@ const EXPECTED_CODEX_MIGRATED_HOOKS = [
   'no-chrome-bring-to-front.mjs',
   'post-tool-tracker.mjs',
   'pre-invocation-reminders.mjs',
-  'prefer-node-script.mjs',
   'safe-git-grep.mjs',
   'stop-guard.mjs',
 ];

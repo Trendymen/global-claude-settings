@@ -532,6 +532,50 @@ test('三个事件入口按需委托，脚本缺失时保留轻量提示', () =>
     });
     assert.equal(tscheckFallback.status, 0, tscheckFallback.stderr);
     assert.match(JSON.parse(tscheckFallback.stdout).systemMessage, /\[tscheck 提醒\]/);
+
+    // apply_patch 返回各类失败态 tool_response 时，必须跳过 trackTypeScript
+    for (const failedResponse of [
+      { isError: true },
+      { is_error: true },
+      { ok: false },
+      { success: false },
+      { exit_code: 1 },
+      { exitCode: 2 },
+      { status: 1 },
+    ]) {
+      const failedPatch = runScript(POST_TOOL_TRACKER, {
+        cwd: fixture.linkedWt,
+        homeDir: fixture.homeDir,
+        stateDir: fixture.stateDir,
+        cfStateDir: fixture.cfStateDir,
+        payload: {
+          session_id: 's-fallback',
+          cwd: fixture.linkedWt,
+          tool_name: 'apply_patch',
+          tool_input: { command: '*** Update File: assets/scripts/Demo.ts\n+const x = 1;' },
+          tool_response: failedResponse,
+        },
+      });
+      assert.equal(failedPatch.status, 0, failedPatch.stderr);
+      assert.equal(failedPatch.stdout, '', `失败态 tool_response=${JSON.stringify(failedResponse)} 不应触发提醒`);
+    }
+
+    // 成功态 tool_response（ok=true / exit_code=0 / status=0）仍照常触发提醒
+    const okPatch = runScript(POST_TOOL_TRACKER, {
+      cwd: fixture.linkedWt,
+      homeDir: fixture.homeDir,
+      stateDir: fixture.stateDir,
+      cfStateDir: fixture.cfStateDir,
+      payload: {
+        session_id: 's-fallback',
+        cwd: fixture.linkedWt,
+        tool_name: 'apply_patch',
+        tool_input: { command: '*** Update File: assets/scripts/Demo.ts\n+const x = 1;' },
+        tool_response: { ok: true, exit_code: 0, status: 0 },
+      },
+    });
+    assert.equal(okPatch.status, 0, okPatch.stderr);
+    assert.match(JSON.parse(okPatch.stdout).systemMessage, /\[tscheck 提醒\]/);
   } finally {
     rmSync(fixture.root, { recursive: true, force: true });
   }

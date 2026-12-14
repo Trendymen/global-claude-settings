@@ -4,12 +4,12 @@ import path from 'node:path';
 import {
   extractToolName,
   extractToolPaths,
+  getConversationId,
   getDataDir,
   isDirectExecution,
   normalizePosixPath,
-  readConversationState,
   readStdinJson,
-  writeConversationState,
+  updateConversationState,
   writeJson,
 } from './lib/hook-utils.mjs';
 
@@ -22,25 +22,67 @@ function getToolArgs(input) {
   return args && typeof args === 'object' ? args : {};
 }
 
-function dispatchesReviewerSubagent(args) {
-  const direct = String(args.TypeName ?? args.typeName ?? '').trim();
-  if (direct === 'reviewer') return true;
-  const list = Array.isArray(args.Subagents)
-    ? args.Subagents
-    : Array.isArray(args.subagents)
-      ? args.subagents
-      : [];
-  return list.some((item) => String(item?.TypeName ?? item?.typeName ?? '').trim() === 'reviewer');
-}
-
-function extractReReviewDocModes(args) {
-  const text = String(args.Message ?? args.message ?? '');
-  if (!text || !RE_REVIEW_PHASE_RE.test(text)) return [];
+function extractDocModesFromText(text) {
+  if (typeof text !== 'string' || !text) return [];
   const modes = new Set();
   for (const match of text.matchAll(DOC_REVIEW_MODE_RE)) {
     modes.add(match[1].toUpperCase());
   }
   return [...modes];
+}
+
+function extractInvokedReviewerDocModes(args) {
+  const modes = new Set();
+  const directType = String(args.TypeName ?? args.typeName ?? '').trim();
+  if (directType === 'reviewer') {
+    for (const mode of extractDocModesFromText(String(args.Prompt ?? args.prompt ?? ''))) {
+      modes.add(mode);
+    }
+  }
+  const list = Array.isArray(args.Subagents)
+    ? args.Subagents
+    : Array.isArray(args.subagents)
+      ? args.subagents
+      : [];
+  for (const item of list) {
+    if (String(item?.TypeName ?? item?.typeName ?? '').trim() !== 'reviewer') continue;
+    for (const mode of extractDocModesFromText(String(item?.Prompt ?? item?.prompt ?? ''))) {
+      modes.add(mode);
+    }
+  }
+  return [...modes];
+}
+
+function extractReReviewDocModes(args) {
+  const text = String(args.Message ?? args.message ?? '');
+  if (!text || !RE_REVIEW_PHASE_RE.test(text)) return [];
+  return extractDocModesFromText(text);
+}
+
+function clearPendingDocModes(state, coveredModes) {
+  const pending = state.pendingStopDocReview;
+  if (!pending || !Array.isArray(pending.modes) || pending.modes.length === 0) return;
+  const coveredSet = new Set(coveredModes);
+  const remainingModes = pending.modes.filter((mode) => !coveredSet.has(mode));
+  if (remainingModes.length === pending.modes.length) return;
+  if (remainingModes.length === 0) {
+    state.pendingStopDocReview = null;
+    return;
+  }
+  const remainingSet = new Set(remainingModes);
+  const remainingPaths = Array.isArray(pending.paths)
+    ? pending.paths.filter((docPath) => {
+        const match = SUPERPOWERS_DOC_RE.exec(docPath);
+        if (!match) return true;
+        const mode = match[1].toLowerCase() === 'specs' ? 'SPEC_DOCUMENT' : 'PLAN_DOCUMENT';
+        return remainingSet.has(mode);
+      })
+    : [];
+  state.pendingStopDocReview = {
+    ...pending,
+    modes: remainingModes,
+    paths: remainingPaths,
+  };
 }
 
 function appendDocReviewAuditLog(event) {
@@ -68,7 +110,7 @@ export function handlePostToolUse(input) {
   if (typeof input.error === 'string' && input.error.trim()) return {};
 
   const toolName = extractToolName(input);
-  const conversationId = input.conversationId ?? 'default';
+  const conversationId = getConversationId(input);
 
   if (toolName === 'edit_file' || toolName === 'write_file') {
     const rawPaths = extractToolPaths(input);
@@ -89,24 +131,25 @@ export function handlePostToolUse(input) {
 
     if (docPaths.length === 0) return {};
 
-    const state = readConversationState(conversationId);
-    state.pendingReminders =
-      state.pendingReminders && typeof state.pendingReminders === 'object'
-        ? state.pendingReminders
-        : {};
-    const now = new Date().toISOString();
     const modesArr = [...docModes];
+    updateConversationState(conversationId, (state) => {
+      state.pendingReminders =
+        state.pendingReminders && typeof state.pendingReminders === 'object'
+          ? state.pendingReminders
+          : {};
+      const now = new Date().toISOString();
 
-    state.pendingReminders.docReview = {
-      paths: mergeUnique(state.pendingReminders.docReview?.paths, docPaths),
-      modes: mergeUnique(state.pendingReminders.docReview?.modes, modesArr),
-      updatedAt: now,
-    };
-    state.pendingStopDocReview = {
-      paths: mergeUnique(state.pendingStopDocReview?.paths, docPaths),
-      modes: mergeUnique(state.pendingStopDocReview?.modes, modesArr),
-      updatedAt: now,
-    };
+      state.pendingReminders.docReview = {
+        paths: mergeUnique(state.pendingReminders.docReview?.paths, docPaths),
+        modes: mergeUnique(state.pendingReminders.docReview?.modes, modesArr),
+        updatedAt: now,
+      };
+      state.pendingStopDocReview = {
+        paths: mergeUnique(state.pendingStopDocReview?.paths, docPaths),
+        modes: mergeUnique(state.pendingStopDocReview?.modes, modesArr),
+        updatedAt: now,
+      };
+    });
 
     appendDocReviewAuditLog({
       conversationId,
@@ -116,18 +159,16 @@ export function handlePostToolUse(input) {
       emitted: true,
     });
 
-    writeConversationState(conversationId, state);
     return {};
   }
 
   if (toolName === 'invoke_subagent') {
     const args = getToolArgs(input);
-    if (dispatchesReviewerSubagent(args)) {
-      const state = readConversationState(conversationId);
-      if (state.pendingStopDocReview) {
-        state.pendingStopDocReview = null;
-        writeConversationState(conversationId, state);
-      }
+    const coveredModes = extractInvokedReviewerDocModes(args);
+    if (coveredModes.length > 0) {
+      updateConversationState(conversationId, (state) => {
+        clearPendingDocModes(state, coveredModes);
+      });
     }
     return {};
   }
@@ -136,17 +177,9 @@ export function handlePostToolUse(input) {
     const args = getToolArgs(input);
     const coveredModes = extractReReviewDocModes(args);
     if (coveredModes.length > 0) {
-      const state = readConversationState(conversationId);
-      const pending = state.pendingStopDocReview;
-      if (pending && Array.isArray(pending.modes) && pending.modes.length > 0) {
-        const coveredSet = new Set(coveredModes);
-        const remainingModes = pending.modes.filter((mode) => !coveredSet.has(mode));
-        if (remainingModes.length !== pending.modes.length) {
-          state.pendingStopDocReview =
-            remainingModes.length > 0 ? { ...pending, modes: remainingModes } : null;
-          writeConversationState(conversationId, state);
-        }
-      }
+      updateConversationState(conversationId, (state) => {
+        clearPendingDocModes(state, coveredModes);
+      });
     }
     return {};
   }

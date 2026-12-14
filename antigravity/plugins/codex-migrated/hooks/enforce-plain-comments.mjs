@@ -31,9 +31,6 @@ const JARGON_RULES = [
   { pattern: /抓手|赋能/, label: '抓手/赋能', hint: '去掉空词，直接写具体动作' },
 ];
 
-const NON_CONJUNCTION_WORDS_RE =
-  /合并|并行|并发|并列|参与|给予|赋予|及时|涉及|普及|提及|触及|波及|企及|不及/g;
-const CONJUNCTION_TOKEN_RE = /(?:并且|而且|以及|[与并及且])/g;
 const REGEX_PRECEDING_WORD_RE =
   /^(?:return|case|throw|typeof|void|delete|in|of|instanceof|new|yield|await|else|do)$/;
 const REGEX_PRECEDING_CHAR_SET = new Set([
@@ -52,12 +49,6 @@ function countCjk(text) {
 
 function stripBackticks(text) {
   return String(text ?? '').replace(/`[^`]*`/g, '');
-}
-
-function countConjunctions(clause) {
-  const cleaned = clause.replace(NON_CONJUNCTION_WORDS_RE, '');
-  const matches = cleaned.match(CONJUNCTION_TOKEN_RE);
-  return matches ? matches.length : 0;
 }
 
 function canStartRegex(prevChar, prevWord, prevOp, prevImmediateChar) {
@@ -463,7 +454,7 @@ function lintComment(comment, existingLines) {
     }
   }
 
-  // 2. 仅对完整 JSDoc 检查第一句摘要是否过长或堆叠长定语，避免局部续行误判
+  // 只检查完整 JSDoc 的首句长度，避免局部续行误判
   if (comment.kind === 'jsdoc') {
     const firstNonEmpty = lines.find((ln) => ln.length > 0) ?? '';
     if (
@@ -479,19 +470,11 @@ function lintComment(comment, existingLines) {
         .filter(Boolean);
 
       const longClause = clauses.find((c) => countCjk(c) >= 26);
-      const stackedClause = clauses.find(
-        (c) => countCjk(c) >= 18 && countConjunctions(c) >= 2,
-      );
 
       if (longClause) {
         issues.push({
           rule: 'JSDoc 首句过长',
           detail: `“${clipSnippet(firstNonEmpty)}”存在 ${countCjk(longClause)} 字无停顿长句，请拆成短白话句子`,
-        });
-      } else if (stackedClause) {
-        issues.push({
-          rule: 'JSDoc 长定语堆叠',
-          detail: `“${clipSnippet(firstNonEmpty)}”在单个分句里连用多个“与/并/及/且”，请拆成短句直述`,
         });
       } else if (totalCjk >= 36) {
         issues.push({

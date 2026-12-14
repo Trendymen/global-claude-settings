@@ -61,7 +61,14 @@ test('post-tool + pre-invocation + stop: Spec/Plan 编辑写审计日志、注�
       {
         conversationId: 'conv-doc',
         cwd: repo,
-        toolCall: { name: 'invoke_subagent', args: { TypeName: 'reviewer', Role: 'Spec Reviewer' } },
+        toolCall: {
+          name: 'invoke_subagent',
+          args: {
+            TypeName: 'reviewer',
+            Role: 'Spec Reviewer',
+            Prompt: 'REVIEW_MODE: SPEC_DOCUMENT\nREVIEW_PHASE: INITIAL\nREVIEW_SCOPE_ID: spec-1',
+          },
+        },
       },
       env,
     );
@@ -194,7 +201,16 @@ test('post-tool + stop-guard: 仅监听 edit_file/write_file，并支持 Subagen
         cwd: repo,
         toolCall: {
           name: 'invoke_subagent',
-          args: { Subagents: [{ TypeName: 'explorer' }, { TypeName: 'reviewer', Role: 'Spec Reviewer' }] },
+          args: {
+            Subagents: [
+              { TypeName: 'explorer', Prompt: '检查目录' },
+              {
+                TypeName: 'reviewer',
+                Role: 'Spec Reviewer',
+                Prompt: 'REVIEW_MODE: SPEC_DOCUMENT\nREVIEW_PHASE: INITIAL',
+              },
+            ],
+          },
         },
       },
       env,
@@ -308,6 +324,125 @@ test('post-tool + stop-guard: 仅监听 edit_file/write_file，并支持 Subagen
       runHook(
         STOP_SCRIPT,
         { conversationId: 'conv-rereview-done', terminationReason: 'NO_TOOL_CALL', continuationActive: false },
+        env,
+      ),
+      {},
+    );
+
+    // 3. invoke_subagent 精确核销：普通/代码 reviewer 与非 reviewer 不误清，SPEC_DOCUMENT 只清 Spec 留 Plan，双审清完
+    runHook(
+      POST_TOOL_SCRIPT,
+      {
+        conversationId: 'conv-precise',
+        cwd: repo,
+        toolCall: { name: 'write_file', args: { Path: path.join(repo, 'docs/superpowers/specs/p-spec.md') } },
+      },
+      env,
+    );
+    runHook(
+      POST_TOOL_SCRIPT,
+      {
+        conversationId: 'conv-precise',
+        cwd: repo,
+        toolCall: { name: 'write_file', args: { Path: path.join(repo, 'docs/superpowers/plans/p-plan.md') } },
+      },
+      env,
+    );
+
+    // 无 Prompt 的 reviewer 不清除
+    runHook(
+      POST_TOOL_SCRIPT,
+      {
+        conversationId: 'conv-precise',
+        cwd: repo,
+        toolCall: { name: 'invoke_subagent', args: { TypeName: 'reviewer' } },
+      },
+      env,
+    );
+    // CODE_QUALITY / SPEC_COMPLIANCE reviewer 不清除文档审查待办
+    runHook(
+      POST_TOOL_SCRIPT,
+      {
+        conversationId: 'conv-precise',
+        cwd: repo,
+        toolCall: {
+          name: 'invoke_subagent',
+          args: {
+            Subagents: [
+              { TypeName: 'reviewer', Prompt: 'REVIEW_MODE: CODE_QUALITY\nREVIEW_PHASE: INITIAL' },
+              { TypeName: 'reviewer', Prompt: 'REVIEW_MODE: SPEC_COMPLIANCE\nREVIEW_PHASE: INITIAL' },
+              { TypeName: 'explorer', Prompt: 'REVIEW_MODE: SPEC_DOCUMENT\nREVIEW_MODE: PLAN_DOCUMENT' },
+            ],
+          },
+        },
+      },
+      env,
+    );
+    // 仅派 SPEC_DOCUMENT -> 只清 Spec，保留 Plan
+    runHook(
+      POST_TOOL_SCRIPT,
+      {
+        conversationId: 'conv-precise',
+        cwd: repo,
+        toolCall: {
+          name: 'invoke_subagent',
+          args: {
+            TypeName: 'reviewer',
+            Prompt: 'REVIEW_MODE: SPEC_DOCUMENT\nREVIEW_PHASE: INITIAL',
+          },
+        },
+      },
+      env,
+    );
+    const stopAfterSpecOnly = runHook(
+      STOP_SCRIPT,
+      { conversationId: 'conv-precise', terminationReason: 'NO_TOOL_CALL', continuationActive: false },
+      env,
+    );
+    assert.equal(stopAfterSpecOnly.decision, 'continue');
+    assert.match(stopAfterSpecOnly.reason, /REVIEW_MODE: PLAN_DOCUMENT/);
+    assert.doesNotMatch(stopAfterSpecOnly.reason, /REVIEW_MODE: SPEC_DOCUMENT/);
+
+    // 双文档待审时，Subagents 数组同时派 SPEC_DOCUMENT 和 PLAN_DOCUMENT 一次清完
+    runHook(
+      POST_TOOL_SCRIPT,
+      {
+        conversationId: 'conv-precise-both',
+        cwd: repo,
+        toolCall: { name: 'write_file', args: { Path: path.join(repo, 'docs/superpowers/specs/both-s.md') } },
+      },
+      env,
+    );
+    runHook(
+      POST_TOOL_SCRIPT,
+      {
+        conversationId: 'conv-precise-both',
+        cwd: repo,
+        toolCall: { name: 'write_file', args: { Path: path.join(repo, 'docs/superpowers/plans/both-p.md') } },
+      },
+      env,
+    );
+    runHook(
+      POST_TOOL_SCRIPT,
+      {
+        conversationId: 'conv-precise-both',
+        cwd: repo,
+        toolCall: {
+          name: 'invoke_subagent',
+          args: {
+            Subagents: [
+              { TypeName: 'reviewer', Prompt: 'REVIEW_MODE: SPEC_DOCUMENT\nREVIEW_PHASE: INITIAL' },
+              { TypeName: 'reviewer', Prompt: 'REVIEW_MODE: PLAN_DOCUMENT\nREVIEW_PHASE: INITIAL' },
+            ],
+          },
+        },
+      },
+      env,
+    );
+    assert.deepEqual(
+      runHook(
+        STOP_SCRIPT,
+        { conversationId: 'conv-precise-both', terminationReason: 'NO_TOOL_CALL', continuationActive: false },
         env,
       ),
       {},

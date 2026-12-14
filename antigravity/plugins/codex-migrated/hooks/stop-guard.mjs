@@ -1,10 +1,10 @@
 #!/usr/bin/env node
 import { closeSync, openSync, readSync, statSync } from 'node:fs';
 import {
+  getConversationId,
   isDirectExecution,
-  readConversationState,
   readStdinJson,
-  writeConversationState,
+  updateConversationState,
   writeJson,
 } from './lib/hook-utils.mjs';
 
@@ -241,53 +241,59 @@ export function handleStop(input) {
     return {};
   }
 
-  const conversationId = input.conversationId ?? 'default';
-  const state = readConversationState(conversationId);
+  const conversationId = getConversationId(input);
+  let computedDecision;
+  const lockedDecision = updateConversationState(conversationId, (state) => {
+    const pendingDoc = state.pendingStopDocReview;
+    const hasDoc = Array.isArray(pendingDoc?.modes) && pendingDoc.modes.length > 0;
+    if (hasDoc) {
+      // 消费并清除待办，作为防死循环的双重保障
+      state.pendingStopDocReview = null;
 
-  const pendingDoc = state.pendingStopDocReview;
-  const hasDoc = Array.isArray(pendingDoc?.modes) && pendingDoc.modes.length > 0;
-  if (hasDoc) {
-    // 消费并清除待办，作为防死循环的双重保障
-    state.pendingStopDocReview = null;
-    writeConversationState(conversationId, state);
+      const modeText = pendingDoc.modes.map((m) => `REVIEW_MODE: ${m}`).join(' / ');
+      const pathText = Array.isArray(pendingDoc.paths) ? pendingDoc.paths.join(', ') : '';
 
-    const modeText = pendingDoc.modes.map((m) => `REVIEW_MODE: ${m}`).join(' / ');
-    const pathText = Array.isArray(pendingDoc.paths) ? pendingDoc.paths.join(', ') : '';
+      computedDecision = {
+        decision: 'continue',
+        reason: `[Superpowers 文档审查未执行提醒] 本轮修改了 ${pathText}，尚未检测到派发只读 reviewer 审查（${modeText}）。请按门禁要求派发 reviewer 审查后再继续或结束。`,
+      };
+      return computedDecision;
+    }
 
-    return {
+    const latest = readLatestPlannerResponse(input.transcriptPath);
+    if (!latest || !latest.content) {
+      computedDecision = {};
+      return computedDecision;
+    }
+
+    if (latest.stepIndex !== null && state.lastAskQuestionGuardStep === latest.stepIndex) {
+      computedDecision = {};
+      return computedDecision;
+    }
+
+    const missedKind = classifyMissedAskQuestion(latest.content);
+    if (!missedKind) {
+      computedDecision = {};
+      return computedDecision;
+    }
+
+    if (latest.stepIndex !== null) {
+      state.lastAskQuestionGuardStep = latest.stepIndex;
+    }
+
+    const reason =
+      missedKind === 'dangling_colon'
+        ? '[选项提问门禁提醒] 本轮回复以冒号引出待确认或待选择事项，但未附问题也未调用 ask_question 就结束了。若需用户抉择，请直接调用 ask_question 弹出选项卡片（推荐项置顶加 (Recommended)）；若只需普通文本追问，请补全具体问题，不必重复前文。'
+        : '[选项提问门禁提醒] 本轮回复列出了多个方案或选项并在末尾询问用户选择，但未调用 ask_question。请直接调用 ask_question 弹出选项卡片（推荐项置顶加 (Recommended)），不必重复前面的方案正文。';
+
+    computedDecision = {
       decision: 'continue',
-      reason: `[Superpowers 文档审查未执行提醒] 本轮修改了 ${pathText}，尚未检测到派发只读 reviewer 审查（${modeText}）。请按门禁要求派发 reviewer 审查后再继续或结束。`,
+      reason,
     };
-  }
+    return computedDecision;
+  });
 
-  const latest = readLatestPlannerResponse(input.transcriptPath);
-  if (!latest || !latest.content) {
-    return {};
-  }
-
-  if (latest.stepIndex !== null && state.lastAskQuestionGuardStep === latest.stepIndex) {
-    return {};
-  }
-
-  const missedKind = classifyMissedAskQuestion(latest.content);
-  if (!missedKind) {
-    return {};
-  }
-
-  if (latest.stepIndex !== null) {
-    state.lastAskQuestionGuardStep = latest.stepIndex;
-    writeConversationState(conversationId, state);
-  }
-
-  const reason =
-    missedKind === 'dangling_colon'
-      ? '[选项提问门禁提醒] 本轮回复以冒号引出待确认或待选择事项，但未附问题也未调用 ask_question 就结束了。若需用户抉择，请直接调用 ask_question 弹出选项卡片（推荐项置顶加 (Recommended)）；若只需普通文本追问，请补全具体问题，不必重复前文。'
-      : '[选项提问门禁提醒] 本轮回复列出了多个方案或选项并在末尾询问用户选择，但未调用 ask_question。请直接调用 ask_question 弹出选项卡片（推荐项置顶加 (Recommended)），不必重复前面的方案正文。';
-
-  return {
-    decision: 'continue',
-    reason,
-  };
+  return lockedDecision ?? computedDecision ?? {};
 }
 
 if (isDirectExecution(import.meta.url)) {

@@ -44,12 +44,9 @@ trigger: always_on
 
 ## 会话级授权与边界持久化（防压缩丢失）
 
-- 当用户在当前会话给出以下指令时，当轮写入 `<artifactDirectoryPath>/session_constraints.md`（使用会话独立目录，不写入业务仓库）：
-  - 覆盖默认规则的授权（如放行单测、启用或禁用 worktree、特殊提交方式）；
-  - 明确的阶段或 Git 提交边界（如本阶段起点 SHA、不可合并的旧提交范围）；
-  - 影响后续执行方式的强约束纠偏。
-- 每条记录保持精简，不写流水账，固定包含：用户原话摘录、生效范围、覆盖的默认规则。后续用户撤销或调整某条约束时，原位标注失效或更新为最新结论。
-- 上下文出现 `<CONTEXT_SUMMARY>`，或 `PreInvocation` Hook 自动重注了 `session_constraints.md` 与早期用户原话时，继续执行前先核对仍有效的用户授权与边界；与默认静态规则冲突时，优先遵守用户明确授权。
+- 用户给出覆盖默认规则授权（如放行单测、启用或禁用 worktree、特殊提交方式）、明确阶段/Git 提交边界或强约束纠偏时，当轮写入 `<artifactDirectoryPath>/session_constraints.md`（使用会话独立目录，不写入业务仓库）。用户明确要求全程只读或禁止写文件时，不创建 `session_constraints.md`、临时脚本或其他落盘材料，仅在当前上下文保留并在回复中复述边界；严禁持久化敏感凭据。
+- 每条记录保持精简，固定包含：用户原话摘录、生效范围、覆盖的默认规则；撤销或调整时原位标注失效或更新。
+- 上下文出现 `<CONTEXT_SUMMARY>`，或 `PreInvocation` Hook 自动重注了 `session_constraints.md` 与早期重要指令时，继续执行前先核对仍有效的用户授权与边界；与默认静态规则冲突时，优先遵守用户明确授权。
 
 ## 大文件读取限制规则
 
@@ -89,7 +86,7 @@ trigger: always_on
 ### 默认规则
 
 1. 默认使用 Node ESM JS：`node -e`、`node --input-type=module -e`、`.mjs`，或已有 `"type": "module"` 项目里的 `.js`。
-2. 脚本超过约 150 行、职责明显不止一个、需要较多外部依赖、或可能复用时，升级为小型 npm 工程，包含 `package.json` 和 `src/` 拆分。
+2. 脚本超过约 150 行时，结合职责、依赖数量和复用需求判断是否拆为带 `package.json` 与 `src/` 的小型 npm 工程。
 3. 依赖优先 Node 生态：zip/xml/图像/PDF/爬虫/CLI parsing 优先考虑 `yauzl`、`yazl`、`fast-xml-parser`、`sharp`、`pdf-lib`、`playwright`、`cheerio`、`commander`/`yargs` 等。
 4. 简单计算或验证也优先用 Node，不默认写 `python3 -c`。
 
@@ -132,8 +129,8 @@ trigger: always_on
 - 未知范围的文件定位、符号检索或调用链事实收集，默认先派 `explorer`；主代理不得先无边界阅读业务代码再形式化派发。
 - `explorer` 只返回可验证证据、绝对路径、影响范围与风险，不修改文件，也不直接给出实现补丁或最终审查结论。
 - 按交付物选择角色：文件、符号和调用链事实交给 `explorer`；需要独立设计职责、接口并说明取舍时交给 `architect`。`architect` 可完成方案所需的有界验证，已有事实足够时不机械补派 `explorer`；主代理负责综合证据与最终横向选择。
-- 已取得证据后，跨模块根因判断、实质修改和审查 finding 修复才派 `general`；范围或风险仍不明确时，继续用 `explorer` 收敛。
-- 仅当目标文件、位置、改法和验证方式都明确，且不涉及跨文件联动、公共 API、共享数据、网络、异步、安全、资源路径或构建链时，主代理可直接完成单文件机械改动；该例外不免除验证与对应 review gate。
+- 用户已选择 `Inline Execution` 时，由主代理直接实现（逐 Task 审查与整分支审查门禁不变）；仅在尚未选定执行流程时按默认职责路由决定是否派发 `general`：已取得证据后的跨模块根因判断、实质修改和审查 finding 修复派 `general`，范围或风险不明时继续用 `explorer` 收敛。
+- 除 `Inline Execution` 外，仅目标文件、位置、改法及验证明确且不涉及跨文件联动、公共 API、共享数据、网络、异步、安全、资源路径或构建链的单文件机械改动可由主代理直接完成；仍须验证并通过对应 review gate。
 
 ### 代码审查门禁
 

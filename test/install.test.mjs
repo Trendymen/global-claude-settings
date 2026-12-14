@@ -138,10 +138,9 @@ test('包脚本提供稳定的检查、快捷同步与全部测试入口', () =>
     'antigravity/plugins/codex-migrated/hooks/no-chrome-bring-to-front.test.mjs',
     'antigravity/plugins/codex-migrated/hooks/post-tool-and-stop.test.mjs',
     'antigravity/plugins/codex-migrated/hooks/pre-invocation-reminders.test.mjs',
-    'antigravity/plugins/codex-migrated/hooks/prefer-node-script.test.mjs',
     'antigravity/plugins/codex-migrated/hooks/safe-git-grep.test.mjs',
   ];
-  assert.equal(expectedTests.length, 30);
+  assert.equal(expectedTests.length, 29);
   assert.equal(pkg.scripts.test, `node --test ${expectedTests.join(' ')}`);
 
   const expectedCheckScripts = [
@@ -195,11 +194,10 @@ test('包脚本提供稳定的检查、快捷同步与全部测试入口', () =>
     'antigravity/plugins/codex-migrated/hooks/no-chrome-bring-to-front.mjs',
     'antigravity/plugins/codex-migrated/hooks/post-tool-tracker.mjs',
     'antigravity/plugins/codex-migrated/hooks/pre-invocation-reminders.mjs',
-    'antigravity/plugins/codex-migrated/hooks/prefer-node-script.mjs',
     'antigravity/plugins/codex-migrated/hooks/safe-git-grep.mjs',
     'antigravity/plugins/codex-migrated/hooks/stop-guard.mjs',
   ];
-  assert.equal(expectedCheckScripts.length, 53);
+  assert.equal(expectedCheckScripts.length, 52);
   const actualCheckScripts = [...pkg.scripts.check.matchAll(/node --check ([^\s&]+)/g)].map((m) => m[1]);
   assert.deepEqual(actualCheckScripts, expectedCheckScripts);
 

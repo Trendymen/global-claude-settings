@@ -37,11 +37,11 @@ trigger: always_on
 
 - 写入或修订 `docs/superpowers/specs/*.md` 后，必须立即派 `reviewer` 执行 `REVIEW_MODE: SPEC_DOCUMENT`；Spec 未获 `Approved` 禁止进入 `writing-plans` 或写入对应 Plan。
 - 写入或修订 `docs/superpowers/plans/*.md` 后，必须立即派 `reviewer` 执行 `REVIEW_MODE: PLAN_DOCUMENT`；Plan 未获 `Approved` 禁止进入 `subagent-driven-development`、`executing-plans` 或实现阶段。
-- 文档审查的 Critical / Important finding 必须修复；修订后通过 `send_message` 复用原 `reviewer` 的 `conversationId` 执行 `REVIEW_PHASE: RE_REVIEW`。用户审阅不能替代独立 reviewer。
+- 文档审查的 Critical / Important finding 必须修复；修订后优先通过 `send_message` 复用原 `reviewer` 的 `conversationId` 执行 `REVIEW_PHASE: RE_REVIEW`，`reviewer` 在完成所选 mode 后一次性输出正式报告。用户审阅不能替代独立 reviewer。
 
 ## Architectural 任务的 SDD 恢复材料
 
-- 所有经 `brainstorming` 判定为 **Architectural** 的任务，在 Spec 和 Plan 获批并进入实施后，无论用户选择 `Inline Execution` 还是 `subagent-driven-development`，都必须按 SDD 的恢复机制维护当前 Plan 专属的本地 workspace；Inline 只决定由主代理实现，不得作为省略 ledger 或过程材料的理由，也不得因为创建 SDD workspace 自动改成子代理执行。
+- 所有经 `brainstorming` 判定为 **Architectural** 的任务，在 Spec 和 Plan 获批并进入实施后，无论用户选择 `Inline Execution` 还是 `subagent-driven-development`，都必须按 SDD 的恢复机制维护当前 Plan 专属的本地 workspace；Inline 只决定由主代理直接实现，不得作为省略 ledger、过程材料或逐 Task 独立审查的理由，也不得因为创建 SDD workspace 自动改成子代理执行。
 - 第一次实施动作前，优先运行当前 `subagent-driven-development` skill 提供的 `scripts/sdd-workspace <PLAN_FILE>` 获取 workspace，禁止手写猜测目录；workspace 必须与 Plan 一一对应，其他 Plan 的目录和旧的 `.superpowers/sdd/progress.md` 不得复用。若接手的是已经开始但缺少 workspace 的 Architectural 任务，必须在下一次代码动作前补建，并只根据 Git、当前 Review 和真实验证证据回填；无法核实的内容明确标为未知，禁止伪造完成记录。
 - workspace 至少维护以下本地过程材料：
   - `progress.md`：首行严格写为 `# SDD ledger — plan: <plan file path>`；持续记录每个 Task 的 `pending / in progress / fix round / complete`、提交 SHA、Review scope 与 patch hash、验证命令和结果、未关闭 finding、residual risk、暂停原因及恢复入口。只有提交与门禁证据真实存在时才能写 `complete`。

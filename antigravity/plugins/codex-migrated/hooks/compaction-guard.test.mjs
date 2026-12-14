@@ -9,6 +9,7 @@ import {
   MAX_EARLY_USER_INPUTS_CHARS,
   MAX_SINGLE_USER_INPUT_CHARS,
   buildConstraintPersistReminder,
+  containsSensitiveContent,
   countCheckpointsFast,
   evaluateCompactionGuard,
   extractEarlyUserInputs,
@@ -16,6 +17,8 @@ import {
   formatEarlyUserInputs,
   isConstraintPersistenceTrigger,
   readSessionConstraints,
+  sanitizeRecordedUserPrompts,
+  selectImportantUserPrompt,
 } from './lib/compaction-guard.mjs';
 
 function makeUserInputLine(content, step = 1) {
@@ -234,8 +237,10 @@ test('extractEarlyUserInputs / readSessionConstraints / formatEarlyUserInputs: �
     for (let i = 1; i <= 14; i++) {
       const content =
         i === 2
-          ? `<USER_REQUEST>\n${'超长请求内容'.repeat(120)}\n</USER_REQUEST>`
-          : `<USER_REQUEST>\n第 ${i} 轮指令\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: 2026-12-08T10:00:00+08:00.\n</ADDITIONAL_METADATA>`;
+          ? `<USER_REQUEST>\n本会话禁止修改代码，${'超长请求内容'.repeat(120)}\n</USER_REQUEST>`
+          : i <= 4
+            ? `<USER_REQUEST>\n第 ${i} 轮指令：本会话禁止修改业务仓库\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: 2026-12-08T10:00:00+08:00.\n</ADDITIONAL_METADATA>`
+            : `<USER_REQUEST>\n第 ${i} 轮普通请求\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: 2026-12-08T10:00:00+08:00.\n</ADDITIONAL_METADATA>`;
       lines.push(makeUserInputLine(content, i));
       if (i === 3) {
         lines.push('{corrupted json line');
@@ -247,7 +252,8 @@ test('extractEarlyUserInputs / readSessionConstraints / formatEarlyUserInputs: �
     lines.push(makeUserInputLine('<USER_REQUEST>\n压缩后的第 15 轮\n</USER_REQUEST>', 101));
     writeFileSync(transcriptPath, `${lines.join('\n')}\n`, 'utf8');
 
-    // 支持带首尾空白的 transcriptPath
+    // 支持带首尾空白的 transcriptPath；仅保留挤出窗口的高信号约束并按轮次降序
+    assert.equal(MAX_EARLY_USER_INPUTS_CHARS, 1400);
     const extracted = extractEarlyUserInputs(`  ${transcriptPath}  `);
     assert.equal(extracted.ok, true);
     assert.equal(extracted.checkpointCount, 1);
@@ -255,10 +261,10 @@ test('extractEarlyUserInputs / readSessionConstraints / formatEarlyUserInputs: �
     assert.equal(extracted.earlyUserInputs.length, 4);
     assert.deepEqual(
       extracted.earlyUserInputs.map((e) => e.turnIndex),
-      [1, 2, 3, 5],
+      [5, 3, 2, 1],
     );
-    assert.equal(extracted.earlyUserInputs[0].text, '第 1 轮指令');
-    assert.equal(extracted.earlyUserInputs[3].text, '第 4 轮指令');
+    assert.equal(extracted.earlyUserInputs[0].text, '第 4 轮指令：本会话禁止修改业务仓库');
+    assert.equal(extracted.earlyUserInputs[3].text, '第 1 轮指令：本会话禁止修改业务仓库');
 
     // 小数 windowSize 向下取整，evictedCount 为整数
     const frac = extractEarlyUserInputs(transcriptPath, { windowSize: 12.7 });
@@ -267,9 +273,9 @@ test('extractEarlyUserInputs / readSessionConstraints / formatEarlyUserInputs: �
 
     // 单条与总量截断严格受限
     const formatted = formatEarlyUserInputs(extracted.earlyUserInputs, { transcriptPath });
-    const secondLine = formatted.text.split('\n')[1];
-    assert.ok(secondLine.length <= MAX_SINGLE_USER_INPUT_CHARS + 8);
-    assert.ok(secondLine.endsWith('…'));
+    const longLine = formatted.text.split('\n').find((ln) => ln.startsWith('[#2] '));
+    assert.ok(longLine && longLine.length <= MAX_SINGLE_USER_INPUT_CHARS + 8);
+    assert.ok(longLine.endsWith('…'));
 
     const manyEntries = Array.from({ length: 40 }, (_, i) => ({
       turnIndex: i + 1,
@@ -335,7 +341,14 @@ test('evaluateCompactionGuard: 缺失路径容错、自定义 windowSize 标题�
 
     // 构造 5 轮 USER_INPUT + 1 次 CHECKPOINT，自定义 windowSize=3
     const transcriptPath = path.join(tmp, 'retry.jsonl');
-    const lines = [1, 2, 3, 4, 5].map((i) => makeUserInputLine(`<USER_REQUEST>\n第 ${i} 轮\n</USER_REQUEST>`, i));
+    const lines = [1, 2, 3, 4, 5].map((i) =>
+      makeUserInputLine(
+        i <= 2
+          ? `<USER_REQUEST>\n第 ${i} 轮：本会话禁止修改代码\n</USER_REQUEST>`
+          : `<USER_REQUEST>\n第 ${i} 轮普通请求\n</USER_REQUEST>`,
+        i,
+      ),
+    );
     lines.push(makeCheckpointLine(50));
     writeFileSync(transcriptPath, `${lines.join('\n')}\n`, 'utf8');
 
@@ -360,9 +373,9 @@ test('evaluateCompactionGuard: 缺失路径容错、自定义 windowSize 标题�
 
     // 第二次：恢复可读后（即便 countCheckpointsFast 命中 stat 缓存）自动重试成功，且标题反映 windowSize=3
     const retried = evaluateCompactionGuard({ transcriptPath }, state, { windowSize: 3 });
-    assert.match(retried.message, /已被 3 条滑动窗口挤出的早期用户原始指令（压缩前共 5 轮，共 2 条）/);
-    assert.match(retried.message, /\[#1\] 第 1 轮/);
-    assert.match(retried.message, /\[#2\] 第 2 轮/);
+    assert.match(retried.message, /已被 3 条滑动窗口挤出的早期重要指令（压缩前共 5 轮，共 2 条）/);
+    assert.match(retried.message, /\[#1\] 第 1 轮：本会话禁止修改代码/);
+    assert.match(retried.message, /\[#2\] 第 2 轮：本会话禁止修改代码/);
     assert.doesNotMatch(retried.message, /\[#3\]/);
     assert.equal(state.compactionGuard.lastInjectedCheckpointCount, 1);
 
@@ -435,4 +448,103 @@ test('isConstraintPersistenceTrigger & buildConstraintPersistReminder: 命中混
 
   const withoutPath = buildConstraintPersistReminder('本次任务许可全面自动化测试', '');
   assert.match(withoutPath, /<artifactDirectoryPath>\/session_constraints\.md/);
+});
+
+test('敏感内容过滤、高信号指令筛选、sanitizeRecordedUserPrompts 与 session_constraints.md 脱敏', () => {
+  const secretToken = 'EXAMPLE_SECRET_987654321';
+  const sensitiveSamples = [
+    `OPENAI_API_KEY=${secretToken}`,
+    `access_token: ${secretToken}`,
+    `密码：MyPass123456`,
+    `Authorization: Bearer abcdef1234567890`,
+    `sk-proj-1234567890abcdef`,
+    `ghp_1234567890abcdef`,
+    `github_pat_1234567890abcdef`,
+    `eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signature123456`,
+    '-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA\n-----END RSA PRIVATE KEY-----',
+    '联系邮箱 dev.tester@example.com',
+    '手机号 13812345678',
+  ];
+  for (const sample of sensitiveSamples) {
+    assert.equal(containsSensitiveContent(sample), true, `应识别敏感内容: ${sample}`);
+    assert.equal(selectImportantUserPrompt(`本会话禁止修改代码，${sample}`), '', `敏感输入不应保留: ${sample}`);
+  }
+
+  assert.equal(containsSensitiveContent('本会话放行单测，不要修改业务仓库'), false);
+  assert.equal(selectImportantUserPrompt('帮我看看今天天气怎么样'), '');
+  assert.equal(selectImportantUserPrompt('为什么默认禁止提交测试文件？'), '');
+  assert.match(
+    selectImportantUserPrompt('你好。\n本会话禁止修改代码。\n记住以后优先核对路径。'),
+    /本会话禁止修改代码。\n记住以后优先核对路径。/,
+  );
+
+  // sanitizeRecordedUserPrompts 清理 lastUserInput、闲聊与敏感记录
+  const legacyState = {
+    lastUserInput: `API_KEY=${secretToken}`,
+    userPrompts: [
+      { turnIndex: 1, text: `本会话禁止修改代码，API_KEY=${secretToken}` },
+      { turnIndex: 2, text: '普通闲聊消息' },
+      { turnIndex: 3, text: '本会话放行单测，不修改业务仓库' },
+    ],
+  };
+  sanitizeRecordedUserPrompts(legacyState);
+  assert.equal(legacyState.lastUserInput, undefined);
+  assert.equal(legacyState.userPrompts[0].text, undefined);
+  assert.equal(legacyState.userPrompts[1].text, undefined);
+  assert.equal(legacyState.userPrompts[2].text, '本会话放行单测，不修改业务仓库');
+
+  // transcript 提取与 session_constraints.md 均过滤敏感信息，且明确边界优先于强纠偏
+  const tmp = mkdtempSync(path.join(tmpdir(), 'hook-cg-sensitive-'));
+  try {
+    const transcriptPath = path.join(tmp, 'sensitive.jsonl');
+    const artifactDir = path.join(tmp, 'artifacts');
+    mkdirSync(artifactDir, { recursive: true });
+
+    const prompts = [
+      `本会话禁止修改代码，API_KEY=${secretToken}`,
+      '记住以后每次优先核对任务范围',
+      '本会话禁止修改文件',
+      '普通请求：看看状态',
+      ...Array.from({ length: 10 }, (_, idx) => `最近普通请求 ${idx + 1}`),
+    ];
+    const lines = prompts.map((text, idx) => makeUserInputLine(`<USER_REQUEST>\n${text}\n</USER_REQUEST>`, idx + 1));
+    lines.push(makeCheckpointLine(99));
+    writeFileSync(transcriptPath, `${lines.join('\n')}\n`, 'utf8');
+
+    const constraintsPath = path.join(artifactDir, 'session_constraints.md');
+    writeFileSync(
+      constraintsPath,
+      [
+        '- 本会话放行单测',
+        `- Cookie: ${secretToken}`,
+        '密码:',
+        'next-line-secret-value',
+        '-----BEGIN PRIVATE KEY-----',
+        'PRIVATE_KEY_BODY_LINE',
+        '-----END PRIVATE KEY-----',
+        '- 禁止修改业务仓库',
+      ].join('\n'),
+      'utf8',
+    );
+
+    const constraints = readSessionConstraints(artifactDir);
+    assert.match(constraints.content, /本会话放行单测/);
+    assert.match(constraints.content, /禁止修改业务仓库/);
+    assert.doesNotMatch(constraints.content, new RegExp(secretToken));
+    assert.doesNotMatch(constraints.content, /next-line-secret-value|PRIVATE_KEY_BODY_LINE/);
+
+    const state = {};
+    const res = evaluateCompactionGuard({ transcriptPath, artifactDirectoryPath: artifactDir }, state);
+    assert.match(res.message, /本会话放行单测/);
+    assert.match(res.message, /本会话禁止修改文件/);
+    assert.match(res.message, /记住以后每次优先核对任务范围/);
+    assert.ok(
+      res.message.indexOf('本会话禁止修改文件') < res.message.indexOf('记住以后每次优先核对任务范围'),
+      '明确边界约束应排在强纠偏之前',
+    );
+    assert.doesNotMatch(res.message, new RegExp(secretToken));
+    assert.doesNotMatch(res.message, /普通请求/);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
 });

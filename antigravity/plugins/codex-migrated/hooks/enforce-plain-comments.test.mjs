@@ -102,17 +102,17 @@ test('write_file: 拦截黑话、无意义 @returns 与过长 JSDoc 首句，放
     assert.match(res.reason, /无意义 @returns/);
   }
 
-  // 4. JSDoc 首句长定语、无停顿长句与总字数超限拦截
+  // 4. JSDoc 首句无停顿长句与总字数超限拦截；长度合规的首句不因连接词数量误拦
   const longClause = '/**\n * 启动弹窗关闭缩小动画结束后恢复关闭前缩放与最新分辨率适配。\n */\nfunction a() {}\n';
   assert.match(
     handleEnforcePlainComments(makeWritePayload('/repo/src/Popup.ts', longClause)).reason ?? '',
     /JSDoc 首句过长/,
   );
 
-  const stacked = '/**\n * 启动弹窗关闭动画并恢复缩放与位置及通知上层。\n */\nfunction b() {}\n';
-  assert.match(
-    handleEnforcePlainComments(makeWritePayload('/repo/src/Popup.ts', stacked)).reason ?? '',
-    /JSDoc 长定语堆叠/,
+  const stackedAllowed = '/**\n * 对比本地与远端的目录及文件并列出修改项。\n */\nfunction b() {}\n';
+  assert.deepEqual(
+    handleEnforcePlainComments(makeWritePayload('/repo/src/Popup.ts', stackedAllowed)),
+    { decision: 'allow' },
   );
 
   const longTotal =

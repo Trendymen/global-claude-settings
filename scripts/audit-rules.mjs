@@ -590,11 +590,6 @@ export function auditRepositoryRules({
         'plain-comments-matcher-mismatch',
       );
       checkRequiredTokens(
-        'codex-migrated-prefer-node-script',
-        ['run_command', 'edit_file', 'write_file'],
-        'prefer-node-matcher-mismatch',
-      );
-      checkRequiredTokens(
         'codex-migrated-safe-git-grep',
         ['run_command'],
         'safe-git-grep-matcher-mismatch',
@@ -766,7 +761,7 @@ export function auditRepositoryRules({
   }
 
   // 记录已知能力级单端独占 Hook 供巡检观察（info 级不阻断）
-  const agOnlyHooks = ['enforce-chinese-ui.mjs', 'prefer-node-script.mjs'].filter((name) => agHookRegistered.has(name));
+  const agOnlyHooks = ['enforce-chinese-ui.mjs'].filter((name) => agHookRegistered.has(name));
   const codexOnlyHooks = ['subagent-review-tracker.mjs'].filter((name) => codexHookRegistered.has(name));
   if (agOnlyHooks.length > 0 || codexOnlyHooks.length > 0) {
     addFinding(

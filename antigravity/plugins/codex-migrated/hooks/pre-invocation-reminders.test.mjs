@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { appendFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -228,7 +228,15 @@ test('pre-invocation: 无压缩跳过（含 >10 条用户输入与约束文件�
     // 2. 第 1 次 CHECKPOINT：无 session_constraints.md 且压缩前 USER_INPUT <= 10，不注入无意义噪音
     const initialLines = [];
     for (let i = 1; i <= 8; i++) {
-      initialLines.push(makeTranscriptUserLine(`第 ${i} 轮原始请求`, i));
+      const text =
+        i === 1
+          ? '第 1 轮原始请求：本会话禁止修改业务仓库'
+          : i === 2
+            ? '第 2 轮敏感请求：本会话禁止修改代码，OPENAI_API_KEY=EXAMPLE_SECRET_123456'
+            : i === 3
+              ? '第 3 轮原始请求：记住以后每次优先核对变更范围'
+              : `第 ${i} 轮普通请求`;
+      initialLines.push(makeTranscriptUserLine(text, i));
     }
     initialLines.push(makeTranscriptCheckpointLine(100));
     writeFileSync(transcriptPath, `${initialLines.join('\n')}\n`, 'utf8');
@@ -245,9 +253,13 @@ test('pre-invocation: 无压缩跳过（含 >10 条用户输入与约束文件�
     );
     assert.deepEqual(cp1, {});
 
-    // 3. 写入 session_constraints.md 并发生第 2 次 CHECKPOINT（此时压缩前仍 <= 10 条）
+    // 3. 写入 session_constraints.md（含敏感行）并发生第 2 次 CHECKPOINT（此时压缩前仍 <= 10 条）
     const constraintsPath = path.join(artifactDir, 'session_constraints.md');
-    writeFileSync(constraintsPath, '- 本次任务许可全面自动化测试，并主仓库追踪\n', 'utf8');
+    writeFileSync(
+      constraintsPath,
+      '- 本次任务许可全面自动化测试，并主仓库追踪\n- Bearer EXAMPLE_TOKEN_99887766\n',
+      'utf8',
+    );
     appendFileSync(
       transcriptPath,
       [
@@ -272,6 +284,7 @@ test('pre-invocation: 无压缩跳过（含 >10 条用户输入与约束文件�
     const cp2Msg = cp2.injectSteps[0].systemMessage.systemMessage;
     assert.match(cp2Msg, /第 2 次 CHECKPOINT 压缩/);
     assert.match(cp2Msg, /本次任务许可全面自动化测试，并主仓库追踪/);
+    assert.doesNotMatch(cp2Msg, /EXAMPLE_TOKEN_99887766/);
     assert.doesNotMatch(cp2Msg, /已被 10 条滑动窗口挤出/);
 
     // 同一 CHECKPOINT 下重复调用及追加普通日志均不重复注入
@@ -332,10 +345,11 @@ test('pre-invocation: 无压缩跳过（含 >10 条用户输入与约束文件�
     const cp3Msg = cp3.injectSteps[0].systemMessage.systemMessage;
     assert.match(cp3Msg, /第 3 次 CHECKPOINT 压缩/);
     assert.match(cp3Msg, /会话持久化约束/);
-    assert.match(cp3Msg, /已被 10 条滑动窗口挤出的早期用户原始指令/);
-    assert.match(cp3Msg, /\[#1\] 第 1 轮原始请求/);
-    assert.match(cp3Msg, /\[#3\] 第 3 轮原始请求/);
-    assert.doesNotMatch(cp3Msg, /\[#4\] 第 4 轮原始请求/);
+    assert.match(cp3Msg, /已被 10 条滑动窗口挤出的早期重要指令/);
+    assert.match(cp3Msg, /\[#1\] 第 1 轮原始请求：本会话禁止修改业务仓库/);
+    assert.match(cp3Msg, /\[#3\] 第 3 轮原始请求：记住以后每次优先核对变更范围/);
+    assert.doesNotMatch(cp3Msg, /EXAMPLE_SECRET_123456/);
+    assert.doesNotMatch(cp3Msg, /第 4 轮普通请求/);
     assert.doesNotMatch(cp3Msg, /ADDITIONAL_METADATA/);
   } finally {
     rmSync(tmp, { recursive: true, force: true });
@@ -400,6 +414,24 @@ test('pre-invocation: 高信号授权触发持久化提醒并按 promptHash 去�
       ),
       {},
     );
+
+    // 空 conversationId 不得读取或污染 default.json，但独立的高信号提醒仍正常输出
+    const stateDir = path.join(dataDir, 'state');
+    mkdirSync(stateDir, { recursive: true });
+    const defaultStatePath = path.join(stateDir, 'default.json');
+    writeFileSync(defaultStatePath, JSON.stringify({ sentinel: 'untouched' }), 'utf8');
+    const withoutId = runHook(
+      HOOK_SCRIPT,
+      {
+        cwd: plainDir,
+        artifactDirectoryPath: artifactDir,
+        lastUserInput: '本次任务许可全面自动化测试',
+      },
+      env,
+    );
+    assert.equal(withoutId.injectSteps?.length, 1);
+    assert.match(withoutId.injectSteps[0].systemMessage.systemMessage, /会话约束持久化提醒/);
+    assert.deepEqual(JSON.parse(readFileSync(defaultStatePath, 'utf8')), { sentinel: 'untouched' });
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }

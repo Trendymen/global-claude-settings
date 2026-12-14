@@ -1,18 +1,40 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { execFileSync, spawn } from 'node:child_process';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  utimesSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import {
+  getConversationId,
   getCreatorFrameworkRoot,
   getGitInfo,
+  getStateFilePath,
   isDirectExecution,
   isPathInside,
   isSamePath,
+  readConversationState,
+  sanitizeConversationId,
+  updateConversationState,
+  writeConversationState,
 } from './lib/hook-utils.mjs';
+
+const HOOK_UTILS_URL = pathToFileURL(
+  path.join(path.dirname(fileURLToPath(import.meta.url)), 'lib', 'hook-utils.mjs'),
+).href;
 
 const nativeRealpath = realpathSync.native ?? realpathSync;
 
@@ -238,4 +260,188 @@ test('getGitInfo 隔离宿主 GIT_DIR/GIT_WORK_TREE 污染且兼容 linked workt
     else process.env.GIT_WORK_TREE = prevGitWorkTree;
     rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+async function withTempPluginData(fn) {
+  const root = mkdtempSync(path.join(tmpdir(), 'ag-hook-state-'));
+  const dataDir = path.join(root, 'plugin-data');
+  const prev = process.env.PLUGIN_DATA;
+  process.env.PLUGIN_DATA = dataDir;
+  try {
+    return await fn({ root, dataDir, stateDir: path.join(dataDir, 'state') });
+  } finally {
+    if (prev === undefined) delete process.env.PLUGIN_DATA;
+    else process.env.PLUGIN_DATA = prev;
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
+test('conversationId 提取清洗、空 ID 绝不读写 default 状态文件，保留名安全转义', async () => {
+  await withTempPluginData(({ stateDir }) => {
+    assert.equal(getConversationId({ conversationId: 'conv-1', conversation_id: 'conv-2' }), 'conv-1');
+    assert.equal(getConversationId({ conversation_id: 'conv-2' }), 'conv-2');
+    assert.equal(getConversationId({ conversationId: 42 }), '42');
+    assert.equal(getConversationId({}), '');
+    assert.equal(getConversationId({ conversationId: '   ' }), '');
+
+    assert.equal(sanitizeConversationId(''), '');
+    assert.equal(sanitizeConversationId('   '), '');
+    assert.equal(sanitizeConversationId(null), '');
+    assert.equal(sanitizeConversationId(undefined), '');
+    const safe = sanitizeConversationId('../evil/../../conv:id');
+    assert.equal(safe.includes('/'), false);
+    assert.equal(safe.includes('..'), false);
+    assert.equal(sanitizeConversationId('CON'), '_CON');
+    assert.equal(sanitizeConversationId('nul'), '_nul');
+    assert.equal(sanitizeConversationId('com1.json'), '_com1.json');
+    assert.equal(sanitizeConversationId('LPT9'), '_LPT9');
+
+    assert.equal(getStateFilePath(''), '');
+    assert.equal(getStateFilePath('   '), '');
+
+    writeConversationState('default', { sentinel: true });
+    assert.deepEqual(readConversationState(''), {});
+    assert.deepEqual(readConversationState('   '), {});
+    assert.equal(writeConversationState('', { leaked: true }), false);
+    assert.equal(
+      updateConversationState('', (state) => {
+        state.leaked = true;
+        return 'ephemeral';
+      }),
+      'ephemeral',
+    );
+    assert.deepEqual(readConversationState('default'), { sentinel: true });
+    assert.equal(existsSync(path.join(stateDir, '.json')), false);
+  });
+});
+
+test('状态写盘支持原子替换、0700/0600 权限、过期清理、软链保护、瞬态重试与 lockToken 校验', async () => {
+  await withTempPluginData(async ({ root, dataDir, stateDir }) => {
+    // 1. 原子写盘、权限与 7 天过期清理
+    mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+    const staleFile = path.join(stateDir, 'stale-conv.json');
+    writeFileSync(staleFile, JSON.stringify({ old: true }), { mode: 0o600 });
+    const eightDaysAgo = new Date(Date.now() - 8 * 24 * 60 * 60 * 1000);
+    utimesSync(staleFile, eightDaysAgo, eightDaysAgo);
+
+    const recentFile = path.join(stateDir, 'recent-conv.json');
+    writeFileSync(recentFile, JSON.stringify({ recent: true }), { mode: 0o600 });
+
+    const externalFile = path.join(root, 'external.json');
+    writeFileSync(externalFile, '{"keep":true}', 'utf8');
+    utimesSync(externalFile, eightDaysAgo, eightDaysAgo);
+    const symlinkJson = path.join(stateDir, 'old-link.json');
+    symlinkSync(externalFile, symlinkJson);
+
+    assert.equal(writeConversationState('conv-perm', { ok: true }), true);
+    const stateFile = path.join(stateDir, 'conv-perm.json');
+    const files = readdirSync(stateDir);
+    assert.equal(files.some((name) => name.startsWith('.tmp-')), false);
+    assert.equal(files.includes('stale-conv.json'), false);
+    assert.equal(files.includes('recent-conv.json'), true);
+    assert.equal(existsSync(symlinkJson), true);
+    assert.equal(existsSync(externalFile), true);
+    if (process.platform !== 'win32') {
+      assert.equal(statSync(stateDir).mode & 0o777, 0o700);
+      assert.equal(statSync(stateFile).mode & 0o777, 0o600);
+    }
+
+    // 2. chmod 遇 EPERM 容错，rename 遇 EBUSY 重试后成功
+    let renameCalls = 0;
+    const resilientOk = writeConversationState(
+      'conv-resilient',
+      { v: 1 },
+      {
+        chmod: () => {
+          const err = new Error('Operation not permitted');
+          err.code = 'EPERM';
+          throw err;
+        },
+        rename: (src, dst) => {
+          renameCalls += 1;
+          if (renameCalls <= 2) {
+            const err = new Error('Resource busy');
+            err.code = 'EBUSY';
+            throw err;
+          }
+          renameSync(src, dst);
+        },
+      },
+    );
+    assert.equal(resilientOk, true);
+    assert.equal(renameCalls, 3);
+    assert.deepEqual(readConversationState('conv-resilient'), { v: 1 });
+
+    // 3. 锁被占用时不执行 updater；过期锁可回收；释放锁时校验 lockToken 不误删他人新锁
+    writeConversationState('conv-locked', { value: 1 });
+    const heldLockPath = path.join(stateDir, 'conv-locked.lock');
+    writeFileSync(heldLockPath, 'other-owner-token\n', 'utf8');
+    let called = false;
+    assert.equal(
+      updateConversationState(
+        'conv-locked',
+        (state) => {
+          called = true;
+          state.value = 2;
+        },
+        { maxAttempts: 1, staleMs: 60_000 },
+      ),
+      undefined,
+    );
+    assert.equal(called, false);
+    assert.deepEqual(readConversationState('conv-locked'), { value: 1 });
+
+    // 过期锁自动回收
+    const staleLockPath = path.join(stateDir, 'conv-stale-lock.lock');
+    writeFileSync(staleLockPath, '999999:0:deadbeef\n', 'utf8');
+    const staleTime = new Date(Date.now() - 30 * 1000);
+    utimesSync(staleLockPath, staleTime, staleTime);
+    const recovered = updateConversationState('conv-stale-lock', (state) => {
+      state.recovered = true;
+      return 'ok';
+    });
+    assert.equal(recovered, 'ok');
+    assert.equal(existsSync(staleLockPath), false);
+
+    // 持锁回调期间锁文件被其他进程接管（token 已变更）时，释放锁绝不能误删新锁
+    const tokenLockPath = path.join(stateDir, 'conv-token-check.lock');
+    updateConversationState('conv-token-check', (state) => {
+      state.step = 1;
+      writeFileSync(tokenLockPath, 'replaced-by-another-process\n', 'utf8');
+    });
+    assert.equal(existsSync(tokenLockPath), true, 'lockToken 不匹配时不得误删已被接管的锁文件');
+    rmSync(tokenLockPath, { force: true });
+
+    // 4. 4 个并发子进程写入同一 conversationId 不丢字段
+    const workerScript = `
+      import { updateConversationState } from ${JSON.stringify(HOOK_UTILS_URL)};
+      const idx = process.argv[1];
+      updateConversationState('conv-concurrent', (state) => {
+        state['worker_' + idx] = true;
+        state.counter = (state.counter ?? 0) + 1;
+      });
+    `;
+    const workers = [0, 1, 2, 3].map(
+      (idx) =>
+        new Promise((resolve, reject) => {
+          const child = spawn(process.execPath, ['--input-type=module', '-e', workerScript, String(idx)], {
+            env: { ...process.env, PLUGIN_DATA: dataDir },
+            stdio: 'inherit',
+          });
+          child.on('error', reject);
+          child.on('exit', (code) => {
+            if (code === 0) resolve();
+            else reject(new Error(`worker ${idx} exited with code ${code}`));
+          });
+        }),
+    );
+    await Promise.all(workers);
+
+    const merged = readConversationState('conv-concurrent');
+    assert.equal(merged.counter, 4);
+    assert.equal(merged.worker_0, true);
+    assert.equal(merged.worker_1, true);
+    assert.equal(merged.worker_2, true);
+    assert.equal(merged.worker_3, true);
+  });
 });

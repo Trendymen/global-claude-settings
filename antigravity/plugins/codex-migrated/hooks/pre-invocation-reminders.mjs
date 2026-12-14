@@ -3,17 +3,18 @@ import {
   buildConstraintPersistReminder,
   evaluateCompactionGuard,
   extractUserRequestText,
+  sanitizeRecordedUserPrompts,
 } from './lib/compaction-guard.mjs';
 import {
+  getConversationId,
   getCreatorFrameworkRoot,
   getGitInfo,
   isDirectExecution,
   normalizeFsPath,
-  readConversationState,
   readStdinJson,
   resolveCandidateCwds,
   sha256,
-  writeConversationState,
+  updateConversationState,
   writeJson,
 } from './lib/hook-utils.mjs';
 
@@ -98,23 +99,12 @@ function buildDocReviewText(docReview) {
   return lines.join('\n');
 }
 
-function buildPreferNodeText(preferNode) {
-  const reason = typeof preferNode?.reason === 'string' ? preferNode.reason : '';
-  if (!reason) return '';
-  return `[脚本语言优先级] ${reason}。按全局规则，CLI 内联脚本与落盘脚本默认优先 Node ESM JS（node --input-type=module、.mjs 或 type=module 的 .js）；必要时升级为 npm 工程。例外仅限：用户明确指定 Python、当前是在成熟 Python 项目内扩展、或任务强依赖 Python 生态。若例外不成立，请改用 Node；若坚持 Python，请在回复中简述命中的例外。`;
-}
-
-export function handlePreInvocation(input) {
-  if (!input || typeof input !== 'object') return {};
-
-  const conversationId = input.conversationId ?? 'default';
-  const state = readConversationState(conversationId);
-  let dirty = false;
+function collectPreInvocationMessages(input, state) {
   const messages = [];
+  sanitizeRecordedUserPrompts(state);
 
-  // 0. 压缩感知与防失忆原文重注（每次新 CHECKPOINT 仅注入 1 次）
+  // 0. 压缩感知与防失忆重要指令重注（每次新 CHECKPOINT 仅注入 1 次）
   const compaction = evaluateCompactionGuard(input, state);
-  if (compaction.dirty) dirty = true;
   if (compaction.message) messages.push(compaction.message);
 
   // 1. Superpowers 技能分流提醒与高信号会话约束持久化提醒（按 conversationId + hash(lastUserInput) 去重）
@@ -124,13 +114,11 @@ export function handlePreInvocation(input) {
     const promptHash = sha256(trimmedPrompt);
     if (state.lastSuperpowersPromptHash !== promptHash) {
       state.lastSuperpowersPromptHash = promptHash;
-      dirty = true;
       const spReminder = buildSuperpowersReminder(trimmedPrompt);
       if (spReminder) messages.push(spReminder);
     }
     if (state.lastConstraintReminderPromptHash !== promptHash) {
       state.lastConstraintReminderPromptHash = promptHash;
-      dirty = true;
       const constraintReminder = buildConstraintPersistReminder(
         trimmedPrompt,
         input.artifactDirectoryPath,
@@ -153,14 +141,13 @@ export function handlePreInvocation(input) {
         : [];
       if (repoKey && !remindedRoots.includes(repoKey)) {
         state.remindedAgentRoots = [...remindedRoots, repoKey];
-        dirty = true;
         messages.push(buildAgentsReminderText(gitInfo));
       }
       break;
     }
   }
 
-  // 3. 消费全局 PostToolUse / PreToolUse 写入的待办提醒
+  // 3. 消费全局 PostToolUse 写入的待办提醒
   if (state.pendingReminders && typeof state.pendingReminders === 'object') {
     const pending = state.pendingReminders;
 
@@ -168,19 +155,30 @@ export function handlePreInvocation(input) {
       const text = buildDocReviewText(pending.docReview);
       if (text) messages.push(text);
       delete pending.docReview;
-      dirty = true;
     }
 
-    if (pending.preferNode) {
-      const text = buildPreferNodeText(pending.preferNode);
-      if (text) messages.push(text);
+    if ('preferNode' in pending) {
       delete pending.preferNode;
-      dirty = true;
     }
   }
 
-  if (dirty) {
-    writeConversationState(conversationId, state);
+  return messages;
+}
+
+export function handlePreInvocation(input) {
+  if (!input || typeof input !== 'object') return {};
+
+  const conversationId = getConversationId(input);
+  let computedMessages;
+  const lockedMessages = updateConversationState(conversationId, (state) => {
+    computedMessages = collectPreInvocationMessages(input, state);
+    return computedMessages;
+  });
+
+  let messages = lockedMessages ?? computedMessages;
+  if (!messages) {
+    // 锁竞争未进入回调时，退化为只读计算无副作用提醒
+    messages = collectPreInvocationMessages(input, {});
   }
 
   if (messages.length === 0) return {};

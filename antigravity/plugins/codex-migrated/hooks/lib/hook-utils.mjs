@@ -1,20 +1,94 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import {
+  chmodSync,
+  closeSync,
   existsSync,
+  lstatSync,
   mkdirSync,
+  openSync,
+  readdirSync,
   readFileSync,
   realpathSync,
   renameSync,
   statSync,
   unlinkSync,
   writeFileSync,
+  writeSync,
 } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const nativeRealpath = realpathSync.native ?? realpathSync;
+const STATE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const TMP_STALE_TTL_MS = 60 * 60 * 1000;
+const CLEANUP_INTERVAL_MS = 10 * 60 * 1000;
+const CLEANUP_STAMP_FILE = '.cleanup-ts';
+const LOCK_STALE_MS = 10 * 1000;
+const LOCK_MAX_ATTEMPTS = 25;
+const TRANSIENT_FS_CODES = new Set(['EPERM', 'EACCES', 'EBUSY']);
+const WINDOWS_RESERVED_NAME_RE = /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)/i;
+const WAIT_BUFFER =
+  typeof SharedArrayBuffer === 'function' ? new Int32Array(new SharedArrayBuffer(4)) : null;
+
+function sleepSync(delayMs) {
+  if (delayMs <= 0) return;
+  if (WAIT_BUFFER) {
+    try {
+      Atomics.wait(WAIT_BUFFER, 0, 0, delayMs);
+      return;
+    } catch {
+      // 回退到时间循环等待
+    }
+  }
+  const deadline = Date.now() + delayMs;
+  while (Date.now() < deadline) {
+    // 短暂退避等待
+  }
+}
+
+function tryChmod(targetPath, mode, chmodFn = chmodSync) {
+  if (process.platform === 'win32') return;
+  try {
+    chmodFn(targetPath, mode);
+  } catch {
+    // 目录权限受限时跳过收紧权限，不阻断写盘
+  }
+}
+
+function renameWithRetry(srcPath, dstPath, { maxAttempts = 5, renameFn = renameSync } = {}) {
+  let lastError;
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    try {
+      renameFn(srcPath, dstPath);
+      return;
+    } catch (err) {
+      lastError = err;
+      if (!TRANSIENT_FS_CODES.has(err?.code) || attempt === maxAttempts - 1) {
+        throw err;
+      }
+      sleepSync(10 * (attempt + 1));
+    }
+  }
+  throw lastError;
+}
+
+function readTextWithRetry(filePath, maxAttempts = 4) {
+  let lastError;
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    try {
+      return readFileSync(filePath, 'utf8');
+    } catch (err) {
+      lastError = err;
+      if (!TRANSIENT_FS_CODES.has(err?.code) || attempt === maxAttempts - 1) {
+        throw err;
+      }
+      sleepSync(10 * (attempt + 1));
+    }
+  }
+  throw lastError;
+}
 
 function cleanGitProcessEnv(baseEnv = process.env) {
   const env = { ...baseEnv };
@@ -125,47 +199,191 @@ export function getDataDir() {
     : path.join(tmpdir(), 'codex-migrated-hooks');
   try {
     mkdirSync(base, { recursive: true, mode: 0o700 });
+    tryChmod(base, 0o700);
   } catch {
     // 忽略目录创建失败，由后续 IO 容错兜底。
   }
   return base;
 }
 
+function getStateDir() {
+  return path.join(getDataDir(), 'state');
+}
+
+/** 提取当前会话标识，缺失时返回空串。 */
+export function getConversationId(input) {
+  for (const candidate of [input?.conversationId, input?.conversation_id]) {
+    if (typeof candidate === 'string' && candidate.trim()) return candidate.trim();
+    if (typeof candidate === 'number' && Number.isFinite(candidate)) return String(candidate);
+  }
+  return '';
+}
+
+/** 清洗会话标识为安全文件名，无效时返回空串。 */
 export function sanitizeConversationId(conversationId) {
   const raw = String(conversationId ?? '').trim();
-  if (!raw) return 'default';
-  const safe = raw.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 128);
-  return safe || 'default';
+  if (!raw) return '';
+  let safe = raw
+    .replace(/[^a-zA-Z0-9._-]/g, '_')
+    .replace(/\.{2,}/g, '_')
+    .replace(/^\.+/, '_')
+    .slice(0, 128);
+  if (!safe) return '';
+  if (WINDOWS_RESERVED_NAME_RE.test(safe)) {
+    safe = `_${safe}`.slice(0, 128);
+  }
+  return safe;
 }
 
+/** 返回会话状态文件路径，缺少有效会话标识时返回空串。 */
 export function getStateFilePath(conversationId) {
-  const stateDir = path.join(getDataDir(), 'state');
+  const safeId = sanitizeConversationId(conversationId);
+  if (!safeId) return '';
+  return path.join(getStateDir(), `${safeId}.json`);
+}
+
+// 按时间间隔节流清理过期状态文件，仅处理普通文件不跟随软链
+function cleanupExpiredStates(stateDir, activeFileName, activeLockName = '', chmodFn = chmodSync) {
+  const now = Date.now();
+  const stampPath = path.join(stateDir, CLEANUP_STAMP_FILE);
+  try {
+    const stampStat = lstatSync(stampPath);
+    if (stampStat.isFile() && now - stampStat.mtimeMs < CLEANUP_INTERVAL_MS) {
+      return;
+    }
+  } catch {
+    // 节流标记不存在时执行清理
+  }
+
+  let entries;
+  try {
+    entries = readdirSync(stateDir);
+  } catch {
+    return;
+  }
+
+  for (const name of entries) {
+    if (name === activeFileName || name === activeLockName || name === CLEANUP_STAMP_FILE) continue;
+    const isJson = name.endsWith('.json');
+    const isTmp = name.startsWith('.tmp-');
+    const isLock = name.endsWith('.lock');
+    if (!isJson && !isTmp && !isLock) continue;
+
+    const fullPath = path.join(stateDir, name);
+    try {
+      const stat = lstatSync(fullPath);
+      if (!stat.isFile()) continue;
+      const ttl = isJson ? STATE_TTL_MS : TMP_STALE_TTL_MS;
+      if (now - stat.mtimeMs > ttl) {
+        unlinkSync(fullPath);
+      }
+    } catch {
+      // 忽略并发清理造成的单文件异常
+    }
+  }
+
+  try {
+    writeFileSync(stampPath, String(now), { encoding: 'utf8', mode: 0o600 });
+    tryChmod(stampPath, 0o600, chmodFn);
+  } catch {
+    // 节流标记写入失败不影响主流程
+  }
+}
+
+function acquireStateLock(
+  stateDir,
+  lockPath,
+  { staleMs = LOCK_STALE_MS, maxAttempts = LOCK_MAX_ATTEMPTS, chmod = chmodSync } = {},
+) {
   try {
     mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+    tryChmod(stateDir, 0o700, chmod);
   } catch {
-    // 忽略目录创建失败
+    return '';
   }
-  return path.join(stateDir, `${sanitizeConversationId(conversationId)}.json`);
+
+  const lockToken = `${process.pid}:${Date.now()}:${randomBytes(6).toString('hex')}`;
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    try {
+      const fd = openSync(lockPath, 'wx', 0o600);
+      try {
+        writeSync(fd, `${lockToken}\n`);
+      } finally {
+        closeSync(fd);
+      }
+      tryChmod(lockPath, 0o600, chmod);
+      return lockToken;
+    } catch (err) {
+      if (err?.code === 'EEXIST') {
+        try {
+          const stat = lstatSync(lockPath);
+          if (stat.isFile() && Date.now() - stat.mtimeMs > staleMs) {
+            unlinkSync(lockPath);
+            continue;
+          }
+        } catch {
+          // 锁已被其他进程释放，直接进入下一轮争抢
+          continue;
+        }
+        sleepSync(10 + (attempt % 4) * 5);
+        continue;
+      }
+      if (TRANSIENT_FS_CODES.has(err?.code)) {
+        sleepSync(10 + (attempt % 4) * 5);
+        continue;
+      }
+      return '';
+    }
+  }
+  return '';
 }
 
+function releaseStateLock(lockPath, lockToken) {
+  if (!lockToken) return;
+  try {
+    const current = readTextWithRetry(lockPath).trim();
+    if (current === lockToken) {
+      unlinkSync(lockPath);
+    }
+  } catch {
+    // 忽略锁文件已移除或读取异常
+  }
+}
+
+/** 读取会话状态对象，空标识或损坏文件返回空对象。 */
 export function readConversationState(conversationId) {
   const filePath = getStateFilePath(conversationId);
+  if (!filePath) return {};
   try {
     if (!existsSync(filePath)) return {};
-    const parsed = JSON.parse(readFileSync(filePath, 'utf8'));
-    return parsed && typeof parsed === 'object' ? parsed : {};
+    const parsed = JSON.parse(readTextWithRetry(filePath));
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
   } catch {
     return {};
   }
 }
 
-export function writeConversationState(conversationId, state) {
-  const filePath = getStateFilePath(conversationId);
-  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+/** 原子写入会话状态文件，空标识不写盘。 */
+export function writeConversationState(
+  conversationId,
+  state,
+  { chmod = chmodSync, rename = renameSync } = {},
+) {
+  const safeId = sanitizeConversationId(conversationId);
+  if (!safeId) return false;
+  const stateDir = getStateDir();
+  const fileName = `${safeId}.json`;
+  const lockName = `${safeId}.lock`;
+  const filePath = path.join(stateDir, fileName);
+  const tmpPath = path.join(stateDir, `.tmp-${process.pid}-${randomBytes(6).toString('hex')}`);
   try {
-    mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 });
-    writeFileSync(tmpPath, JSON.stringify(state, null, 2), { mode: 0o600 });
-    renameSync(tmpPath, filePath);
+    mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+    tryChmod(stateDir, 0o700, chmod);
+    const payload = JSON.stringify(state && typeof state === 'object' ? state : {}, null, 2);
+    writeFileSync(tmpPath, payload, { encoding: 'utf8', mode: 0o600 });
+    tryChmod(tmpPath, 0o600, chmod);
+    renameWithRetry(tmpPath, filePath, { renameFn: rename });
+    cleanupExpiredStates(stateDir, fileName, lockName, chmod);
     return true;
   } catch {
     try {
@@ -174,6 +392,30 @@ export function writeConversationState(conversationId, state) {
       // 忽略清理失败
     }
     return false;
+  }
+}
+
+/** 加锁串行更新会话状态，防止并发写入丢失字段。 */
+export function updateConversationState(conversationId, updater, options = {}) {
+  if (typeof updater !== 'function') return undefined;
+  const safeId = sanitizeConversationId(conversationId);
+  if (!safeId) return updater({});
+  const stateDir = getStateDir();
+  const lockPath = path.join(stateDir, `${safeId}.lock`);
+  const lockToken = acquireStateLock(stateDir, lockPath, options);
+  if (!lockToken) return undefined;
+
+  try {
+    const state = readConversationState(conversationId);
+    const beforeSnapshot = JSON.stringify(state);
+    const result = updater(state);
+    const afterSnapshot = JSON.stringify(state);
+    if (afterSnapshot !== beforeSnapshot) {
+      if (!writeConversationState(conversationId, state, options)) return undefined;
+    }
+    return result;
+  } finally {
+    releaseStateLock(lockPath, lockToken);
   }
 }
 

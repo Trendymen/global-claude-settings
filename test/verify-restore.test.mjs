@@ -107,7 +107,7 @@ function runVerify(env = {}) {
   });
 }
 
-test('旧兼容用法（仅传 CODEX_HOME）：校验顶层 4 项、16 hook 与 lib、容忍杂物且拒绝 CODEX_HOME/creatorframework.json 与 skills', () => {
+test('旧兼容用法（仅传 CODEX_HOME）：校验顶层 4 项、全部 hook 与 lib、容忍杂物且拒绝 CODEX_HOME/creatorframework.json 与 skills', () => {
   const fixture = makeCodexHome();
   try {
     fs.writeFileSync(path.join(fixture.codexHome, '.DS_Store'), '');
