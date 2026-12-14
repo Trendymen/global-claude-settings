@@ -10,6 +10,7 @@ import { readSessionState } from './lib/hook-utils.mjs';
 import { handleDocumentReviewPostTool } from './superpowers-document-review-reminder.mjs';
 import { handleSubagentStart, handleSubagentStop } from './subagent-review-tracker.mjs';
 
+const nativeRealpath = realpathSync.native ?? realpathSync;
 const script = fileURLToPath(new URL('./subagent-review-tracker.mjs', import.meta.url));
 
 function fixture(fn) {
@@ -35,7 +36,7 @@ function register(root, relative, contents) {
     session_id: 'session', cwd: root, tool_name: 'apply_patch',
     tool_input: { command: `*** Begin Patch\n*** Update File: ${relative}\n+content\n*** End Patch` },
   });
-  return readSessionState('session').pendingStopDocReview.documents.find((item) => item.path === realpathSync(file));
+  return readSessionState('session').pendingStopDocReview.documents.find((item) => item.path === nativeRealpath(file));
 }
 
 function report(documents, verdict = 'Approved', tail = verdict) {

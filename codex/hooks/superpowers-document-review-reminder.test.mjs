@@ -8,8 +8,14 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 import { readSessionState, writeSessionState } from './lib/hook-utils.mjs';
-import { buildAuditEvent, buildReminder, handleDocumentReviewPostTool } from './superpowers-document-review-reminder.mjs';
+import {
+  absolutePath,
+  buildAuditEvent,
+  buildReminder,
+  handleDocumentReviewPostTool,
+} from './superpowers-document-review-reminder.mjs';
 
+const nativeRealpath = realpathSync.native ?? realpathSync;
 const script = fileURLToPath(new URL('./superpowers-document-review-reminder.mjs', import.meta.url));
 const hash = (content) => createHash('sha256').update(content).digest('hex');
 
@@ -34,7 +40,7 @@ function writeDoc(root, relative, content) {
   const target = path.join(root, relative);
   mkdirSync(path.dirname(target), { recursive: true });
   writeFileSync(target, content);
-  return realpathSync(target);
+  return nativeRealpath(target);
 }
 
 function event(root, lines, overrides = {}) {
@@ -141,7 +147,7 @@ test('忽略 exec、伪造字段、删除和移出；移动进入或移动到另
       '*** Move to: docs/superpowers/plans/moved.md',
     ]));
     assert.match(output.hookSpecificOutput.additionalContext, /PLAN_DOCUMENT/);
-    assert.deepEqual(readSessionState('session').pendingStopDocReview.documents.map((item) => item.path), [realpathSync(moved)]);
+    assert.deepEqual(readSessionState('session').pendingStopDocReview.documents.map((item) => item.path), [nativeRealpath(moved)]);
     const outside = path.join(root, 'outside.md');
     renameSync(moved, outside);
     assert.equal(handleDocumentReviewPostTool(event(root, [
@@ -166,7 +172,7 @@ test('缺少会话 ID 时提醒手动审查且不生成假 scope', () => {
     const output = handleDocumentReviewPostTool(event(root, ['*** Add File: docs/superpowers/specs/a.md'], { session_id: '' }));
     const context = output.hookSpecificOutput.additionalContext;
     assert.match(context, /手动.*审查/);
-    assert.ok(context.includes(doc));
+    assert.ok(context.includes(JSON.stringify({ mode: 'SPEC_DOCUMENT', path: doc })));
     assert.doesNotMatch(context, /doc-[a-f0-9]{32}/);
     const audit = JSON.parse(readFileSync(process.env.CODEX_SUPERPOWERS_DOCUMENT_REVIEW_LOG, 'utf8').trim());
     assert.equal(audit.emitted, true);
@@ -185,7 +191,7 @@ test('会话状态锁被占用或状态文件不可写时提醒手动审查并�
       const output = handleDocumentReviewPostTool(event(root, ['*** Add File: docs/superpowers/specs/a.md']));
       const context = output?.hookSpecificOutput?.additionalContext;
       assert.match(context, /手动.*审查/, failure);
-      assert.ok(context.includes(doc));
+      assert.ok(context.includes(JSON.stringify({ mode: 'SPEC_DOCUMENT', path: doc })));
       assert.doesNotMatch(context, /doc-[a-f0-9]{32}/);
       const audit = JSON.parse(readFileSync(process.env.CODEX_SUPERPOWERS_DOCUMENT_REVIEW_LOG, 'utf8').trim());
       assert.equal(audit.emitted, true);
@@ -198,13 +204,76 @@ test('旧状态不被覆盖，重新编辑的路径升级为带摘要的记录',
   withFixture((root) => {
     const a = writeDoc(root, 'docs/superpowers/specs/a.md', 'content');
     const b = path.join(root, 'docs/superpowers/plans/old.md');
+    const expectedB = path.join(nativeRealpath(root), 'docs/superpowers/plans/old.md');
     writeSessionState('session', { pendingStopDocReview: { paths: [a, b], modes: ['SPEC_DOCUMENT', 'PLAN_DOCUMENT'] } });
     handleDocumentReviewPostTool(event(root, ['*** Update File: docs/superpowers/specs/a.md']));
     const pending = readSessionState('session').pendingStopDocReview;
-    assert.deepEqual(pending.legacyPaths, [b]);
+    assert.deepEqual(pending.legacyPaths, [expectedB]);
     assert.equal(pending.documents[0].path, a);
     assert.equal(pending.documents[0].sha256, hash('content'));
   });
+});
+
+test('跨平台路径规范化：存在/缺失/多级缺失路径与 Windows 8.3 短路径和大小写均保持一致', () => {
+  withFixture((root) => {
+    const existing = writeDoc(root, 'docs/superpowers/specs/exists.md', 'ok');
+    assert.equal(absolutePath('docs/superpowers/specs/exists.md', root), existing);
+
+    // 删除文件或连同多层父目录均不存在时，仍沿最深已存在祖先展开为一致规范路径
+    unlinkSync(existing);
+    assert.equal(absolutePath('docs/superpowers/specs/exists.md', root), existing);
+    assert.equal(
+      absolutePath('docs/superpowers/plans/missing-sub/p.md', root),
+      path.join(nativeRealpath(root), 'docs', 'superpowers', 'plans', 'missing-sub', 'p.md'),
+    );
+  });
+
+  // 模拟 Windows 8.3 短路径（RUNNER~1 -> runneradmin）与盘符大小写差异
+  const existingWinPaths = new Set([
+    'c:\\users\\runner~1\\temp\\repo',
+    'c:\\users\\runner~1\\temp\\repo\\docs\\superpowers\\specs',
+    'c:\\users\\runner~1\\temp\\repo\\docs\\superpowers\\specs\\demo.md',
+  ]);
+  const fakeWinRealpath = (target) => {
+    const lower = target.toLowerCase();
+    if (!existingWinPaths.has(lower)) {
+      const err = new Error(`ENOENT: ${target}`);
+      err.code = 'ENOENT';
+      throw err;
+    }
+    return target.replace(/RUNNER~1/i, 'runneradmin').replace(/^[a-z]:/, (d) => d.toUpperCase());
+  };
+  const winOpts = { platform: 'win32', realpath: fakeWinRealpath };
+  const shortCwd = 'c:\\Users\\RUNNER~1\\Temp\\repo';
+  const expectedSpec = 'C:\\Users\\runneradmin\\Temp\\repo\\docs\\superpowers\\specs\\Demo.md';
+
+  assert.equal(absolutePath('docs/superpowers/specs/Demo.md', shortCwd, winOpts), expectedSpec);
+  existingWinPaths.delete('c:\\users\\runner~1\\temp\\repo\\docs\\superpowers\\specs\\demo.md');
+  assert.equal(absolutePath('docs/superpowers/specs/Demo.md', shortCwd, winOpts), expectedSpec);
+  assert.equal(
+    absolutePath('docs/superpowers/plans/nested/NewPlan.md', shortCwd, winOpts),
+    'C:\\Users\\runneradmin\\Temp\\repo\\docs\\superpowers\\plans\\nested\\NewPlan.md',
+  );
+
+  // buildAuditEvent 在 Windows 盘符大小写与 8.3 短路径下正确输出相对路径，不误判 <external>
+  const winAudit = buildAuditEvent(
+    {
+      cwd: 'c:\\users\\runner~1\\temp\\repo',
+      tool_name: 'apply_patch',
+      tool_input: {
+        command: [
+          '*** Begin Patch',
+          '*** Add File: docs/superpowers/specs/Demo.md',
+          '+ok',
+          '*** Add File: D:\\other\\docs\\superpowers\\plans\\ext.md',
+          '+ext',
+          '*** End Patch',
+        ].join('\n'),
+      },
+    },
+    winOpts,
+  );
+  assert.deepEqual(winAudit.paths, ['docs/superpowers/specs/Demo.md', '<external>']);
 });
 
 test('CLI 只返回有效上下文，非法输入安静退出', () => {
