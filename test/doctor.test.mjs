@@ -385,3 +385,129 @@ test('runDoctor 从 .gemini/config/sidecars 校验 sidecar.json 并精准报告 
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('runDoctor 校验 Codex config.toml 语法损坏（零密钥回显）、目录占位、无效 timeoutSec 与钩子命令解析', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'doctor-codex-toml-'));
+  const secretToken = 'sk-codex-doctor-secret-998877';
+  try {
+    const homeDir = path.join(tmp, 'home');
+    const codexDir = path.join(homeDir, '.codex');
+    const hooksDir = path.join(codexDir, 'hooks');
+    fs.mkdirSync(hooksDir, { recursive: true });
+    const configPath = path.join(codexDir, 'config.toml');
+    const validHook = path.join(hooksDir, 'ok.mjs');
+    fs.writeFileSync(validHook, '// ok\n');
+
+    // 1. config.toml 语法损坏时返回 error 且绝不回显文件中的令牌值
+    fs.writeFileSync(
+      configPath,
+      [
+        '[model_providers.custom]',
+        `experimental_bearer_token = "${secretToken}"`,
+        '[features',
+        'hooks = true',
+      ].join('\n'),
+    );
+    const brokenToml = await runDoctor({
+      platform: HOST,
+      homeDir,
+      repoRoot: REPO_ROOT,
+      target: 'codex',
+    });
+    assert.equal(brokenToml.ok, false);
+    const brokenCfg = brokenToml.checks.find((c) => c.id === 'codex:config');
+    assert.equal(brokenCfg?.status, 'error');
+    assert.match(brokenCfg?.message ?? '', /TOML 语法错误/);
+    assert.doesNotMatch(JSON.stringify(brokenToml), new RegExp(secretToken));
+
+    // 2. hooks 段使用废弃键名 timeoutSec 与双引号转义丢失脚本均精准报错；注释与非 hooks 段不误报
+    const missingHook = path.join(hooksDir, 'missing.mjs');
+    const doubleQuotedMissing = JSON.stringify(`node "${missingHook}"`);
+    fs.writeFileSync(
+      configPath,
+      [
+        '# timeoutSec = 5',
+        '[model_providers.custom]',
+        'timeoutSec = 30',
+        '[[hooks.PreToolUse]]',
+        'matcher = "^Bash$"',
+        '[[hooks.PreToolUse.hooks]]',
+        'type = "command"',
+        `command = ${doubleQuotedMissing}`,
+        'timeoutSec = 10',
+        '# command = \'node "/nonexistent/commented.mjs"\'',
+        'statusMessage = "提示不要写 timeoutSec = 5"',
+      ].join('\n'),
+    );
+    const deprecatedReport = await runDoctor({
+      platform: HOST,
+      homeDir,
+      repoRoot: REPO_ROOT,
+      target: 'codex',
+    });
+    const byId = Object.fromEntries(deprecatedReport.checks.map((c) => [c.id, c]));
+    assert.equal(byId['codex:hooks-timeout']?.status, 'error');
+    assert.match(byId['codex:hooks-timeout']?.message ?? '', /共 1 处/);
+    assert.equal(byId['codex:hooks']?.status, 'error');
+    assert.match(byId['codex:hooks']?.message ?? '', /missing\.mjs/);
+    assert.doesNotMatch(byId['codex:hooks']?.message ?? '', /commented\.mjs/);
+
+    // 3. 合法配置（非 hooks 表保留自定义 timeoutSec + 注释里的 timeoutSec + 真实存在的双引号脚本）通过
+    const doubleQuotedValid = JSON.stringify(`node "${validHook}"`);
+    fs.writeFileSync(
+      configPath,
+      [
+        '# timeoutSec = 5',
+        '[model_providers.custom]',
+        'timeoutSec = 30',
+        '[mcp_servers.custom]',
+        'command = "node /unrelated/mcp.js"',
+        '[[hooks.PreToolUse]]',
+        'matcher = "^Bash$"',
+        '[[hooks.PreToolUse.hooks]]',
+        'type = "command"',
+        `command = ${doubleQuotedValid}`,
+        'timeout = 10',
+      ].join('\n'),
+    );
+    const healthyCodex = await runDoctor({
+      platform: HOST,
+      homeDir,
+      repoRoot: REPO_ROOT,
+      target: 'codex',
+    });
+    assert.equal(healthyCodex.checks.some((c) => c.id === 'codex:hooks-timeout'), false);
+    const okHooks = healthyCodex.checks.find((c) => c.id === 'codex:hooks');
+    assert.equal(okHooks?.status, 'ok');
+    assert.match(okHooks?.message ?? '', /1 个已注册 hook/);
+
+    // 4. config.toml 被目录占位（以及 POSIX 悬空软链）时不抛出 EISDIR，清晰报 codex:config error
+    fs.unlinkSync(configPath);
+    fs.mkdirSync(configPath);
+    const dirReport = await runDoctor({
+      platform: HOST,
+      homeDir,
+      repoRoot: REPO_ROOT,
+      target: 'codex',
+    });
+    const dirCheck = dirReport.checks.find((c) => c.id === 'codex:config');
+    assert.equal(dirCheck?.status, 'error');
+    assert.match(dirCheck?.message ?? '', /目录而非文件/);
+
+    if (HOST !== 'win32') {
+      fs.rmdirSync(configPath);
+      fs.symlinkSync(path.join(tmp, 'no-such-config.toml'), configPath);
+      const linkReport = await runDoctor({
+        platform: HOST,
+        homeDir,
+        repoRoot: REPO_ROOT,
+        target: 'codex',
+      });
+      const linkCheck = linkReport.checks.find((c) => c.id === 'codex:config');
+      assert.equal(linkCheck?.status, 'error');
+      assert.match(linkCheck?.message ?? '', /悬空符号链接/);
+    }
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
