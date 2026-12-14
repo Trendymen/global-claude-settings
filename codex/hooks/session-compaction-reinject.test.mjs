@@ -771,7 +771,7 @@ test('路径归一化: 软链等价路径与 Windows 盘符大小写差异不误
     const realDir = path.join(root, 'real-dir');
     const linkDir = path.join(root, 'link-dir');
     mkdirSync(realDir, { recursive: true });
-    symlinkSync(realDir, linkDir);
+    symlinkSync(realDir, linkDir, process.platform === 'win32' ? 'junction' : 'dir');
 
     const realPath = path.join(realDir, 'session.jsonl');
     const linkPath = path.join(linkDir, 'session.jsonl');
@@ -836,6 +836,34 @@ test('路径归一化: 软链等价路径与 Windows 盘符大小写差异不误
     assert.equal(winDiffPathInspect.scan.ok, true);
     assert.equal(winDiffPathInspect.scan.mode, 'full');
     assert.equal(winDiffPathInspect.effectiveLastInjected, 0);
+
+    // 同平台注入虚拟 realpath 替身时，仍应读取真实文件并按虚拟路径判定缓存
+    const samePlatformTarget = path.resolve(realPath);
+    const virtualPathA = path.resolve(root, 'virtual-a', 'session.jsonl');
+    const virtualPathB = path.resolve(root, 'virtual-b', 'session.jsonl');
+    const samePlatformState = { lastInjectedCompactionCount: 1 };
+    const samePlatformFirst = countTranscriptCompactionsFast(realPath, samePlatformState, {
+      platform: process.platform,
+      realpath: (p) => (p === samePlatformTarget ? virtualPathA : p),
+    });
+    assert.equal(samePlatformFirst.ok, true);
+    assert.equal(samePlatformState.compactionScan.path, virtualPathA);
+
+    const samePlatformCached = inspectCompactionState(samePlatformState, realPath, {
+      platform: process.platform,
+      realpath: (p) => (p === samePlatformTarget ? virtualPathA : p),
+    });
+    assert.equal(samePlatformCached.scan.ok, true);
+    assert.equal(samePlatformCached.scan.mode, 'cache');
+    assert.equal(samePlatformCached.effectiveLastInjected, 1);
+
+    const samePlatformDiff = inspectCompactionState(samePlatformState, realPath, {
+      platform: process.platform,
+      realpath: (p) => (p === samePlatformTarget ? virtualPathB : p),
+    });
+    assert.equal(samePlatformDiff.scan.ok, true);
+    assert.equal(samePlatformDiff.scan.mode, 'full');
+    assert.equal(samePlatformDiff.effectiveLastInjected, 0);
   });
 });
 

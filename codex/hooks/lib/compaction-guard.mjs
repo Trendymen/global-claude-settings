@@ -305,7 +305,8 @@ export function countTranscriptCompactionsFast(transcriptPath, state = null, pat
   }
 
   const fsPath =
-    pathOptions.platform && pathOptions.platform !== process.platform
+    (pathOptions?.platform && pathOptions.platform !== process.platform) ||
+    typeof pathOptions?.realpath === 'function'
       ? transcriptPath.trim()
       : normPath;
 
