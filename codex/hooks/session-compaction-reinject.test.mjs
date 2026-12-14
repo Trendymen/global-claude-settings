@@ -229,7 +229,7 @@ test('hook-utils: ID 清洗、CWD 优先级、工具提取与 Codex 输出构造
   assert.deepEqual(chunks, ['{"ok":true}']);
 });
 
-test('hook-utils: 多进程并发 updateSessionState 不丢字段，且支持过期锁回收、chmod 容错与 rename 瞬态重试', async () => {
+test('hook-utils: 多进程并发 updateSessionState 不丢字段，且支持过期锁回收、chmod 容错与 rename 瞬态重试', async (t) => {
   await withTempHookEnvAsync(async ({ root, stateDir }) => {
     // 1. 过期锁自动回收
     mkdirSync(stateDir, { recursive: true, mode: 0o700 });
@@ -272,14 +272,8 @@ test('hook-utils: 多进程并发 updateSessionState 不丢字段，且支持过
     assert.equal(renameCalls, 3);
     assert.equal(readSessionState('sess-resilient').resilient, 1);
 
-    // 3. 触发清理时 lstat 不跟随软链删除外部目标，且 10 分钟节流窗口内不重复扫目录
-    const externalFile = path.join(root, 'external.json');
-    writeFileSync(externalFile, '{"keep":true}', 'utf8');
+    // 3. 触发清理时删除过期普通文件，且 10 分钟节流窗口内不重复扫目录
     const eightDaysAgo = new Date(Date.now() - 8 * 24 * 60 * 60 * 1000);
-    utimesSync(externalFile, eightDaysAgo, eightDaysAgo);
-    const symlinkJson = path.join(stateDir, 'old-link.json');
-    symlinkSync(externalFile, symlinkJson);
-
     const expiredRegular = path.join(stateDir, 'expired-regular.json');
     writeFileSync(expiredRegular, '{"expired":true}', 'utf8');
     utimesSync(expiredRegular, eightDaysAgo, eightDaysAgo);
@@ -291,8 +285,6 @@ test('hook-utils: 多进程并发 updateSessionState 不丢字段，且支持过
 
     writeSessionState('sess-after-cleanup', { v: 1 });
     assert.equal(existsSync(expiredRegular), false, '触发清理时应删除超过 7 天的普通状态文件');
-    assert.equal(existsSync(symlinkJson), true, 'lstatSync 不应把软链当作普通文件删除');
-    assert.equal(existsSync(externalFile), true, '不得穿透软链删除外部目标文件');
 
     // 紧接着在节流窗口内再次写入，新放入的过期文件暂不被重复扫目录删除
     const throttledStale = path.join(stateDir, 'added-after-stamp.json');
@@ -300,6 +292,28 @@ test('hook-utils: 多进程并发 updateSessionState 不丢字段，且支持过
     utimesSync(throttledStale, eightDaysAgo, eightDaysAgo);
     writeSessionState('sess-throttle', { v: 2 });
     assert.equal(existsSync(throttledStale), true, '节流窗口内不应重复扫目录清理');
+
+    await t.test('清理阶段 lstat 不跟随软链删除外部目标', (sub) => {
+      const externalFile = path.join(root, 'external.json');
+      writeFileSync(externalFile, '{"keep":true}', 'utf8');
+      utimesSync(externalFile, eightDaysAgo, eightDaysAgo);
+      const symlinkJson = path.join(stateDir, 'old-link.json');
+      try {
+        symlinkSync(externalFile, symlinkJson);
+      } catch (err) {
+        if (process.platform === 'win32' && (err?.code === 'EPERM' || err?.code === 'EACCES')) {
+          sub.skip(`Windows 无文件符号链接权限 (${err.code})，跳过软链清理保护断言`);
+          return;
+        }
+        throw err;
+      }
+
+      utimesSync(stampPath, twentyMinsAgo, twentyMinsAgo);
+      assert.equal(writeSessionState('sess-after-symlink-cleanup', { v: 3 }), true);
+      assert.equal(existsSync(throttledStale), false, '本轮清理应实际执行并删除过期的普通状态文件');
+      assert.equal(existsSync(symlinkJson), true, 'lstatSync 不应把软链当作普通文件删除');
+      assert.equal(existsSync(externalFile), true, '不得穿透软链删除外部目标文件');
+    });
 
     // 4. 4 个并发子进程写入同一 sessionId 的独立字段与共享计数器，不得互相覆盖
     const workerScript = `
