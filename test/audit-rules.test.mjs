@@ -52,13 +52,13 @@ test('auditRepositoryRules 在真实仓库上 0 error 通过并输出结构化�
   assert.ok(report.metrics.ruleFiles.length >= 5);
   assert.equal(report.metrics.skills.selfManaged, 3);
   assert.equal(report.metrics.skills.external, 11);
-  assert.equal(report.metrics.hooks.codexRegistered, 16);
+  assert.equal(report.metrics.hooks.codexRegistered, 15);
   assert.equal(report.metrics.hooks.antigravityRegistered, 8);
 
   const parityInfo = report.findings.find((f) => f.severity === 'info' && f.ruleId === 'hook-parity-info');
   assert.ok(parityInfo, '应输出单端独占 Hook 信息');
   assert.match(parityInfo.message, /仅 Antigravity: \[enforce-chinese-ui\.mjs\]/);
-  assert.match(parityInfo.message, /仅 Codex: \[ask-user-question-validator\.mjs\]/);
+  assert.match(parityInfo.message, /仅 Codex: \[\]/);
 
   // 确认 Antigravity 常驻合计纳入 GEMINI.md、agents-rules 与两个插件 always_on 规则，不含 codex/AGENTS.md
   const agAlwaysOnFiles = report.metrics.ruleFiles.filter((item) => item.alwaysOn).map((item) => item.file);

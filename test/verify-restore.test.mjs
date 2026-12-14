@@ -18,7 +18,6 @@ const SAMPLE_BUN_BIN = HOST === 'win32' ? 'C:\\Users\\Alice\\.bun\\bin\\bun.exe'
 const AGENT_FILES = ['architect.toml', 'explorer.toml', 'general.toml', 'reviewer.toml'];
 
 const HOOK_FILES = [
-  'ask-user-question-validator.mjs',
   'creatorframework-agents-reminder.mjs',
   'creatorframework-post-tool-tracker.mjs',
   'creatorframework-pre-tool-guard.mjs',
@@ -112,7 +111,7 @@ function runVerify(env = {}) {
   });
 }
 
-test('旧兼容用法（仅传 CODEX_HOME）：校验顶层 4 项、17 hook 与 lib、容忍杂物且拒绝 CODEX_HOME/creatorframework.json 与 skills', () => {
+test('旧兼容用法（仅传 CODEX_HOME）：校验顶层 4 项、16 hook 与 lib、容忍杂物且拒绝 CODEX_HOME/creatorframework.json 与 skills', () => {
   const fixture = makeCodexHome();
   try {
     fs.writeFileSync(path.join(fixture.codexHome, '.DS_Store'), '');

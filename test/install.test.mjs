@@ -106,7 +106,7 @@ function install(context, argv = []) {
   });
 }
 
-test('包脚本提供稳定的检查、快捷同步与全部 33 个测试入口', () => {
+test('包脚本提供稳定的检查、快捷同步与全部 32 个测试入口', () => {
   const pkg = JSON.parse(fs.readFileSync(PACKAGE_JSON_PATH, 'utf8'));
 
   const expectedTests = [
@@ -122,7 +122,6 @@ test('包脚本提供稳定的检查、快捷同步与全部 33 个测试入口'
     'test/shared-skills.test.mjs',
     'antigravity/claude-mem/scripts/antigravity-hook-wrapper.test.mjs',
     'antigravity/sidecars/claude-mem-personal-distill/scheduler.test.mjs',
-    'codex/hooks/ask-user-question-validator.test.mjs',
     'codex/hooks/creatorframework-agents-reminder.test.mjs',
     'codex/hooks/creatorframework-delegates.test.mjs',
     'codex/hooks/enforce-plain-comments.test.mjs',
@@ -144,7 +143,7 @@ test('包脚本提供稳定的检查、快捷同步与全部 33 个测试入口'
     'antigravity/plugins/codex-migrated/hooks/prefer-node-script.test.mjs',
     'antigravity/plugins/codex-migrated/hooks/safe-git-grep.test.mjs',
   ];
-  assert.equal(expectedTests.length, 33);
+  assert.equal(expectedTests.length, 32);
   assert.equal(pkg.scripts.test, `node --test ${expectedTests.join(' ')}`);
 
   const expectedCheckScripts = [
@@ -178,7 +177,6 @@ test('包脚本提供稳定的检查、快捷同步与全部 33 个测试入口'
     'antigravity/sidecars/claude-mem-personal-distill/scheduler.mjs',
     'codex/hooks/lib/compaction-guard.mjs',
     'codex/hooks/lib/hook-utils.mjs',
-    'codex/hooks/ask-user-question-validator.mjs',
     'codex/hooks/creatorframework-agents-reminder.mjs',
     'codex/hooks/creatorframework-post-tool-tracker.mjs',
     'codex/hooks/creatorframework-pre-tool-guard.mjs',
@@ -206,7 +204,7 @@ test('包脚本提供稳定的检查、快捷同步与全部 33 个测试入口'
     'antigravity/plugins/codex-migrated/hooks/safe-git-grep.mjs',
     'antigravity/plugins/codex-migrated/hooks/stop-guard.mjs',
   ];
-  assert.equal(expectedCheckScripts.length, 57);
+  assert.equal(expectedCheckScripts.length, 56);
   const actualCheckScripts = [...pkg.scripts.check.matchAll(/node --check ([^\s&]+)/g)].map((m) => m[1]);
   assert.deepEqual(actualCheckScripts, expectedCheckScripts);
 

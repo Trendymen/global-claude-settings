@@ -761,7 +761,7 @@ export function auditRepositoryRules({
 
   // 记录已知能力级单端独占 Hook 供巡检观察（info 级不阻断）
   const agOnlyHooks = ['enforce-chinese-ui.mjs'].filter((name) => agHookRegistered.has(name));
-  const codexOnlyHooks = ['ask-user-question-validator.mjs'].filter((name) => codexHookRegistered.has(name));
+  const codexOnlyHooks = [];
   if (agOnlyHooks.length > 0 || codexOnlyHooks.length > 0) {
     addFinding(
       'info',

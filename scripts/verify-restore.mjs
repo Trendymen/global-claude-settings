@@ -10,7 +10,6 @@ import { fileURLToPath } from 'node:url';
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
 const EXPECTED_CODEX_HOOK_FILES = [
-  'ask-user-question-validator.mjs',
   'creatorframework-agents-reminder.mjs',
   'creatorframework-post-tool-tracker.mjs',
   'creatorframework-pre-tool-guard.mjs',
@@ -42,7 +41,6 @@ const EXPECTED_CODEX_HOOK_BINDINGS = [
   ['PreToolUse', 'enforce-plain-comments.mjs'],
   ['PreToolUse', 'no-chrome-bring-to-front.mjs'],
   ['PreToolUse', 'prefer-node-script.mjs'],
-  ['PreToolUse', 'ask-user-question-validator.mjs'],
   ['PostToolUse', 'creatorframework-rule-sync-reminder.mjs'],
   ['PostToolUse', 'creatorframework-tscheck-reminder.mjs'],
   ['PostToolUse', 'superpowers-document-review-reminder.mjs'],
