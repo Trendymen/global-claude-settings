@@ -13,6 +13,7 @@ import {
   buildAuditEvent,
   buildReminder,
   handleDocumentReviewPostTool,
+  sameCanonicalPath,
 } from './superpowers-document-review-reminder.mjs';
 
 const nativeRealpath = realpathSync.native ?? realpathSync;
@@ -255,7 +256,7 @@ test('跨平台路径规范化：存在/缺失/多级缺失路径与 Windows 8.3
     'C:\\Users\\runneradmin\\Temp\\repo\\docs\\superpowers\\plans\\nested\\NewPlan.md',
   );
 
-  // buildAuditEvent 在 Windows 盘符大小写与 8.3 短路径下正确输出相对路径，不误判 <external>
+  // buildAuditEvent 在 Windows 盘符大小写、Unicode İ 前缀与 8.3 短路径下正确输出相对路径，兄弟目录与跨盘判 <external>
   const winAudit = buildAuditEvent(
     {
       cwd: 'c:\\users\\runner~1\\temp\\repo',
@@ -265,6 +266,8 @@ test('跨平台路径规范化：存在/缺失/多级缺失路径与 Windows 8.3
           '*** Begin Patch',
           '*** Add File: docs/superpowers/specs/Demo.md',
           '+ok',
+          '*** Add File: C:\\Users\\runneradmin\\Temp\\repo2\\docs\\superpowers\\specs\\sibling.md',
+          '+sibling',
           '*** Add File: D:\\other\\docs\\superpowers\\plans\\ext.md',
           '+ext',
           '*** End Patch',
@@ -273,7 +276,99 @@ test('跨平台路径规范化：存在/缺失/多级缺失路径与 Windows 8.3
     },
     winOpts,
   );
-  assert.deepEqual(winAudit.paths, ['docs/superpowers/specs/Demo.md', '<external>']);
+  assert.deepEqual(winAudit.paths, ['docs/superpowers/specs/Demo.md', '<external>', '<external>']);
+
+  // 含 Unicode İ（\u0130）且前缀大小写不同时，原生 path.win32.relative 保留完整首字符不截断
+  const unicodeWinAudit = buildAuditEvent(
+    {
+      cwd: 'c:\\users\\İsmail\\repo',
+      tool_name: 'apply_patch',
+      tool_input: {
+        command: [
+          '*** Begin Patch',
+          '*** Add File: C:\\Users\\İsmail\\Repo\\docs\\superpowers\\specs\\Demo.md',
+          '+unicode',
+          '*** Add File: C:\\Users\\İsmail\\Repo2\\docs\\superpowers\\specs\\Sibling.md',
+          '+sibling',
+          '*** End Patch',
+        ].join('\n'),
+      },
+    },
+    { platform: 'win32', realpath: (p) => p },
+  );
+  assert.deepEqual(unicodeWinAudit.paths, ['docs/superpowers/specs/Demo.md', '<external>']);
+
+  // 全路径不存在时抵达 Windows 盘符根、UNC 根与 POSIX 根均正常终止返回解析路径
+  const alwaysEnoent = () => {
+    const err = new Error('ENOENT');
+    err.code = 'ENOENT';
+    throw err;
+  };
+  assert.equal(
+    absolutePath('docs/superpowers/specs/a.md', 'C:\\missing-root', { platform: 'win32', realpath: alwaysEnoent }),
+    'C:\\missing-root\\docs\\superpowers\\specs\\a.md',
+  );
+  assert.equal(
+    absolutePath('docs/superpowers/specs/a.md', '\\\\server\\share\\missing', { platform: 'win32', realpath: alwaysEnoent }),
+    '\\\\server\\share\\missing\\docs\\superpowers\\specs\\a.md',
+  );
+  assert.equal(
+    absolutePath('docs/superpowers/specs/a.md', '/missing-root', { platform: 'posix', realpath: alwaysEnoent }),
+    '/missing-root/docs/superpowers/specs/a.md',
+  );
+
+  // 非 ENOENT/ENOTDIR 的系统错误（如 EACCES/ETIMEDOUT）立即返回 resolved 且只调用 1 次 realpath；无 code 编程异常重新抛出
+  for (const code of ['EACCES', 'ETIMEDOUT']) {
+    let calls = 0;
+    const failOnce = () => {
+      calls += 1;
+      const err = new Error(code);
+      err.code = code;
+      throw err;
+    };
+    assert.equal(
+      absolutePath('docs/superpowers/specs/a.md', 'C:\\repo', { platform: 'win32', realpath: failOnce }),
+      'C:\\repo\\docs\\superpowers\\specs\\a.md',
+    );
+    assert.equal(calls, 1, `${code} 不应继续上溯父目录`);
+  }
+  assert.throws(
+    () =>
+      absolutePath('docs/superpowers/specs/a.md', 'C:\\repo', {
+        platform: 'win32',
+        realpath: () => {
+          throw new TypeError('unexpected bug');
+        },
+      }),
+    TypeError,
+  );
+
+  // sameCanonicalPath 在 win32 忽略大小写、在 POSIX 严格区分大小写
+  assert.equal(sameCanonicalPath('C:\\Repo\\docs\\A.md', 'c:\\repo\\docs\\a.md', 'win32'), true);
+  assert.equal(sameCanonicalPath('C:\\Repo\\docs\\A.md', 'C:\\Repo\\docs\\B.md', 'win32'), false);
+  assert.equal(sameCanonicalPath('/Repo/docs/A.md', '/repo/docs/a.md', 'darwin'), false);
+
+  // Windows 真实环境下，已有待审路径大小写不同时更新与删除均能精准命中
+  if (process.platform === 'win32') {
+    withFixture((root) => {
+      const a = writeDoc(root, 'docs/superpowers/specs/CaseDoc.md', 'v1');
+      const altCase = a.toLowerCase();
+      writeSessionState('session', {
+        pendingStopDocReview: {
+          documents: [{ path: altCase, mode: 'SPEC_DOCUMENT', sha256: hash('v0'), scope: 'doc-keep', revision: 'r0' }],
+          legacyPaths: [altCase],
+        },
+      });
+      handleDocumentReviewPostTool(event(root, ['*** Update File: docs/superpowers/specs/CaseDoc.md']));
+      const updated = readSessionState('session').pendingStopDocReview;
+      assert.equal(updated.documents.length, 1);
+      assert.equal(updated.documents[0].scope, 'doc-keep');
+      assert.deepEqual(updated.legacyPaths, []);
+      unlinkSync(a);
+      handleDocumentReviewPostTool(event(root, ['*** Delete File: docs/superpowers/specs/CaseDoc.md']));
+      assert.equal(readSessionState('session').pendingStopDocReview, null);
+    });
+  }
 });
 
 test('CLI 只返回有效上下文，非法输入安静退出', () => {

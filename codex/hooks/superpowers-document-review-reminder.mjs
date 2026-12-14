@@ -16,7 +16,13 @@ function documentMode(filePath) {
   return kind === 'specs' ? 'SPEC_DOCUMENT' : kind === 'plans' ? 'PLAN_DOCUMENT' : '';
 }
 
-function sameCanonicalPath(left, right, platform = process.platform) {
+function resolveBaseCwd(cwd, pathApi) {
+  const trimmed = typeof cwd === 'string' ? cwd.trim() : '';
+  return trimmed && pathApi.isAbsolute(trimmed) ? trimmed : process.cwd();
+}
+
+/** 比较两个规范路径是否指向同一文档。 */
+export function sameCanonicalPath(left, right, platform = process.platform) {
   return platform === 'win32'
     ? String(left ?? '').toLowerCase() === String(right ?? '').toLowerCase()
     : left === right;
@@ -25,7 +31,7 @@ function sameCanonicalPath(left, right, platform = process.platform) {
 /** 将文档路径转为规范绝对路径，缺目录时沿祖先展开。 */
 export function absolutePath(filePath, cwd, { platform = process.platform, realpath } = {}) {
   const pathApi = platform === 'win32' ? path.win32 : path.posix;
-  const base = typeof cwd === 'string' && pathApi.isAbsolute(cwd) ? cwd : process.cwd();
+  const base = resolveBaseCwd(cwd, pathApi);
   const resolved = pathApi.resolve(base, filePath);
   const shouldResolveRealpath = typeof realpath === 'function' || platform === process.platform;
   if (!shouldResolveRealpath) return resolved;
@@ -35,41 +41,33 @@ export function absolutePath(filePath, cwd, { platform = process.platform, realp
   let current = resolved;
 
   while (true) {
+    let real;
     try {
-      const canonical = pathApi.resolve(realpathFn(current));
-      return tailSegments.length > 0 ? pathApi.join(canonical, ...tailSegments.reverse()) : canonical;
-    } catch {
-      const parent = pathApi.dirname(current);
-      if (parent === current) return resolved;
-      tailSegments.push(pathApi.basename(current));
-      current = parent;
+      real = realpathFn(current);
+    } catch (error) {
+      if (error?.code === 'ENOENT' || error?.code === 'ENOTDIR') {
+        const parent = pathApi.dirname(current);
+        if (parent === current) return resolved;
+        tailSegments.push(pathApi.basename(current));
+        current = parent;
+        continue;
+      }
+      if (typeof error?.code === 'string') {
+        return resolved;
+      }
+      throw error;
     }
+    const canonical = pathApi.resolve(real);
+    return tailSegments.length > 0 ? pathApi.join(canonical, ...tailSegments.reverse()) : canonical;
   }
 }
 
 function formatAuditRelativePath(cwd, targetPath, platform = process.platform) {
   const pathApi = platform === 'win32' ? path.win32 : path.posix;
-  const comparableCwd = platform === 'win32' ? cwd.toLowerCase() : cwd;
-  const comparableTarget = platform === 'win32' ? targetPath.toLowerCase() : targetPath;
-  const comparableRelative = pathApi.relative(comparableCwd, comparableTarget);
-  if (
-    comparableRelative === '..' ||
-    comparableRelative.startsWith(`..${pathApi.sep}`) ||
-    pathApi.isAbsolute(comparableRelative)
-  ) {
-    return '<external>';
-  }
-  if (platform === 'win32' && comparableRelative) {
-    const expectedPrefix = comparableCwd.endsWith('\\') ? comparableCwd : `${comparableCwd}\\`;
-    if (comparableTarget.startsWith(expectedPrefix)) {
-      return targetPath.slice(expectedPrefix.length).split('\\').join('/');
-    }
-  }
   const relative = pathApi.relative(cwd, targetPath);
-  if (relative === '..' || relative.startsWith(`..${pathApi.sep}`) || pathApi.isAbsolute(relative)) {
-    return comparableRelative.split(pathApi.sep).join('/');
-  }
-  return relative.split(pathApi.sep).join('/');
+  return relative === '..' || relative.startsWith(`..${pathApi.sep}`) || pathApi.isAbsolute(relative)
+    ? '<external>'
+    : relative.split(pathApi.sep).join('/');
 }
 
 function fileHash(filePath) {
@@ -111,18 +109,18 @@ function patchOperations(input) {
 function inspectDocumentReview(input, pathOptions = {}) {
   const platform = pathOptions.platform ?? process.platform;
   const pathApi = platform === 'win32' ? path.win32 : path.posix;
-  const baseCwd = typeof input?.cwd === 'string' && input.cwd ? input.cwd : process.cwd();
+  const baseCwd = resolveBaseCwd(input?.cwd, pathApi);
   const writes = new Map();
   const removals = new Set();
   for (const operation of patchOperations(input)) {
-    const source = absolutePath(operation.source, input.cwd, pathOptions);
+    const source = absolutePath(operation.source, baseCwd, pathOptions);
     const sourceMode = documentMode(pathApi.resolve(baseCwd, operation.source));
     if ((operation.kind === 'Delete' || operation.target) && sourceMode) removals.add(source);
     if (operation.kind === 'Delete') continue;
     const destination = operation.target || operation.source;
     const mode = documentMode(pathApi.resolve(baseCwd, destination));
     if (!mode) continue;
-    const resolved = absolutePath(destination, input.cwd, pathOptions);
+    const resolved = absolutePath(destination, baseCwd, pathOptions);
     const key = platform === 'win32' ? resolved.toLowerCase() : resolved;
     writes.set(key, { path: resolved, mode, sha256: fileHash(resolved) });
   }
@@ -207,10 +205,11 @@ export function buildReminder(input) {
 /** 构造文档审查审计事件。 */
 export function buildAuditEvent(input, pathOptions = {}) {
   const platform = pathOptions.platform ?? process.platform;
+  const pathApi = platform === 'win32' ? path.win32 : path.posix;
   const { writes } = inspectDocumentReview(input, pathOptions);
   const modes = MODE_ORDER.filter((mode) => writes.some((item) => item.mode === mode));
-  const rawCwd = typeof input?.cwd === 'string' && input.cwd.trim() ? input.cwd : process.cwd();
-  const cwd = absolutePath('.', rawCwd, pathOptions);
+  const baseCwd = resolveBaseCwd(input?.cwd, pathApi);
+  const cwd = absolutePath('.', baseCwd, pathOptions);
   const event = {
     toolName: String(input?.tool_name ?? ''),
     paths: writes.map((item) => formatAuditRelativePath(cwd, item.path, platform)),
