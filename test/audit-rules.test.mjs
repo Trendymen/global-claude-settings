@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 
 import {
   AuditRulesUsageError,
+  DEFAULT_RULE_SIZE_WARNINGS,
   auditRepositoryRules,
   parseAuditRulesCliArgs,
   runAuditRulesCli,
@@ -45,6 +46,10 @@ test('parseAuditRulesCliArgs 校验合法参数、--help 独立性与非法参�
   assert.throws(() => parseAuditRulesCliArgs(['--unknown']), AuditRulesUsageError);
 });
 
+test('Codex 规则按 375 行、38000 字节预警', () => {
+  assert.deepEqual(DEFAULT_RULE_SIZE_WARNINGS.files['codex/AGENTS.md'], { warnLines: 375, warnBytes: 38000 });
+});
+
 test('auditRepositoryRules 在真实仓库上 0 error 通过并输出结构化指标', () => {
   const report = auditRepositoryRules({ repoRoot: REPO_ROOT });
   assert.equal(report.ok, true, JSON.stringify(report.findings, null, 2));
@@ -52,13 +57,14 @@ test('auditRepositoryRules 在真实仓库上 0 error 通过并输出结构化�
   assert.ok(report.metrics.ruleFiles.length >= 5);
   assert.equal(report.metrics.skills.selfManaged, 3);
   assert.equal(report.metrics.skills.external, 11);
-  assert.equal(report.metrics.hooks.codexRegistered, 15);
+  assert.equal(report.metrics.hooks.codexRegistered, 7);
+  assert.equal(report.summary.warn, 0);
   assert.equal(report.metrics.hooks.antigravityRegistered, 8);
 
   const parityInfo = report.findings.find((f) => f.severity === 'info' && f.ruleId === 'hook-parity-info');
   assert.ok(parityInfo, '应输出单端独占 Hook 信息');
-  assert.match(parityInfo.message, /仅 Antigravity: \[enforce-chinese-ui\.mjs\]/);
-  assert.match(parityInfo.message, /仅 Codex: \[\]/);
+  assert.match(parityInfo.message, /仅 Antigravity: \[enforce-chinese-ui\.mjs, prefer-node-script\.mjs\]/);
+  assert.match(parityInfo.message, /仅 Codex: \[subagent-review-tracker\.mjs\]/);
 
   // 确认 Antigravity 常驻合计纳入 GEMINI.md、agents-rules 与两个插件 always_on 规则，不含 codex/AGENTS.md
   const agAlwaysOnFiles = report.metrics.ruleFiles.filter((item) => item.alwaysOn).map((item) => item.file);

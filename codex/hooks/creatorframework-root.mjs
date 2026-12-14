@@ -6,16 +6,6 @@ import { fileURLToPath } from 'node:url';
 
 const nativeRealpath = realpathSync.native ?? realpathSync;
 
-const PYTHON_PROJECT_MARKERS = [
-  'pyproject.toml',
-  'setup.py',
-  'setup.cfg',
-  'Pipfile',
-  'requirements.txt',
-  'manage.py',
-  'poetry.lock',
-];
-
 function readRootFromConfigFile(configPath, readFile) {
   try {
     const config = JSON.parse(readFile(configPath, 'utf8'));
@@ -199,19 +189,6 @@ export function sharesGitCommonDir(cwd, root, { env = process.env } = {}) {
 export function isCreatorFrameworkWorkspace(cwd, root, { platform = process.platform, env = process.env } = {}) {
   if (!root) return false;
   return isInsideCreatorFramework(cwd, root, { platform }) || sharesGitCommonDir(cwd, root, { env });
-}
-
-export function isPythonProjectDir(dirPath, { env = process.env } = {}) {
-  const actualDir = resolveExistingDir(dirPath);
-  if (!actualDir) return false;
-  const worktree = getGitWorktreeRoot(actualDir, { env });
-  const roots = [...new Set([worktree, actualDir].filter(Boolean))];
-  for (const dir of roots) {
-    for (const marker of PYTHON_PROJECT_MARKERS) {
-      if (existsSync(path.join(dir, marker))) return true;
-    }
-  }
-  return false;
 }
 
 /** 定位私仓委托脚本路径，先查当前 worktree 再回退主仓根。 */

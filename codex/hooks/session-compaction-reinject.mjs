@@ -3,6 +3,7 @@ import { isDirectExecution } from './creatorframework-root.mjs';
 import {
   buildCompactionReinjectMessage,
   inspectCompactionState,
+  sanitizeRecordedUserPrompts,
 } from './lib/compaction-guard.mjs';
 import {
   buildHookContext,
@@ -38,39 +39,48 @@ export function handleCompactionEvent(input) {
   const transcriptPath = getTranscriptPath(input);
   const turnId = getTurnId(input);
 
-  return updateSessionState(sessionId, (state) => {
-    const { scan, effectiveLastInjected } = inspectCompactionState(state, transcriptPath);
-    const hasTranscriptAnchor = scan.ok && scan.count > 0;
-
+  let computedOutput = null;
+  const storedResult = updateSessionState(sessionId, (state) => {
     if (eventName === 'PostCompact') {
-      if (!hasTranscriptAnchor && state.fallbackInjectedPendingNextPrompt === true) {
+      if (
+        (state.sessionStartInjectedPendingNextPrompt === true &&
+          (!turnId || !state.lastInjectedTurnId || turnId === state.lastInjectedTurnId)) ||
+        (state.fallbackInjectedPendingNextPrompt === true &&
+          (!turnId || turnId === state.lastInjectedTurnId)) ||
+        (turnId && turnId === state.lastInjectedTurnId)
+      ) {
         if (turnId) state.lastInjectedTurnId = turnId;
         return null;
       }
 
-      const needsMark = hasTranscriptAnchor
-        ? scan.count > effectiveLastInjected
-        : turnId
-          ? turnId !== state.lastInjectedTurnId
-          : true;
+      state.pendingCompactionReinject = true;
+      state.pendingCompactionAnchor = 0;
+      if (turnId) state.pendingCompactionTurnId = turnId;
 
-      if (needsMark) {
-        state.pendingCompactionReinject = true;
-        state.pendingCompactionAnchor = hasTranscriptAnchor ? scan.count : 0;
-        if (turnId) state.pendingCompactionTurnId = turnId;
-      }
-
-      // PostCompact 禁止返回 hookSpecificOutput，始终静默退出
+      // PostCompact 只标记，不扫描日志或输出上下文。
       return null;
     }
 
     // SessionStart(compact)
+    sanitizeRecordedUserPrompts(state);
+    const inspected = inspectCompactionState(state, transcriptPath);
+    const { scan } = inspected;
+    let { effectiveLastInjected } = inspected;
+    const hasTranscriptAnchor = scan.ok && scan.count > 0;
+    if (
+      hasTranscriptAnchor &&
+      state.fallbackInjectedPendingNextPrompt === true &&
+      state.pendingCompactionReinject !== true &&
+      scan.count > effectiveLastInjected
+    ) {
+      state.lastInjectedCompactionCount = scan.count;
+      effectiveLastInjected = scan.count;
+    }
     const shouldInject = hasTranscriptAnchor
       ? scan.count > effectiveLastInjected || state.pendingCompactionReinject === true
       : state.pendingCompactionReinject === true ||
-        (turnId
-          ? turnId !== state.lastInjectedTurnId
-          : state.fallbackInjectedPendingNextPrompt !== true);
+        (state.fallbackInjectedPendingNextPrompt !== true &&
+          (!turnId || turnId !== state.lastInjectedTurnId));
 
     if (!shouldInject) {
       return null;
@@ -92,14 +102,17 @@ export function handleCompactionEvent(input) {
     }
     const anchorTurnId =
       turnId || (typeof state.pendingCompactionTurnId === 'string' ? state.pendingCompactionTurnId : '');
-    if (anchorTurnId) state.lastInjectedTurnId = anchorTurnId;
+    state.lastInjectedTurnId = anchorTurnId;
     state.pendingCompactionReinject = false;
     state.pendingCompactionAnchor = 0;
     state.pendingCompactionTurnId = '';
     state.fallbackInjectedPendingNextPrompt = !hasTranscriptAnchor;
+    state.sessionStartInjectedPendingNextPrompt = true;
 
-    return message ? buildHookContext('SessionStart', message) : null;
+    computedOutput = message ? buildHookContext('SessionStart', message) : null;
+    return computedOutput;
   });
+  return storedResult === undefined ? computedOutput : storedResult;
 }
 
 if (isDirectExecution(import.meta.url)) {

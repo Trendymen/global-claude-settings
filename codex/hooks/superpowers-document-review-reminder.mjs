@@ -1,204 +1,208 @@
 #!/usr/bin/env node
-import { appendFileSync, chmodSync, mkdirSync, readFileSync, statSync } from 'node:fs';
+import { createHash, randomBytes } from 'node:crypto';
+import { appendFileSync, chmodSync, mkdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import path from 'node:path';
 
-import { isDirectExecution, isSamePath, normalizeFsPath } from './creatorframework-root.mjs';
+import { isDirectExecution, normalizeFsPath } from './creatorframework-root.mjs';
 import { getSessionId, updateSessionState, writeJson } from './lib/hook-utils.mjs';
 
-const docPattern = /(?:^|\/)docs\/superpowers\/(specs|plans)\/.+\.md$/i;
+const DOC_PATTERN = /(?:^|\/)docs\/superpowers\/(specs|plans)\/.+\.md$/;
 const MODE_ORDER = ['SPEC_DOCUMENT', 'PLAN_DOCUMENT'];
 
-function getAuditLogPath() {
-  return (
-    process.env.CODEX_SUPERPOWERS_DOCUMENT_REVIEW_LOG ??
-    path.join(homedir(), '.codex', 'logs', 'superpowers-document-review-hook.jsonl')
-  );
+function documentMode(filePath) {
+  const kind = DOC_PATTERN.exec(filePath.replaceAll('\\', '/'))?.[1];
+  return kind === 'specs' ? 'SPEC_DOCUMENT' : kind === 'plans' ? 'PLAN_DOCUMENT' : '';
 }
 
-function collectPaths(value, key = '', paths = []) {
-  if (typeof value === 'string') {
-    if (/(?:file|path|target|destination)/i.test(key)) paths.push(value);
-
-    const patchPathPatterns = [
-      /(?:^|\r?\n|\\n)\*\*\* (?:Add|Update|Delete) File:\s*(.+?)(?=\r?\n|\\n|$)/gm,
-      /(?:^|\r?\n|\\n)\*\*\* Move to:\s*(.+?)(?=\r?\n|\\n|$)/gm,
-    ];
-    for (const pattern of patchPathPatterns) {
-      let match;
-      while ((match = pattern.exec(value)) !== null) paths.push(match[1]);
-    }
-    return paths;
+function absolutePath(filePath, cwd) {
+  const base = typeof cwd === 'string' && path.isAbsolute(cwd) ? cwd : process.cwd();
+  const resolved = path.resolve(base, filePath);
+  try {
+    return realpathSync(resolved);
+  } catch {
+    return path.join(normalizeFsPath(path.dirname(resolved)), path.basename(resolved));
   }
-
-  if (Array.isArray(value)) {
-    for (const item of value) collectPaths(item, key, paths);
-  } else if (value && typeof value === 'object') {
-    for (const [childKey, childValue] of Object.entries(value)) {
-      collectPaths(childValue, childKey, paths);
-    }
-  }
-  return paths;
 }
 
-function normalizePath(value) {
-  return String(value).replace(/^\.\//, '').replaceAll('\\', '/');
+function fileHash(filePath) {
+  try {
+    return createHash('sha256').update(readFileSync(filePath)).digest('hex');
+  } catch {
+    return null;
+  }
+}
+
+function fileIsMissing(filePath) {
+  try {
+    statSync(filePath);
+    return false;
+  } catch (error) {
+    return error?.code === 'ENOENT';
+  }
+}
+
+function patchOperations(input) {
+  if (input?.tool_name !== 'apply_patch' || typeof input?.tool_input?.command !== 'string') {
+    return [];
+  }
+  if (input.error || input.tool_response?.isError === true ||
+      (typeof input.tool_response?.exit_code === 'number' && input.tool_response.exit_code !== 0)) return [];
+  const operations = [];
+  for (const line of input.tool_input.command.split(/\r?\n/)) {
+    const header = /^\*\*\* (Add|Update|Delete) File: (.+)$/.exec(line);
+    if (header) {
+      operations.push({ kind: header[1], source: header[2].trim() });
+      continue;
+    }
+    const move = /^\*\*\* Move to: (.+)$/.exec(line);
+    const current = operations.at(-1);
+    if (move && current?.kind === 'Update' && !current.target) current.target = move[1].trim();
+  }
+  return operations;
 }
 
 function inspectDocumentReview(input) {
-  const toolInput = input?.tool_input ?? input?.toolInput ?? {};
-  const paths = collectPaths(toolInput).map(normalizePath);
-  const documents = new Map();
-  for (const filePath of paths) {
-    const kind = docPattern.exec(filePath)?.[1];
-    if (kind) documents.set(filePath, kind);
+  const writes = new Map();
+  const removals = new Set();
+  for (const operation of patchOperations(input)) {
+    const source = absolutePath(operation.source, input.cwd);
+    const sourceMode = documentMode(path.resolve(input.cwd || process.cwd(), operation.source));
+    if ((operation.kind === 'Delete' || operation.target) && sourceMode) removals.add(source);
+    if (operation.kind === 'Delete') continue;
+    const destination = operation.target || operation.source;
+    const mode = documentMode(path.resolve(input.cwd || process.cwd(), destination));
+    if (!mode) continue;
+    const resolved = absolutePath(destination, input.cwd);
+    writes.set(resolved, { path: resolved, mode, sha256: fileHash(resolved) });
   }
-  const modes = [];
-  if ([...documents.values()].includes('specs')) modes.push('SPEC_DOCUMENT');
-  if ([...documents.values()].includes('plans')) modes.push('PLAN_DOCUMENT');
-  return { paths: [...documents.keys()], modes };
+  return { writes: [...writes.values()], removals: [...removals] };
 }
 
-function readTranscriptFileMeta(input) {
-  const raw = input?.transcript_path ?? input?.transcriptPath;
-  if (typeof raw !== 'string' || !raw.trim()) {
-    return { provided: false, transcriptPath: '', offset: 0 };
-  }
-  const normalizedPath = normalizeFsPath(raw);
-  if (!normalizedPath) {
-    return { provided: true, transcriptPath: '', offset: 0 };
-  }
-  try {
-    const fileStat = statSync(normalizedPath);
-    return {
-      provided: true,
-      transcriptPath: normalizedPath,
-      offset: fileStat.isFile() && Number.isSafeInteger(fileStat.size) ? fileStat.size : 0,
-    };
-  } catch {
-    return { provided: true, transcriptPath: normalizedPath, offset: 0 };
-  }
+function newToken() {
+  return randomBytes(16).toString('hex');
 }
 
-// 合并去重待审文档列表并更新日志偏移，防止连续编辑覆盖先前的待审记录
-function recordPendingStopDocReview(input, { paths, modes }) {
-  if (modes.length === 0) return;
-  const sessionId = getSessionId(input);
-  const txMeta = readTranscriptFileMeta(input);
-
-  updateSessionState(sessionId, (state) => {
-    const prev =
-      state.pendingStopDocReview && typeof state.pendingStopDocReview === 'object'
-        ? state.pendingStopDocReview
-        : null;
-    const prevPaths = Array.isArray(prev?.paths) ? prev.paths : [];
-    const prevModes = Array.isArray(prev?.modes) ? prev.modes : [];
-
-    const mergedPaths = [...new Set([...prevPaths, ...paths])];
-    const modeSet = new Set([...prevModes, ...modes]);
-    const mergedModes = MODE_ORDER.filter((mode) => modeSet.has(mode));
-
-    const prevTranscriptPath = typeof prev?.transcriptPath === 'string' ? prev.transcriptPath : '';
-    const prevTopOffset =
-      Number.isSafeInteger(prev?.transcriptOffsetAtWrite) && prev.transcriptOffsetAtWrite >= 0
-        ? prev.transcriptOffsetAtWrite
-        : 0;
-    const prevModeOffsets =
-      prev?.modeOffsets && typeof prev.modeOffsets === 'object' ? prev.modeOffsets : null;
-
-    const transcriptOffsetAtWrite = txMeta.provided ? txMeta.offset : prevTopOffset;
-    const transcriptPath = txMeta.provided ? txMeta.transcriptPath : prevTranscriptPath;
-    const pathChanged = Boolean(
-      txMeta.provided &&
-        prevTranscriptPath &&
-        txMeta.transcriptPath &&
-        !isSamePath(prevTranscriptPath, txMeta.transcriptPath),
-    );
-
-    const nextModeOffsets = {};
-    for (const mode of prevModes) {
-      if (!MODE_ORDER.includes(mode)) continue;
-      if (pathChanged) {
-        nextModeOffsets[mode] = 0;
-        continue;
-      }
-      const rawPrev = prevModeOffsets ? prevModeOffsets[mode] : prevTopOffset;
-      const safePrev = Number.isSafeInteger(rawPrev) && rawPrev >= 0 ? rawPrev : 0;
-      nextModeOffsets[mode] = txMeta.provided && safePrev > txMeta.offset ? 0 : safePrev;
+function recordPendingStopDocReview(input, inspected) {
+  if (!inspected.writes.length && !inspected.removals.length) return [];
+  return updateSessionState(getSessionId(input), (state) => {
+    const previous = state.pendingStopDocReview;
+    const documents = Array.isArray(previous?.documents) ? [...previous.documents] : [];
+    let legacyPaths = Array.isArray(previous?.legacyPaths) ? [...previous.legacyPaths] : [];
+    if (!Array.isArray(previous?.documents) && Array.isArray(previous?.paths)) {
+      legacyPaths.push(...previous.paths.map((item) => absolutePath(String(item), input.cwd)));
     }
 
-    for (const mode of modes) {
-      if (!MODE_ORDER.includes(mode)) continue;
-      nextModeOffsets[mode] = txMeta.provided
-        ? txMeta.offset
-        : nextModeOffsets[mode] ?? transcriptOffsetAtWrite;
+    const removed = new Set(inspected.removals.filter(fileIsMissing));
+    let nextDocuments = documents.filter((item) => !removed.has(item.path));
+    legacyPaths = [...new Set(legacyPaths)].filter((item) => !removed.has(item));
+
+    for (const write of inspected.writes) {
+      const old = nextDocuments.find((item) => item.path === write.path);
+      const sameMode = nextDocuments.find((item) => item.mode === write.mode && item.scope);
+      const scope = old?.mode === write.mode && old.scope ? old.scope : sameMode?.scope || `doc-${newToken()}`;
+      nextDocuments = nextDocuments.filter((item) => item.path !== write.path);
+      nextDocuments.push({ ...write, sha256: fileHash(write.path), scope, revision: newToken() });
+      legacyPaths = legacyPaths.filter((item) => item !== write.path);
     }
 
-    state.pendingStopDocReview = {
-      paths: mergedPaths,
-      modes: mergedModes,
-      updatedAt: new Date().toISOString(),
-      transcriptOffsetAtWrite,
-      transcriptPath,
-      modeOffsets: nextModeOffsets,
-    };
+    state.pendingStopDocReview = nextDocuments.length || legacyPaths.length
+      ? { documents: nextDocuments, legacyPaths }
+      : null;
+    return nextDocuments;
   });
 }
 
-/** 构造 Spec 或 Plan 编辑后的文档审查提醒文案。 */
-export function buildReminder(input) {
-  const { modes } = inspectDocumentReview(input);
+function reminderForDocuments(documents) {
+  if (!documents.length) return '';
+  const modes = MODE_ORDER.filter((mode) => documents.some((item) => item.mode === mode));
+  const lines = [
+    '[Superpowers 文档审查提醒]',
+    '以下文档尚未通过独立 reviewer 审查。按模式分别派发，每次使用一个 REVIEW_MODE 和对应的 REVIEW_SCOPE_ID；修复后复用原 reviewer 复审。',
+    ...modes.map((mode) => `REVIEW_MODE: ${mode}`),
+    '要求 reviewer 独立读取每份文档并计算文件原始字节的 SHA256，不得抄用下方参考摘要。',
+    '报告正文每份文档各写一行 REVIEW_DOCUMENT JSON，包含 mode、scope、path、独立计算的 sha256、revision。首行用 ## Verdict: Approved 或 ## Verdict: Issues Found，末行用相同结论的 ## 审查结果:。',
+  ];
+  for (const { mode, scope, path: documentPath, sha256, revision } of documents) {
+    if (!sha256) {
+      lines.push(`无法读取文档摘要，请检查文件后重新登记：${documentPath}`);
+      continue;
+    }
+    lines.push(`待审版本: ${JSON.stringify({ mode, scope, path: documentPath, sha256, revision })}`);
+  }
+  return lines.join('\n');
+}
 
-  if (modes.length === 0) return '';
-
-  const reviewModes = modes.map((mode) => `REVIEW_MODE: ${mode}`);
-
+function manualReminder(documents, missingSession) {
+  const modes = MODE_ORDER.filter((mode) => documents.some((item) => item.mode === mode));
   return [
     '[Superpowers 文档审查提醒]',
-    '检测到 docs/superpowers 下的 Spec 或 Plan 编辑。写入后必须派只读 reviewer 子代理审查；修复 Critical/Important 后复用同一 reviewer 做 RE_REVIEW。',
-    ...reviewModes,
-    '派发只携带文档路径、所需的关联 Spec/Plan 与约束；不要传主会话历史或预判结论。',
+    missingSession ? '缺少有效会话 ID，无法登记待审状态。' : '待审状态登记失败。',
+    '请按模式手动派发独立 reviewer 审查，手动指定稳定的 REVIEW_SCOPE_ID；Hook 未登记本次版本，不能声称已由 Hook 确认。',
+    '要求 reviewer 独立读取文档并计算文件原始字节的 SHA256，修复后复用原 reviewer 复审。',
+    ...modes.map((mode) => `REVIEW_MODE: ${mode}`),
+    ...documents.map(({ mode, path: documentPath }) => `待审文档: ${JSON.stringify({ mode, path: documentPath })}`),
   ].join('\n');
 }
 
-/** 构造文档审查审计事件元数据。 */
+/** 构造文档审查提醒。 */
+export function buildReminder(input) {
+  const { writes } = inspectDocumentReview(input);
+  if (!writes.length) return '';
+  const modes = MODE_ORDER.filter((mode) => writes.some((item) => item.mode === mode));
+  return ['[Superpowers 文档审查提醒]', ...modes.map((mode) => `REVIEW_MODE: ${mode}`)].join('\n');
+}
+
+/** 构造文档审查审计事件。 */
 export function buildAuditEvent(input) {
-  const { paths, modes } = inspectDocumentReview(input);
+  const { writes } = inspectDocumentReview(input);
+  const modes = MODE_ORDER.filter((mode) => writes.some((item) => item.mode === mode));
+  const cwd = normalizeFsPath(typeof input?.cwd === 'string' ? input.cwd : process.cwd());
   const event = {
-    toolName: String(input?.tool_name ?? input?.toolName ?? ''),
-    paths,
+    toolName: String(input?.tool_name ?? ''),
+    paths: writes.map((item) => {
+      const relative = path.relative(cwd, item.path);
+      return relative === '..' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)
+        ? '<external>' : relative.split(path.sep).join('/');
+    }),
     modes,
-    emitted: modes.length > 0,
+    emitted: writes.length > 0,
   };
-  const sessionId = input?.session_id ?? input?.sessionId ?? input?.thread_id ?? input?.threadId;
-  if (sessionId) event.sessionId = String(sessionId);
+  if (input?.session_id) event.sessionId = String(input.session_id);
   return event;
 }
 
 function appendAuditEvent(event) {
   if (!event.emitted) return;
   try {
-    const auditLogPath = getAuditLogPath();
+    const auditLogPath = process.env.CODEX_SUPERPOWERS_DOCUMENT_REVIEW_LOG ??
+      path.join(homedir(), '.codex', 'logs', 'superpowers-document-review-hook.jsonl');
     mkdirSync(path.dirname(auditLogPath), { recursive: true, mode: 0o700 });
     if (process.platform !== 'win32') chmodSync(path.dirname(auditLogPath), 0o700);
     appendFileSync(auditLogPath, `${JSON.stringify({ timestamp: new Date().toISOString(), ...event })}\n`);
     if (process.platform !== 'win32') chmodSync(auditLogPath, 0o600);
   } catch {
-    // 审计失败不能阻断正常工具调用
+    // 审计失败不阻断工具调用。
   }
 }
 
-/** 处理 PostToolUse 事件，登记待审状态、写审计日志并返回提醒。 */
+/** 登记文档并返回审查提醒。 */
 export function handleDocumentReviewPostTool(input) {
   if (!input || typeof input !== 'object' || Array.isArray(input)) return null;
   const inspected = inspectDocumentReview(input);
-  if (inspected.modes.length === 0) return null;
-
-  recordPendingStopDocReview(input, inspected);
-  appendAuditEvent(buildAuditEvent(input));
-
-  const systemMessage = buildReminder(input);
-  return systemMessage ? { systemMessage } : null;
+  const missingSession = typeof input.session_id !== 'string' || !input.session_id.trim();
+  const documents = missingSession ? undefined : recordPendingStopDocReview(input, inspected);
+  if (!inspected.writes.length) return null;
+  const registration = missingSession ? 'missing_session' : Array.isArray(documents) ? 'recorded' : 'failed';
+  const additionalContext = registration === 'recorded'
+    ? reminderForDocuments(documents) : manualReminder(inspected.writes, missingSession);
+  const auditEvent = buildAuditEvent(input);
+  auditEvent.registration = registration;
+  auditEvent.emitted = Boolean(additionalContext);
+  appendAuditEvent(auditEvent);
+  return additionalContext
+    ? { hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext } }
+    : null;
 }
 
 if (isDirectExecution(import.meta.url)) {
@@ -207,6 +211,6 @@ if (isDirectExecution(import.meta.url)) {
     const output = handleDocumentReviewPostTool(input);
     if (output) writeJson(output);
   } catch {
-    // Hook 输入异常时静默退出，不能阻断正常工具调用
+    // 输入异常时不阻断工具调用。
   }
 }

@@ -7,11 +7,9 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 const HOOKS_DIR = path.dirname(fileURLToPath(import.meta.url));
-const PRE_TOOL_GUARD = path.join(HOOKS_DIR, 'creatorframework-pre-tool-guard.mjs');
-const POST_TOOL_TRACKER = path.join(HOOKS_DIR, 'creatorframework-post-tool-tracker.mjs');
-const AGENTS_REMINDER = path.join(HOOKS_DIR, 'creatorframework-agents-reminder.mjs');
-const TSCHECK_REMINDER = path.join(HOOKS_DIR, 'creatorframework-tscheck-reminder.mjs');
-const RULE_SYNC_REMINDER = path.join(HOOKS_DIR, 'creatorframework-rule-sync-reminder.mjs');
+const PRE_TOOL_GUARD = path.join(HOOKS_DIR, 'pre-tool-guard.mjs');
+const POST_TOOL_TRACKER = path.join(HOOKS_DIR, 'post-tool-tracker.mjs');
+const AGENTS_REMINDER = path.join(HOOKS_DIR, 'user-prompt.mjs');
 
 function cleanEnv(globalCfg) {
   const env = { ...process.env };
@@ -96,8 +94,8 @@ test('creatorframework-root: getHookCwd 支持 workspace_cwd 与缺失 cwd 回�
   const { getHookCwd, isSamePath, resolveCfCodexHookScript, runCreatorFrameworkDelegate } = await import(
     './creatorframework-root.mjs'
   );
-  const { runCreatorFrameworkAgentsReminder } = await import('./creatorframework-agents-reminder.mjs');
-  const { runCreatorFrameworkTscheckReminder } = await import('./creatorframework-tscheck-reminder.mjs');
+  const { projectReminder } = await import('./user-prompt.mjs');
+  const { trackTypeScript } = await import('./post-tool-tracker.mjs');
   const fixture = setupWorkspaceFixture();
   const prevCfRoot = process.env.CREATOR_FRAMEWORK_ROOT;
   delete process.env.CREATOR_FRAMEWORK_ROOT;
@@ -188,28 +186,16 @@ test('creatorframework-root: getHookCwd 支持 workspace_cwd 与缺失 cwd 回�
     });
     assert.deepEqual(nonCfRes, { delegated: false, stdout: '', stderr: '', status: 0 });
 
-    // 6. 移除委托脚本后，agents-reminder 与 tscheck-reminder 回退路径正确传递显式入参 cwd
+    // 委托脚本缺失时，按调用方指定的工作区给出简短提示。
     rmSync(mainScript, { force: true });
     rmSync(wtScript, { force: true });
-
-    const agentsFallbackByCwd = runCreatorFrameworkAgentsReminder({
-      input: { cwd: fixture.otherRepo },
-      cwd: fixture.linkedWt,
-      homeDir: fixture.homeDir,
-      env: isolatedEnv,
-    });
-    assert.match(agentsFallbackByCwd?.systemMessage ?? '', /CreatorFramework AGENTS 提醒/);
-
-    const tscheckFallbackByCwd = runCreatorFrameworkTscheckReminder({
-      input: {
-        cwd: fixture.otherRepo,
-        tool_input: { command: '*** Update File: assets/scripts/Demo.ts\n+const ok = true;' },
-      },
-      cwd: fixture.linkedWt,
-      homeDir: fixture.homeDir,
-      env: isolatedEnv,
-    });
-    assert.match(tscheckFallbackByCwd?.systemMessage ?? '', /\[tscheck 提醒\]/);
+    const options = { cwd: fixture.linkedWt, homeDir: fixture.homeDir, env: isolatedEnv };
+    const input = {
+      cwd: fixture.otherRepo,
+      tool_input: { command: '*** Update File: assets/scripts/Demo.ts\n+const ok = true;' },
+    };
+    assert.match(projectReminder(input, options)?.systemMessage ?? '', /CreatorFramework AGENTS 提醒/);
+    assert.match(trackTypeScript(input, options)?.systemMessage ?? '', /\[tscheck 提醒\]/);
   } finally {
     if (prevCfRoot === undefined) delete process.env.CREATOR_FRAMEWORK_ROOT;
     else process.env.CREATOR_FRAMEWORK_ROOT = prevCfRoot;
@@ -217,7 +203,57 @@ test('creatorframework-root: getHookCwd 支持 workspace_cwd 与缺失 cwd 回�
   }
 });
 
-test('pre-tool-guard、post-tool-tracker、agents-reminder、tscheck-reminder、rule-sync-reminder 委托转发与回退行为', () => {
+test('注册表只订阅实际工具，每个事件至多匹配一个命令', () => {
+  const config = readFileSync(path.join(HOOKS_DIR, '..', 'config.toml'), 'utf8');
+  const groups = [...config.matchAll(/^\[\[hooks\.(\w+)\]\]\r?\n(?:matcher = (".*")\r?\n)?\[\[hooks\.\1\.hooks\]\]/gm)];
+  assert.equal(groups.length, 9);
+  assert.equal(config.match(/^\[\[hooks\.\w+\.hooks\]\]/gm).length, 9);
+  const matches = (event, value) => groups.filter(([, name, regex]) =>
+    event === name && (!regex || new RegExp(JSON.parse(regex)).test(value))).length;
+  for (const event of ['PreToolUse', 'PostToolUse']) {
+    for (const tool of ['Bash', 'apply_patch']) assert.equal(matches(event, tool), 1);
+    for (const tool of ['exec', 'functions.exec', 'write_stdin', 'update_plan']) assert.equal(matches(event, tool), 0);
+  }
+  for (const tool of ['mcp__chrome_devtools__new_page', 'mcp__chrome-devtools__select_page',
+    'mcp__ben-cocos-mcp__node_node_query', 'mcp__ben_cocos_mcp__node_node_query']) {
+    assert.equal(matches('PreToolUse', tool), 1);
+    assert.equal(matches('PostToolUse', tool), 0);
+  }
+  assert.equal(matches('PreToolUse', 'mcp__chrome_devtools__list_pages'), 0);
+  for (const event of ['UserPromptSubmit', 'Stop']) assert.equal(matches(event, ''), 1);
+  for (const event of ['SubagentStart', 'SubagentStop']) {
+    assert.equal(matches(event, 'reviewer'), 1);
+    assert.equal(matches(event, 'explorer'), 0);
+  }
+  assert.equal(matches('SessionStart', 'compact'), 1);
+  assert.equal(matches('SessionStart', 'startup'), 0);
+  for (const trigger of ['manual', 'auto']) assert.equal(matches('PostCompact', trigger), 1);
+});
+
+test('普通命令不委托，搜索与注释检查先于项目脚本', async () => {
+  const { handlePreTool } = await import('./pre-tool-guard.mjs');
+  const { handlePostTool } = await import('./post-tool-tracker.mjs');
+  const calls = [];
+  const delegate = (event) => { calls.push(event); return null; };
+  const shell = (command) => ({ tool_name: 'Bash', tool_input: { command } });
+  for (const cmd of ['git status', 'rg -n test src', 'node --version']) {
+    assert.equal(handlePreTool(shell(cmd), delegate), null);
+    assert.equal(handlePostTool(shell(cmd), delegate), null);
+  }
+  assert.equal(handlePreTool(shell('git grep commit'), delegate)?.hookSpecificOutput?.permissionDecision, 'deny');
+  const patch = { tool_name: 'apply_patch', tool_input: {
+    command: '*** Begin Patch\n*** Add File: src/A.ts\n+// 在途状态\n*** End Patch',
+  } };
+  assert.equal(handlePreTool(patch, delegate)?.hookSpecificOutput?.permissionDecision, 'deny');
+  assert.deepEqual(calls, []);
+  const check = shell('node agent-tools/tscheck.mjs --changed');
+  handlePreTool(check, delegate);
+  handlePostTool(check, delegate);
+  handlePostTool(shell('sed -n 1,20p docs/ai/rules/coding.md'), delegate);
+  assert.deepEqual(calls, ['pre-tool-use', 'post-tool-use', 'post-tool-use']);
+});
+
+test('三个事件入口按需委托，脚本缺失时保留轻量提示', () => {
   const fixture = setupWorkspaceFixture();
 
   try {
@@ -255,9 +291,6 @@ test('pre-tool-guard、post-tool-tracker、agents-reminder、tscheck-reminder、
       'utf8',
     );
 
-    const ruleSyncScript = path.join(fixture.linkedWt, 'agent-tools', 'hooks', 'check-rule-sync.js');
-    writeFileSync(ruleSyncScript, "process.stdout.write(JSON.stringify({ systemMessage: '[rule-sync ok]' }));\n", 'utf8');
-
     // 1. pre-tool-guard: 命中 deny 转发输出；普通放行或裸 allow 静默退出；非 CF 目录静默退出
     const denyRes = runScript(PRE_TOOL_GUARD, {
       cwd: fixture.linkedWt,
@@ -283,7 +316,7 @@ test('pre-tool-guard、post-tool-tracker、agents-reminder、tscheck-reminder、
         session_id: 's1',
         cwd: fixture.linkedWt,
         tool_name: 'Bash',
-        tool_input: { command: 'bare-allow' },
+        tool_input: { command: 'git commit -m bare-allow' },
       },
     });
     assert.equal(bareAllowRes.status, 0, bareAllowRes.stderr);
@@ -329,7 +362,7 @@ test('pre-tool-guard、post-tool-tracker、agents-reminder、tscheck-reminder、
         session_id: 's2',
         cwd: fixture.linkedWt,
         tool_name: 'Bash',
-        tool_input: { command: 'emit-context' },
+        tool_input: { command: 'cat AGENTS.md # emit-context' },
       },
     });
     assert.equal(postTrackerEmit.status, 0, postTrackerEmit.stderr);
@@ -344,7 +377,7 @@ test('pre-tool-guard、post-tool-tracker、agents-reminder、tscheck-reminder、
         session_id: 's2',
         cwd: fixture.otherRepo,
         tool_name: 'Bash',
-        tool_input: { command: 'emit-context' },
+        tool_input: { command: 'cat AGENTS.md # emit-context' },
       },
     });
     assert.equal(nonCfPost.status, 0, nonCfPost.stderr);
@@ -374,8 +407,8 @@ test('pre-tool-guard、post-tool-tracker、agents-reminder、tscheck-reminder、
     assert.equal(agentsDelegatedSilent.status, 0, agentsDelegatedSilent.stderr);
     assert.equal(agentsDelegatedSilent.stdout, '');
 
-    // 4. tscheck-reminder: 优先委托；非 .ts 编辑静默
-    const tscheckDelegated = runScript(TSCHECK_REMINDER, {
+    // 只有 TypeScript 补丁需要委托项目检查。
+    const tscheckDelegated = runScript(POST_TOOL_TRACKER, {
       cwd: fixture.linkedWt,
       homeDir: fixture.homeDir,
       stateDir: fixture.stateDir,
@@ -390,7 +423,7 @@ test('pre-tool-guard、post-tool-tracker、agents-reminder、tscheck-reminder、
     assert.equal(tscheckDelegated.status, 0, tscheckDelegated.stderr);
     assert.equal(JSON.parse(tscheckDelegated.stdout).systemMessage, '[委托 tscheck 提醒]');
 
-    const tscheckNonTs = runScript(TSCHECK_REMINDER, {
+    const tscheckNonTs = runScript(POST_TOOL_TRACKER, {
       cwd: fixture.linkedWt,
       homeDir: fixture.homeDir,
       stateDir: fixture.stateDir,
@@ -405,20 +438,31 @@ test('pre-tool-guard、post-tool-tracker、agents-reminder、tscheck-reminder、
     assert.equal(tscheckNonTs.status, 0, tscheckNonTs.stderr);
     assert.equal(tscheckNonTs.stdout, '');
 
-    // 5. rule-sync-reminder: 使用 workspace_cwd 回退正常委托
-    const ruleSyncRes = runScript(RULE_SYNC_REMINDER, {
-      cwd: fixture.otherRepo,
+    // 同一个补丁可以同时登记文档审查和 TypeScript 检查。
+    const specDir = path.join(fixture.linkedWt, 'docs', 'superpowers', 'specs');
+    mkdirSync(specDir, { recursive: true });
+    writeFileSync(path.join(specDir, 'mixed.md'), '# 混合补丁\n');
+    const mixed = runScript(POST_TOOL_TRACKER, {
+      cwd: fixture.linkedWt,
       homeDir: fixture.homeDir,
       stateDir: fixture.stateDir,
       cfStateDir: fixture.cfStateDir,
       payload: {
-        cwd: path.join(fixture.root, 'missing-dir'),
-        workspace_cwd: fixture.linkedWt,
-        tool_input: { patch: '*** Update File: AGENTS.md' },
+        session_id: 'mixed',
+        cwd: fixture.linkedWt,
+        tool_name: 'apply_patch',
+        tool_input: { command: [
+          '*** Begin Patch', '*** Add File: docs/superpowers/specs/mixed.md', '+# 混合补丁',
+          '*** Update File: assets/scripts/Demo.ts', '+const n = 1;', '*** End Patch',
+        ].join('\n') },
       },
     });
-    assert.equal(ruleSyncRes.status, 0, ruleSyncRes.stderr);
-    assert.equal(JSON.parse(ruleSyncRes.stdout).systemMessage, '[rule-sync ok]');
+    assert.equal(mixed.status, 0, mixed.stderr);
+    const notices = JSON.parse(mixed.stdout);
+    assert.equal(notices.systemMessage, '[委托 tscheck 提醒]');
+    assert.equal(notices.hookSpecificOutput.hookEventName, 'PostToolUse');
+    assert.match(notices.hookSpecificOutput.additionalContext, /SPEC_DOCUMENT/);
+    assert.match(notices.hookSpecificOutput.additionalContext, /mixed\.md/);
 
     // 校验所有委托确实发生并带正确 --event 参数
     const traces = readFileSync(traceFile, 'utf8')
@@ -429,8 +473,9 @@ test('pre-tool-guard、post-tool-tracker、agents-reminder、tscheck-reminder、
     assert.ok(traces.some((item) => item.eventArg === '--event=post-tool-use' && item.toolName === 'Bash'));
     assert.ok(traces.some((item) => item.eventArg === '--event=user-prompt-submit'));
     assert.ok(traces.some((item) => item.eventArg === '--event=post-tool-use' && item.toolName === 'apply_patch'));
+    assert.equal(traces.filter((item) => item.sessionId === 'mixed').length, 1);
 
-    // 6. 移除委托脚本后：pre-tool-guard / post-tool-tracker 静默，agents-reminder / tscheck-reminder 安全回退既有轻量提醒
+    // 缺少委托脚本时保留项目和类型检查提示。
     rmSync(wtHookScript, { force: true });
 
     const preMissing = runScript(PRE_TOOL_GUARD, {
@@ -473,7 +518,7 @@ test('pre-tool-guard、post-tool-tracker、agents-reminder、tscheck-reminder、
     assert.equal(agentsFallback.status, 0, agentsFallback.stderr);
     assert.match(JSON.parse(agentsFallback.stdout).systemMessage, /CreatorFramework AGENTS 提醒/);
 
-    const tscheckFallback = runScript(TSCHECK_REMINDER, {
+    const tscheckFallback = runScript(POST_TOOL_TRACKER, {
       cwd: fixture.linkedWt,
       homeDir: fixture.homeDir,
       stateDir: fixture.stateDir,

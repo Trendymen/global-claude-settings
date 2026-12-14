@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 
 import { writeSessionState } from './lib/hook-utils.mjs';
 import { handleNoChromeBringToFront } from './no-chrome-bring-to-front.mjs';
+import { handleSessionContextGuard } from './session-context-guard.mjs';
 
 const HOOK_SCRIPT = path.join(
   path.dirname(fileURLToPath(import.meta.url)),
@@ -132,10 +133,11 @@ test('已设为后台或用户明确要求切前台时返回 null；否定句仍
     );
 
     // 用户明确要求切到前台
-    writeSessionState('sess-chrome-allow', { lastUserInput: '请把页面切到前台给我看' });
+    handleSessionContextGuard({ session_id: 'sess-chrome-allow', turn_id: 'turn-allow', prompt: '请把页面切到前台给我看' });
     assert.equal(
       handleNoChromeBringToFront({
         session_id: 'sess-chrome-allow',
+        turn_id: 'turn-allow',
         tool_name: 'mcp__chrome-devtools__select_page',
         tool_input: { pageId: 2, bringToFront: true },
       }),
@@ -177,6 +179,66 @@ test('已设为后台或用户明确要求切前台时返回 null；否定句仍
       tool_input: { pageId: 2, bringToFront: true },
     });
     assert.equal(quoteRes?.hookSpecificOutput?.updatedInput?.bringToFront, false);
+  });
+});
+
+test('仅本轮明确肯定请求可切前台，引用、问题、否定与撤销均不得放行', () => {
+  withTempStateDir(() => {
+    const sessionId = 'sess-current-request';
+    const toolInput = {
+      session_id: sessionId,
+      turn_id: 'current',
+      tool_name: 'mcp__chrome-devtools__select_page',
+      tool_input: { pageId: 1, bringToFront: true },
+    };
+    for (const prompt of [
+      '切到前台',
+      '请在前台打开页面',
+      '请将浏览器调到前台',
+      '请将当前页面显示到前台',
+      '请打开网页并切到前台',
+      'Please bring this tab to the front',
+    ]) {
+      handleSessionContextGuard({ session_id: sessionId, turn_id: 'current', prompt });
+      assert.equal(handleNoChromeBringToFront(toolInput), null, prompt);
+      assert.equal(handleNoChromeBringToFront({ ...toolInput, turn_id: 'other' })?.hookSpecificOutput?.updatedInput?.bringToFront, false);
+      const { turn_id: _, ...withoutTurnId } = toolInput;
+      assert.equal(handleNoChromeBringToFront(withoutTurnId)?.hookSpecificOutput?.updatedInput?.bringToFront, false);
+    }
+    for (const prompt of [
+      '配置里写了 bringToFront: true，检查代码',
+      '请把规则中的切到前台改为后台',
+      '规则引用：“请把页面切到前台”',
+      '把页面切到前台吗？',
+      '切到前台好不好',
+      '能否把页面切到前台',
+      '不要把页面切到前台',
+      '请不要把浏览器放到前台',
+      '请不要切换到前台',
+      '请勿将页面调到前台',
+      '请不要在前台打开页面',
+      '请检查打开网页会抢前台的问题',
+      '请检查打开页面会不会切到前台',
+      '打开网页会自动切到前台，帮我排查一下',
+      '打开页面后 Chrome 自动跳到前台，请修复',
+      '请打开链接时避免切到前台',
+      '请打开页面但不能切到前台',
+      '请打开网页但不切到前台',
+      '请打开网页时避免切到前台',
+      '打开页面会不会切到前台',
+      '打开页面会切到前台吗',
+      '把页面切到前台吗',
+      '请检查把页面切到前台的实现',
+      'Please do not bring the browser to the front',
+      '请把页面切到前台，算了，取消这个请求',
+      '只是查看页面',
+    ]) {
+      handleSessionContextGuard({ session_id: sessionId, turn_id: 'current', prompt });
+      assert.equal(handleNoChromeBringToFront(toolInput)?.hookSpecificOutput?.updatedInput?.bringToFront, false, prompt);
+    }
+    writeSessionState(sessionId, { lastUserInput: '请把页面切到前台' });
+    assert.equal(handleNoChromeBringToFront(toolInput)?.hookSpecificOutput?.updatedInput?.bringToFront, false);
+    assert.equal(handleNoChromeBringToFront({ ...toolInput, session_id: '', lastUserInput: '请把页面切到前台' })?.hookSpecificOutput?.updatedInput?.bringToFront, false);
   });
 });
 

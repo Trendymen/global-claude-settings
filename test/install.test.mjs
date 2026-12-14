@@ -106,7 +106,7 @@ function install(context, argv = []) {
   });
 }
 
-test('包脚本提供稳定的检查、快捷同步与全部 32 个测试入口', () => {
+test('包脚本提供稳定的检查、快捷同步与全部测试入口', () => {
   const pkg = JSON.parse(fs.readFileSync(PACKAGE_JSON_PATH, 'utf8'));
 
   const expectedTests = [
@@ -126,14 +126,12 @@ test('包脚本提供稳定的检查、快捷同步与全部 32 个测试入口'
     'codex/hooks/creatorframework-delegates.test.mjs',
     'codex/hooks/enforce-plain-comments.test.mjs',
     'codex/hooks/no-chrome-bring-to-front.test.mjs',
-    'codex/hooks/prefer-node-script.test.mjs',
     'codex/hooks/safe-git-grep.test.mjs',
     'codex/hooks/session-compaction-reinject.test.mjs',
     'codex/hooks/session-context-guard.test.mjs',
     'codex/hooks/stop-guard.test.mjs',
     'codex/hooks/subagent-review-tracker.test.mjs',
     'codex/hooks/superpowers-document-review-reminder.test.mjs',
-    'codex/hooks/superpowers-reminder.test.mjs',
     'antigravity/plugins/codex-migrated/hooks/compaction-guard.test.mjs',
     'antigravity/plugins/codex-migrated/hooks/enforce-plain-comments.test.mjs',
     'antigravity/plugins/codex-migrated/hooks/hook-utils.test.mjs',
@@ -143,7 +141,7 @@ test('包脚本提供稳定的检查、快捷同步与全部 32 个测试入口'
     'antigravity/plugins/codex-migrated/hooks/prefer-node-script.test.mjs',
     'antigravity/plugins/codex-migrated/hooks/safe-git-grep.test.mjs',
   ];
-  assert.equal(expectedTests.length, 32);
+  assert.equal(expectedTests.length, 30);
   assert.equal(pkg.scripts.test, `node --test ${expectedTests.join(' ')}`);
 
   const expectedCheckScripts = [
@@ -176,23 +174,20 @@ test('包脚本提供稳定的检查、快捷同步与全部 32 个测试入口'
     'antigravity/sidecars/claude-mem-personal-distill/scheduler-lib.mjs',
     'antigravity/sidecars/claude-mem-personal-distill/scheduler.mjs',
     'codex/hooks/lib/compaction-guard.mjs',
+    'codex/hooks/lib/creatorframework-delegate.mjs',
     'codex/hooks/lib/hook-utils.mjs',
-    'codex/hooks/creatorframework-agents-reminder.mjs',
-    'codex/hooks/creatorframework-post-tool-tracker.mjs',
-    'codex/hooks/creatorframework-pre-tool-guard.mjs',
     'codex/hooks/creatorframework-root.mjs',
-    'codex/hooks/creatorframework-rule-sync-reminder.mjs',
-    'codex/hooks/creatorframework-tscheck-reminder.mjs',
     'codex/hooks/enforce-plain-comments.mjs',
     'codex/hooks/no-chrome-bring-to-front.mjs',
-    'codex/hooks/prefer-node-script.mjs',
+    'codex/hooks/post-tool-tracker.mjs',
+    'codex/hooks/pre-tool-guard.mjs',
     'codex/hooks/safe-git-grep.mjs',
     'codex/hooks/session-compaction-reinject.mjs',
     'codex/hooks/session-context-guard.mjs',
     'codex/hooks/stop-guard.mjs',
     'codex/hooks/subagent-review-tracker.mjs',
     'codex/hooks/superpowers-document-review-reminder.mjs',
-    'codex/hooks/superpowers-reminder.mjs',
+    'codex/hooks/user-prompt.mjs',
     'antigravity/plugins/codex-migrated/hooks/lib/compaction-guard.mjs',
     'antigravity/plugins/codex-migrated/hooks/lib/hook-utils.mjs',
     'antigravity/plugins/codex-migrated/hooks/enforce-chinese-ui.mjs',
@@ -204,7 +199,7 @@ test('包脚本提供稳定的检查、快捷同步与全部 32 个测试入口'
     'antigravity/plugins/codex-migrated/hooks/safe-git-grep.mjs',
     'antigravity/plugins/codex-migrated/hooks/stop-guard.mjs',
   ];
-  assert.equal(expectedCheckScripts.length, 56);
+  assert.equal(expectedCheckScripts.length, 53);
   const actualCheckScripts = [...pkg.scripts.check.matchAll(/node --check ([^\s&]+)/g)].map((m) => m[1]);
   assert.deepEqual(actualCheckScripts, expectedCheckScripts);
 
@@ -733,13 +728,11 @@ test('未配置 CreatorFramework 路径时两个既有 hook 静默退出', () =>
     fs.mkdirSync(cwd, { recursive: true });
     const input = JSON.stringify({
       cwd,
-      tool_input: { patch: '*** Update File: src/example.ts' },
+      tool_name: 'apply_patch',
+      tool_input: { command: '*** Update File: src/example.ts' },
     });
 
-    for (const scriptName of [
-      'creatorframework-agents-reminder.mjs',
-      'creatorframework-tscheck-reminder.mjs',
-    ]) {
+    for (const scriptName of ['user-prompt.mjs', 'post-tool-tracker.mjs']) {
       const result = runHook(scriptName, { homeDir, cwd, input });
       assert.equal(result.status, 0, result.stderr);
       assert.equal(result.stdout, '');
@@ -782,7 +775,7 @@ test('配置的 CreatorFramework root 命中后保留 AGENTS 与 tscheck 提醒'
     fs.mkdirSync(cwd, { recursive: true });
     writeCreatorFrameworkConfig(homeDir, root, '.agents');
 
-    const agentsResult = runHook('creatorframework-agents-reminder.mjs', {
+    const agentsResult = runHook('user-prompt.mjs', {
       homeDir,
       cwd,
       input: JSON.stringify({ cwd }),
@@ -795,7 +788,7 @@ test('配置的 CreatorFramework root 命中后保留 AGENTS 与 tscheck 提醒'
     // 移除 ~/.agents/creatorframework.json 后仍兼容回退读取 ~/.codex/creatorframework.json
     fs.rmSync(path.join(homeDir, '.agents', 'creatorframework.json'));
     writeCreatorFrameworkConfig(homeDir, root, '.codex');
-    const fallbackResult = runHook('creatorframework-agents-reminder.mjs', {
+    const fallbackResult = runHook('user-prompt.mjs', {
       homeDir,
       cwd,
       input: JSON.stringify({ cwd }),
@@ -803,12 +796,13 @@ test('配置的 CreatorFramework root 命中后保留 AGENTS 与 tscheck 提醒'
     assert.equal(fallbackResult.status, 0, fallbackResult.stderr);
     assert.match(JSON.parse(fallbackResult.stdout).systemMessage, /CreatorFramework AGENTS 提醒/);
 
-    const tscheckResult = runHook('creatorframework-tscheck-reminder.mjs', {
+    const tscheckResult = runHook('post-tool-tracker.mjs', {
       homeDir,
       cwd,
       input: JSON.stringify({
         cwd,
-        tool_input: { patch: '*** Update File: assets/example.ts' },
+        tool_name: 'apply_patch',
+        tool_input: { command: '*** Update File: assets/example.ts' },
       }),
     });
     assert.equal(tscheckResult.status, 0, tscheckResult.stderr);
@@ -858,10 +852,10 @@ test('tscheck 识别项目目录外的 CreatorFramework worktree', (t) => {
     ['带项目 Git 环境的独立仓库', outside, false, projectGitEnv],
   ];
   for (const [name, cwd, expected, env] of cases) {
-    const result = runHook('creatorframework-tscheck-reminder.mjs', {
+    const result = runHook('post-tool-tracker.mjs', {
       homeDir,
       cwd: fixtureRoot,
-      input: JSON.stringify({ cwd, tool_input: { patch: '*** Update File: assets/example.ts' } }),
+      input: JSON.stringify({ cwd, tool_name: 'apply_patch', tool_input: { command: '*** Update File: assets/example.ts' } }),
       env,
     });
     assert.equal(result.status, 0, result.stderr);
@@ -870,67 +864,6 @@ test('tscheck 识别项目目录外的 CreatorFramework worktree', (t) => {
   }
 });
 
-test('规则同步 wrapper 在 root 未命中时不启动子进程', () => {
-  const fixtureRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorframework-rule-sync-miss-'));
-  try {
-    const homeDir = path.join(fixtureRoot, 'home');
-    const root = path.join(fixtureRoot, 'CreatorFramework');
-    const outside = path.join(fixtureRoot, 'outside');
-    const marker = path.join(fixtureRoot, 'spawned');
-    const targetHook = path.join(root, 'agent-tools', 'hooks', 'check-rule-sync.js');
-    fs.mkdirSync(path.dirname(targetHook), { recursive: true });
-    fs.mkdirSync(outside, { recursive: true });
-    fs.writeFileSync(targetHook, "require('node:fs').writeFileSync(process.env.MARKER, 'spawned');");
-    writeCreatorFrameworkConfig(homeDir, root);
-
-    const result = runHook('creatorframework-rule-sync-reminder.mjs', {
-      homeDir,
-      cwd: outside,
-      input: JSON.stringify({ cwd: outside, tool_input: { patch: '*** Update File: a.ts' } }),
-      env: { MARKER: marker },
-    });
-    assert.equal(result.status, 0, result.stderr);
-    assert.equal(result.stdout, '');
-    assert.equal(fs.existsSync(marker), false);
-  } finally {
-    fs.rmSync(fixtureRoot, { recursive: true, force: true });
-  }
-});
-
-test('规则同步 wrapper 命中 root 时完整透传 stdin、stdout 与非零退出状态', () => {
-  const fixtureRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorframework-rule-sync-hit-'));
-  try {
-    const homeDir = path.join(fixtureRoot, 'home');
-    const root = path.join(fixtureRoot, 'CreatorFramework');
-    const targetHook = path.join(root, 'agent-tools', 'hooks', 'check-rule-sync.js');
-    const receivedPath = path.join(fixtureRoot, 'received.json');
-    fs.mkdirSync(path.dirname(targetHook), { recursive: true });
-    fs.writeFileSync(targetHook, [
-      "const { readFileSync, writeFileSync } = require('node:fs');",
-      "const received = readFileSync(0, 'utf8');",
-      "writeFileSync(process.env.RECEIVED_PATH, JSON.stringify({ received, args: process.argv.slice(2) }));",
-      "process.stdout.write(`forwarded:${received}`);",
-      'process.exitCode = 17;',
-    ].join('\n'));
-    writeCreatorFrameworkConfig(homeDir, root);
-    const input = '{"cwd":"' + root.replaceAll('\\', '\\\\') + '","tool_input":{"patch":"*** Update File: a.ts"}}\n';
-
-    const result = runHook('creatorframework-rule-sync-reminder.mjs', {
-      homeDir,
-      cwd: root,
-      input,
-      env: { RECEIVED_PATH: receivedPath },
-    });
-    assert.equal(result.status, 17, result.stderr);
-    assert.equal(result.stdout, `forwarded:${input}`);
-    assert.deepEqual(JSON.parse(fs.readFileSync(receivedPath, 'utf8')), {
-      received: input,
-      args: ['--platform=codex'],
-    });
-  } finally {
-    fs.rmSync(fixtureRoot, { recursive: true, force: true });
-  }
-});
 
 test('可移植 config 不含机器绑定集成且全仓库静态载荷零本机路径与排除项残留', () => {
   const config = fs.readFileSync(path.join(REPO_ROOT, 'codex', 'config.toml'), 'utf8');

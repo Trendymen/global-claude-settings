@@ -9,7 +9,7 @@ import {
 
 export const RECENT_USER_INPUT_WINDOW = 10;
 export const MAX_CONSTRAINTS_CHARS = 3000;
-export const MAX_EARLY_USER_INPUTS_CHARS = 4000;
+export const MAX_EARLY_USER_INPUTS_CHARS = 1400;
 export const MAX_SINGLE_USER_INPUT_CHARS = 400;
 export const MAX_RECORDED_USER_PROMPTS = 60;
 
@@ -40,6 +40,34 @@ const RULE_TARGET_DIRECTIVE_RE =
 
 const ENGLISH_OVERRIDE_RE =
   /\b(?:for\s+this\s+(?:session|task|phase)|override\s+(?:the\s+)?default|allow\s+(?:unit\s+|automated\s+)?tests?|enable\s+tdd|skip\s+worktree|do\s+not\s+(?:use\s+worktree|modify\s+business|squash\s+prior|touch\s+prior)|revoke\s+(?:the\s+)?(?:test|worktree|session)\s+(?:override|authorization|permission))\b/i;
+
+const SENSITIVE_CONTENT_RE =
+  /(?:\b(?:[a-z0-9]+[_-])*(?:api[ _-]?key|access[ _-]?token|refresh[ _-]?token|client[ _-]?secret|password|passwd|secret|token|authorization|cookie)\b|密码|口令|密钥|验证码|凭据|令牌)['"]?(?:\s*(?:是|为|[:：=])\s*['"`]?[^\s'"`,，。;；\]})]+|\s+['"`]?[A-Za-z0-9_+/.=-]{3,})|\bBearer\s+[A-Za-z0-9._~+/-]{6,}|\b(?:sk|ghp|gho|xox[baprs])[-_][A-Za-z0-9_-]{8,}|\bgithub_pat_[A-Za-z0-9_]{8,}|\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}|-----BEGIN [A-Z ]*PRIVATE KEY-----|\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b|(?<!\d)1[3-9]\d{9}(?!\d)/i;
+const SENSITIVE_LABEL_ONLY_RE =
+  /(?:\b(?:[a-z0-9]+[_-])*(?:api[ _-]?key|access[ _-]?token|refresh[ _-]?token|client[ _-]?secret|password|passwd|secret|token|authorization|cookie)\b|密码|口令|密钥|验证码|凭据|令牌)['"]?\s*[:：=]\s*['"]?\s*$/i;
+const EXPLICIT_BOUNDARY_RE =
+  /(?:不要|不得|禁止|严禁|不许|别|仅限|只允许|只准|必须|一律|始终).{0,35}(?:修改|改动|编辑|提交|合并|推送|发布|部署|安装|重启|运行|执行|读取|保存|输出|发送|测试|使用|调用|worktree|文件|代码|配置|仓库|权限|凭据|信息|范围|阶段|继续)|\b(?:never|do not|must not|only|must)\s+(?:modify|edit|commit|merge|push|deploy|install|restart|run|read|save|send|use)\b/i;
+const STRONG_CORRECTION_RE =
+  /(?:记住|以后(?:都|一律)?|后续(?:都|一律)?|再次强调|特别注意|纠正|说过|强调过).{0,50}(?:必须|不要|不得|禁止|只|仅|一律|使用|修改|提交|执行|测试|工作|处理)/;
+
+function containsSensitiveContent(text) {
+  return typeof text === 'string' && SENSITIVE_CONTENT_RE.test(text);
+}
+
+function selectImportantUserPrompt(text) {
+  const normalized = normalizeBodyLines(text);
+  if (!normalized || containsSensitiveContent(normalized)) return '';
+  return splitCandidateSentences(normalized)
+    .filter((sentence) =>
+      !isQuestionOrExplanationClause(sentence) &&
+      (matchesDirectivePatterns(sentence) || EXPLICIT_BOUNDARY_RE.test(sentence) || STRONG_CORRECTION_RE.test(sentence)),
+    )
+    .join('\n');
+}
+
+function promptPriority(text) {
+  return matchesDirectivePatterns(text) || EXPLICIT_BOUNDARY_RE.test(text) ? 0 : 1;
+}
 
 function sha256Buffer(buf) {
   return createHash('sha256').update(buf).digest('hex');
@@ -146,21 +174,38 @@ export function shouldPromptConstraintPersistence(prompt) {
 /** 构造高信号边界持久化提醒文案，未命中时返回空串。 */
 export function buildConstraintPersistReminder(prompt, sessionId) {
   if (!shouldPromptConstraintPersistence(prompt)) return '';
+  if (!sessionId) {
+    return '[会话边界持久化提醒] 本轮包含会话级授权或边界，但缺少会话 ID；请在回复中复述该边界。';
+  }
   const displayPath = formatDisplayConstraintsPath(sessionId);
   return `[会话边界持久化提醒] 本轮指令包含会话级授权、规则覆盖或阶段边界，请当轮精简写入 ${displayPath}（记录用户原话摘录、生效范围与覆盖的默认规则；撤销或调整时原位更新；不要写入业务仓库）。`;
 }
 
-/** 记录本轮用户输入摘要与最近发言，按轮次去重并限制总数。 */
+/** 清理历史输入中不再保存的内容。 */
+export function sanitizeRecordedUserPrompts(state) {
+  if (!state || typeof state !== 'object') return;
+  delete state.lastUserInput;
+  if (!Array.isArray(state.userPrompts)) return;
+  state.userPrompts = state.userPrompts.map((item, idx) => {
+    const source = typeof item === 'string' ? { text: item } : item;
+    const entry = {
+      turnIndex: Number.isInteger(source?.turnIndex) ? source.turnIndex : idx + 1,
+    };
+    if (typeof source?.turnId === 'string') entry.turnId = source.turnId;
+    const selected = selectImportantUserPrompt(source?.text);
+    if (selected) entry.text = truncateInline(selected, MAX_SINGLE_USER_INPUT_CHARS);
+    return entry;
+  });
+}
+
+/** 记录本轮必要约束，按轮次去重并限制总数。 */
 export function recordUserPrompt(state, prompt, turnId = '') {
   if (!state || typeof state !== 'object') return false;
+  sanitizeRecordedUserPrompts(state);
   const raw = typeof prompt === 'string' ? prompt.trim() : '';
   if (!raw) return false;
 
-  state.lastUserInput = raw;
-
-  const normalized = normalizeBodyLines(raw);
-  if (!normalized) return true;
-  const summary = truncateInline(normalized, MAX_SINGLE_USER_INPUT_CHARS);
+  const summary = truncateInline(selectImportantUserPrompt(raw), MAX_SINGLE_USER_INPUT_CHARS);
 
   if (!Array.isArray(state.userPrompts)) {
     state.userPrompts = [];
@@ -172,12 +217,13 @@ export function recordUserPrompt(state, prompt, turnId = '') {
   if (normalizedTurnId) {
     const existing = state.userPrompts.find((item) => item && item.turnId === normalizedTurnId);
     if (existing) {
-      existing.text = summary;
+      if (summary) existing.text = summary;
+      else delete existing.text;
       return true;
     }
   } else {
     const last = state.userPrompts[state.userPrompts.length - 1];
-    if (last && last.text === summary) {
+    if (last && summary && last.text === summary) {
       return true;
     }
   }
@@ -186,7 +232,8 @@ export function recordUserPrompt(state, prompt, turnId = '') {
   const nextSeq = lastSeq + 1;
   state.userPromptSeq = nextSeq;
 
-  const entry = { turnIndex: nextSeq, text: summary };
+  const entry = { turnIndex: nextSeq };
+  if (summary) entry.text = summary;
   if (normalizedTurnId) entry.turnId = normalizedTurnId;
   state.userPrompts.push(entry);
 
@@ -509,7 +556,7 @@ export function extractFallbackUserPromptsFromTranscript(
         return;
       }
       const text = extractUserTextFromLineBuffer(lineBuf);
-      if (text) prompts.push(text);
+      if (text) prompts.push(containsSensitiveContent(text) ? '' : text);
     });
 
     if (beforeLastCompaction && sawCompaction) {
@@ -530,6 +577,7 @@ export function extractFallbackUserPromptsFromTranscript(
 }
 
 function readConstraintsContent(sessionId, maxChars = MAX_CONSTRAINTS_CHARS) {
+  if (!sessionId) return { displayPath: '', content: '', truncated: false };
   const filePath = getSessionConstraintsPath(sessionId);
   const displayPath = formatDisplayConstraintsPath(sessionId);
   let raw;
@@ -539,7 +587,22 @@ function readConstraintsContent(sessionId, maxChars = MAX_CONSTRAINTS_CHARS) {
     return { displayPath, content: '', truncated: false };
   }
 
-  const normalized = normalizeBodyLines(raw);
+  const lines = raw
+    .replace(/-----BEGIN [A-Z ]*PRIVATE KEY-----(?:[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----|[\s\S]*$)/gi, '')
+    .split('\n');
+  let skipNext = false;
+  const safeLines = lines.filter((line) => {
+    if (skipNext) {
+      skipNext = false;
+      return false;
+    }
+    if (SENSITIVE_LABEL_ONLY_RE.test(line)) {
+      skipNext = true;
+      return false;
+    }
+    return !containsSensitiveContent(line);
+  });
+  const normalized = normalizeBodyLines(safeLines.join('\n'));
   if (!normalized) return { displayPath, content: '', truncated: false };
   if (normalized.length <= maxChars) {
     return { displayPath, content: normalized, truncated: false };
@@ -646,15 +709,12 @@ function normalizeRecordedPrompts(state) {
   return state.userPrompts
     .map((item, idx) => {
       if (typeof item === 'string') {
-        const text = normalizeBodyLines(item);
-        return text ? { turnIndex: idx + 1, text } : null;
+        return { turnIndex: idx + 1, text: selectImportantUserPrompt(item) };
       }
-      if (item && typeof item === 'object' && typeof item.text === 'string') {
-        const text = normalizeBodyLines(item.text);
-        if (!text) return null;
+      if (item && typeof item === 'object') {
         return {
           turnIndex: Number.isInteger(item.turnIndex) ? item.turnIndex : idx + 1,
-          text,
+          text: selectImportantUserPrompt(item.text),
         };
       }
       return null;
@@ -664,7 +724,7 @@ function normalizeRecordedPrompts(state) {
 
 /** 拼装压缩后的防失忆重注文本，包含持久化约束与早期原话。 */
 export function buildCompactionReinjectMessage({
-  sessionId = 'default',
+  sessionId = '',
   state = {},
   transcriptPath = '',
   compactionCount = 0,
@@ -697,7 +757,7 @@ export function buildCompactionReinjectMessage({
     ) {
       promptEntries = fallbackTexts.map((text, idx) => ({
         turnIndex: idx + 1,
-        text,
+        text: selectImportantUserPrompt(text),
       }));
       usedTranscriptFallback = true;
     }
@@ -708,7 +768,11 @@ export function buildCompactionReinjectMessage({
     : Math.max(promptEntries.length, stateSeq);
 
   const evictedCount = Math.max(0, promptEntries.length - safeWindow);
-  const earlySlice = evictedCount > 0 ? promptEntries.slice(0, evictedCount) : [];
+  const earlySlice = evictedCount > 0
+    ? promptEntries.slice(0, evictedCount).filter((entry) => entry.text).sort((a, b) =>
+      promptPriority(a.text) - promptPriority(b.text) || b.turnIndex - a.turnIndex,
+    )
+    : [];
   const earlyFormatted = formatEarlyUserPrompts(earlySlice, {
     transcriptPath,
     maxTotalChars: maxEarlyChars,
@@ -724,7 +788,7 @@ export function buildCompactionReinjectMessage({
       ? `（第 ${compactionCount} 次）`
       : '';
   const sections = [
-    `[上下文压缩防失忆重注] 检测到上下文已发生压缩${countNote}。以下为未被压缩的会话约束与早期用户原始指令；若与默认静态规则冲突，以其中仍有效的用户明确授权与边界为准。`,
+    `[上下文压缩防失忆重注] 检测到上下文已发生压缩${countNote}。以下为会话约束与早期重要指令；若与默认静态规则冲突，以其中仍有效的用户明确授权与边界为准。`,
   ];
 
   if (hasConstraints) {
@@ -738,7 +802,7 @@ export function buildCompactionReinjectMessage({
         ? `共 ${totalEarly} 条，本次展开 ${earlyFormatted.includedCount} 条`
         : `共 ${totalEarly} 条`;
     sections.push(
-      `## 已被最近 ${safeWindow} 轮滑动窗口挤出的早期用户原始指令（压缩前共 ${totalRoundsBeforeCompaction} 轮，${countLabel}）\n${earlyFormatted.text}`,
+      `## 已被最近 ${safeWindow} 轮滑动窗口挤出的早期重要指令（压缩前共 ${totalRoundsBeforeCompaction} 轮，${countLabel}）\n${earlyFormatted.text}`,
     );
   }
 

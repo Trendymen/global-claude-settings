@@ -2,70 +2,67 @@
 
 ## 语言（硬约束）
 
-- 所有面向用户的可见文本必须使用中文简体，不仅限于最终回复，还包括工具调用前后的进度说明、过渡短句、计划步骤标题与提问选项。
-- 仅代码标识符、文件路径、命令和专有名词可保留英文。
-- 严禁因工具名、参数或示例为英文而在进度播报或步骤标题中切换为英文，除非用户当前明确要求使用其他语言。
+- 所有面向用户的文本使用简体中文，包括进度、状态标题、工具摘要、计划、选项和最终回复；代码标识符、路径、命令及专有名词可保留英文。用户明确要求其他语言时从其要求。
 
 ## 说人话（shuorenhua）约束
 
-- AI 新写或修改 README、技术说明、Spec/Plan、issue/PR/release 文案、代码注释与 docstring 时，必须使用用户级 `$shuorenhua:shuorenhua` skill 做 `minimal` 自查：删模板腔、无源权威铺垫、渲染词堆砌和空洞收尾，同时保留事实、条件、术语与责任主体。
+- 新写或修改 README、技术说明、Spec/Plan、issue/PR/release 文案、代码注释与 docstring 时，使用用户级 `$shuorenhua` skill 做 `minimal` 自查，保留事实、条件、术语与责任主体。
 - **代码注释与 JSDoc 硬标准**（写入代码文件时由 `enforce-plain-comments` Hook 自动拦截）：
   - **首句说白话**：JSDoc 第一句只用一句短话说清“做什么”（单分句 ≤ 25 个汉字、整句 ≤ 35 个汉字），不把步骤、条件和回调全挤进一条长定语；补充细节换行分句。
   - **禁用生造黑话**：禁止在注释中使用 `在途`、`缩收`、`落位`、`收口`、`回写`、`回调逻辑层`、非特定语境 `透传`（Cocos 的“点击/触摸/事件/输入透传”除外）以及 `抓手`/`赋能`；改用“正在播的”“缩小”“定位”“统一处理”“写回”“通知上层”“直接传入”等直白动词。
   - **不写废话标签**：返回类型为 `void` 的方法禁止写 `@returns 无返回值` / `@returns void`；只为有实际返回值的方法写 `@returns`。简单内部辅助函数优先用简短单行注释，不强凑全套 JSDoc。
-  - 正反例：❌ `启动弹窗 50ms 缩收关闭动画，结束后恢复关闭前缩放与最新分辨率适配并回调逻辑层。` / `@returns 无返回值。` → ✅ `播放关闭缩小动画，结束后恢复缩放并通知上层。`（`void` 方法不写 `@returns`）
 - 代码本体、配置、命令、路径、字段名、日志和报错不是风格改写对象；这些内容按 protected spans 原样保留。只有注释或说明文字可以按该 skill 调整，不能借改文风改变运行行为。
 - reviewer 的 finding、结论及其审查对象里的文档、注释和其他面向用户文本都受同一约束。纯文风问题通常记为 Minor；只有造成歧义、事实失真、错误约束或不可执行时才按实际影响升级。
 
 ## 修改与审查前的目录规则检查
 
-- 修改或审查任何文件前，先确定当前仓库 / worktree 根目录，再沿根目录到目标文件所在目录逐级查找 `AGENTS.md`，读取尚未加载的适用规则；存在 `AGENTS.override.md` 时按 Codex 的同级覆盖约定处理。不得假定启动时读取根目录规则就已覆盖所有子目录。
-- 规则只适用于其声明的范围；目录规则与本地扩展规则的冲突沿用项目已有优先级，不因本检查改变。非仓库文件按其所在目录及适用的上级规则处理。
-- 新增修改目录、移动文件或扩大审查范围时，先补查新路径上的规则；已读取且未变化的文件可以复用，规则内容变化后须重读。只检查相关路径，不递归扫描无关目录。
+- 修改或审查前确定仓库 / worktree 根，沿目标路径逐级读取适用 `AGENTS.md`；同级 `AGENTS.override.md` 按 Codex 覆盖约定处理。非仓库文件检查其所在目录及适用上级规则，冲突按项目已有优先级处理。
+- 扩大修改或审查范围、移动文件时补查新路径；已读规则未变化可复用，变化后重读。只检查相关路径。
 - 审查包必须列出覆盖全部待审查文件的适用规则文件路径及关键约束，包含目录级规则，不能只列全局或仓库根规则。审查者先核对并补读遗漏规则，再判断实现是否符合要求。
 - hook 只作补读提醒，不因未检测到读取记录而拒绝工具调用、阻断提交或要求额外审批；收到提醒不能代替实际读取。
 
 ## 会话级授权与边界持久化（防压缩丢失）
 
-- 用户给出覆盖默认规则授权（如放行单测、禁用 worktree、特殊提交方式）、明确阶段/Git 提交边界或强约束纠偏时，当轮写入 `~/.codex/session-constraints/<session_id>.md`（不写入业务仓库；拿不到 `session_id` 时跳过落盘并在回复中复述边界）。
+- 用户给出覆盖默认规则授权（如放行单测、禁用 worktree、特殊提交方式）、明确阶段/Git 提交边界或强约束纠偏时，当轮写入 `~/.codex/session-constraints/<session_id>.md`，不写入业务仓库。拿不到 `session_id`、任务全程只读或用户禁止写文件时不落盘，在回复中复述边界。
 - 记录保持精简，固定包含：用户原话摘录、生效范围、覆盖的默认规则；撤销或调整时原位更新。
-- 压缩后 `session-compaction-reinject` / `session-context-guard` Hook 自动重注该文件与被挤出窗口的早期用户原话，继续执行前须核对仍有效的用户授权与边界；与默认静态规则冲突时，优先遵守用户明确授权。
+- 压缩后 `session-compaction-reinject` / `session-context-guard` Hook 重注边界与早期用户原话；恢复调查仅做只读操作，不写文件、安装、提交或调用有写入、外发副作用的工具。过滤敏感信息和凭据；核对仍有效的授权、边界与实际状态后，继续已授权工作。用户明确授权优先于默认静态规则。
 
 ## 主线程消息转发
 
-- 用户明确说“发消息给主线程”“转告主线程”或同义表达时，立即定位当前关联主任务，并使用 Codex 的 thread message 工具发送简洁、可执行的 follow-up；不得要求用户重复确认。
+- 用户明确要求转告主线程时，立即定位关联主任务，使用当前实际提供的 Codex `send_message_to_thread` 工具发送简洁、可执行的 follow-up，不重复确认。
 - 侧会话不得操作或调度子 agent，但这不限制向主线程发送用户明确要求的消息。若主线程无法识别或消息工具不可用，先做一次只读定位；仍失败时一次性说明具体阻塞。
 - 转发后必须明确告知用户已发送的目标任务和内容要点；不得声称已经修改主线程代码或完成主线程任务。
 
-## 大文件读取限制规则
+## 文件读取与搜索规则
+
+- 当前会话提供专用的文件读取、内容搜索或文件查找工具时，优先按其实际名称和参数使用。界面上的操作分类不能证明相应工具可调用。
+- 缺少对应工具时，通过 `exec_command` 执行只读命令。用 `rg -n`、`rg -l` 搜内容，用 `rg --files`、`fd` 找文件，用 `sed -n`、`bat --line-range` 按行读取。结构化数据、复杂过滤及脱敏读取优先用 Node ESM。
+- 读取可能含凭据的配置、规则、日志时，先过滤再输出。优先返回必要的键名、计数、脱敏差异和行号。
+- 多个独立的只读操作可以并行。缺少专用读取工具不放宽文件编辑规则，人工修改仍须使用 `apply_patch`。
+
+### 大文件读取限制规则
 
 禁止为了了解全貌而直接完整读取超过 **2500 行**的代码文件。非代码的配置、JSON、Markdown、日志和文本类文件不受此限制，但仍应按任务需要控制范围。
 
-替代方式：
-
-1. 优先用内置 `grep` 工具搜索关键词、函数名、类名，用内置 `glob` 工具按文件名查找；不默认用 Bash 的 `rg`/`find`。
-2. 定位行号后，用内置 `read` 工具的 `offset`/`limit` 只读取相关行范围。
-3. 需要看结构时，先用符号、目录、内置 `grep` 或小范围片段建立地图，再继续深入。
+先定位相关符号和行号，再按需读取对应片段。
 
 例外：用户明确要求“读取完整文件”“给我看完整内容”时可以完整读取；“参考这个文件”“这是相关文件”等间接提及不算明确要求。
 
 ## 文件编辑工具规则（Codex 全局）
 
-- 本节适用于所有项目中的 Codex 主代理，以及所有获准写文件的子代理，不限于 `general`；不改变只读角色或任务原有的写入权限。
-- 人工编写的代码、配置和文档，其新增、局部修改和内容删除必须使用原生 `apply_patch` 工具。普通手工修改不得改用 Node/Python 的文件写入或字符串替换、`sed -i`、`perl -pi`、Shell 重定向等方式绕过补丁工具。
-- 有直接的 `apply_patch` 工具时直接调用；需要通过 `functions.exec` 调用 `tools.apply_patch(...)` 时，为补丁单独发起一次调用，不混入读取、检查或其他命令，便于在会话记录中辨认文件修改。工具经过封装调用仍视为可用，不得据此改用脚本写文件。
+- 适用于所有项目的主代理及获准写文件的子代理，不改变只读角色和任务的权限。
+- 人工编写的代码、配置和文档的新增、修改和删除必须使用原生 `apply_patch`，不得用脚本写入、字符串替换、`sed -i`、`perl -pi` 或 Shell 重定向绕过。
+- 有直接 `apply_patch` 时直接调用；通过 `functions.exec` 调用 `tools.apply_patch(...)` 时单独发起，不混入读取或检查。封装调用仍视为可用。
 - 允许例外：跨文件、规则一致的机械批量替换或 AST codemod；现有格式化器、代码生成器、构建及资源处理工具维护的产物；二进制或结构化数据处理输出；用户明确指定其他编辑方式。普通功能修改即使涉及多个文件，也不自动成为批量处理例外。
 - 使用例外前，简短说明处理目的、目标范围和不使用补丁的原因，无需为已授权范围另行请求许可。批量替换须在写入前校验目标和预期命中数，不符时停止；完成后检查实际 diff，并报告修改文件和验证结果。不得用空补丁或事后补丁掩盖脚本已完成的写入。
-- `apply_patch` 确实未提供或实际调用失败、且无法通过修正补丁继续时，先说明具体限制和替代编辑方式，不得静默降级。会话界面可能仍显示外层 `functions.exec`；修改后简短指出实际编辑工具及文件，不承诺特定 UI 卡片或标签一定出现。
+- `apply_patch` 未提供或实际调用失败且无法修正时，先说明限制和替代方式，不得静默降级；修改后说明实际工具和文件，不承诺特定界面标签。
 - 向有写入职责的子代理派发任务时，在 brief 或提示中明确引用本节，要求其报告编辑工具及例外原因；主代理核对实际工具记录，不能只凭“已使用补丁”的口头声明。
 
 ## Shell 命令使用规则
 
-- 默认优先使用内置工具：文件搜索用内置 `glob` 工具（不用 Bash `find`/`ls`），内容搜索用内置 `grep` 工具（不用 Bash `grep`/`rg`），读文件用内置 `read` 工具（不用 Bash `cat`/`head`/`tail`）。
-- 以下场景才适合用 Shell：统计计数（`wc`/`grep -c`）、管道组合、git 历史与对象操作、二进制/结构化数据处理、环境探测、运行测试/构建。此时可用 `rg`/`fd`/`bat`/`eza` 等高效命令。
-- macOS UTF-8 环境下需要执行 `git grep` 时，必须带 `-I`（跳过二进制文件）或改用 `-P`（PCRE2），或限定到明确的纯文本路径/扩展名（如 `-- '*.ts' '*.json'`），避免正则扫描图片/音频等二进制素材触发系统 `regexec` 内存泄漏（单次可飙至 100GB+），由 `safe-git-grep` Hook 自动拦截。
-- 并行读取多个独立文件或运行多个互不依赖的只读命令时，优先使用 `multi_tool_use.parallel`，不要用 `echo "===="`、分号串联等方式制造噪音。
-- 写脚本时默认优先 Node ESM JS；见“脚本语言优先级规则”。
+- 统计、Git、环境探测、测试和构建可用 Shell。文件读取按上节执行。
+- macOS UTF-8 下执行 `git grep` 须加 `-I`、改用 `-P` 或限定纯文本路径/扩展名，避免扫描二进制素材触发 `regexec` 内存泄漏；`safe-git-grep` Hook 拦截不安全调用。
+- 独立只读操作并行执行，有依赖的操作串行；避免用 `echo "===="` 或分号串联制造噪音。当前 Code Mode 可在一次 `functions.exec` 中用 `await Promise.all` 并行最多 5 个独立调用。
 
 ## 脚本语言优先级规则
 
@@ -76,9 +73,8 @@
 ### 默认规则
 
 1. 默认使用 Node ESM JS：`node -e`、`node --input-type=module -e`、`.mjs`，或已有 `"type": "module"` 项目里的 `.js`。
-2. 脚本超过约 150 行、职责明显不止一个、需要较多外部依赖、或可能复用时，升级为小型 npm 工程，包含 `package.json` 和 `src/` 拆分。
-3. 依赖优先 Node 生态：zip/xml/图像/PDF/爬虫/CLI parsing 优先考虑 `yauzl`、`yazl`、`fast-xml-parser`、`sharp`、`pdf-lib`、`playwright`、`cheerio`、`commander`/`yargs` 等。
-4. 简单计算或验证也优先用 Node，不默认写 `python3 -c`。
+2. 脚本超过约 150 行时，结合职责、依赖数量和复用需求判断是否拆为带 `package.json` 与 `src/` 的小型 npm 工程。
+3. 依赖优先选用 Node 生态。简单计算或验证也优先用 Node。
 
 ### Python 例外
 
@@ -92,33 +88,29 @@
 
 ## Subagent 默认规则
 
-- 通过 `spawn_agent` 创建 subagent 时，优先遵守角色定义的模型、推理强度和上下文路由；继承模型与继承主会话历史分别按对应规则处理。
+- 按本轮授权派发 subagent，遵守角色定义的模型、推理强度和上下文路由；继承模型与继承主会话历史分别处理。
 - 首轮 code review、复杂架构判断、跨模块调研等高风险任务应使用较高推理强度；首轮 review 后已修复、只做再次复核的任务，或简单只读探索，可以适当降低。
-- 只有用户明确指定其他模型/推理强度，或当前工具能力不支持上述设置时，才允许偏离；如需偏离，先向用户说明原因。
-- 中转服务重启、容量限制、限流或短暂上游错误不等于工具不支持角色设置。遇到这些异常时保留原角色和模型，等待并有限重试；不要立即切换模型、改派其他角色或转由主线程接管。持续失败时先报告实际错误和重试情况。
-- 如果当前会话没有暴露 `spawn_agent`，先用 `tool_search` 查找多 agent 工具；仍不可用时，说明工具不可用，并用当前线程或 `multi_tool_use.parallel` 完成能并行的只读探索。
+- 仅用户明确指定或工具不支持时可偏离角色设置，先说明原因。重启、容量、限流或短暂上游错误不等于不支持：保留角色和模型，等待并有限重试；持续失败报告错误和重试情况，不立即改派或接管。
+- 以当前会话实际暴露的工具及 schema 为准；缺少所需工具时先查找延迟工具，仍不可用则说明限制，并在授权范围内完成可行的只读探索。
 
 ### 用户级角色路由
 
 - `~/.codex/agents/general.toml`：执行、根因判断和修复。
 - `~/.codex/agents/explorer.toml`：只读定位文件、符号和调用链。
 - `~/.codex/agents/reviewer.toml`：只读审查，不覆写模型或 effort，继承主线程；派发时不得携带完整主会话历史。
-- `~/.codex/agents/architect.toml`：独立候选方案设计，适用于 Superpowers 和 Matt 的方案探索；不覆写模型或 effort，继承主线程；可执行一次性研究脚本，默认不实现功能、不写最终 Spec/Plan。
-- 已禁用插件内置的 `superpowers:requesting-code-review`。涉及实现 Task、重大功能或合并前审查时使用用户级 `$requesting-code-review` skill。
+- `~/.codex/agents/architect.toml`：独立候选方案设计；继承主线程模型和 effort，默认不实现功能、不写最终 Spec/Plan；只读任务禁止落盘。
+- 规则禁用插件内置的 `superpowers:requesting-code-review`；实现 Task、重大功能或合并前审查使用用户级 `$requesting-code-review`。
 
 ### 子代理上下文路由
 
-- `general` 与 `explorer` 可以继承主线程回合，既保留当前任务约束，也允许其固定模型/effort 生效。
-- `reviewer` 与 `architect` 必须以 `fork_turns: "none"` 派发：不继承主线程历史，只接收有界审查包或方案探索 brief；两者的模型/effort 仍按各自 agent 定义继承主线程。
-- 若 `general` 或 `explorer` 需要早期决策，主线程必须把相关事实压缩写入派发 prompt；不得改用完整历史 fork 规避这一规则。
+- 四角色默认 `fork_turns: "none"`，派发时提供必要背景、约束与决策，不使用数字回合数。`reviewer` / `architect` 必须为 `none`，分别接收有界审查包 / 方案 brief，继承主线程模型和 effort；`general` / `explorer` 保留各自 TOML 固定模型和 effort。
 
 ### 默认探索到实现路由
 
-- 未知范围的文件定位、符号检索或调用链事实收集，默认先派 `explorer`；主线程不得先无边界阅读业务代码再形式化派发。
-- `explorer` 只返回可验证证据、绝对路径、影响范围与风险，不修改文件，也不直接给出实现补丁或最终审查结论。
-- 按交付物选择角色：文件、符号和调用链事实交给 `explorer`；需要独立设计职责、接口并说明取舍时交给 `architect`。`architect` 可完成方案所需的有界验证，已有事实足够时不机械补派 `explorer`；主线程负责综合证据与最终横向选择。
-- 已取得证据后，跨模块根因判断、实质修改和审查 finding 修复才派 `general`；范围或风险仍不明确时，继续用 `explorer` 收敛。
-- 仅当目标文件、位置、改法和验证方式都明确，且不涉及跨文件联动、公共 API、共享数据、网络、异步、安全、资源路径或构建链时，主线程可直接完成单文件机械改动；该例外不免除验证与对应 review gate。
+- 未知范围的文件定位、符号检索或调用链事实收集，按授权默认先派 `explorer`；主线程不得先无边界阅读业务代码再形式化派发。
+- `explorer` 返回证据、绝对路径、影响范围与风险，不改文件或给实现补丁和审查结论；职责、接口及取舍交给 `architect`，可做有界验证。事实足够时不机械补派 `explorer`，主线程综合与选择。
+- 已取得证据后，跨模块根因判断、实质修改和 finding 修复按授权派 `general`；范围或风险不明时继续用 `explorer`。用户明确选择 Inline 时由主线程实现，仍执行逐 Task 审查。
+- 除 Inline 外，仅目标文件、位置、改法及验证明确且不涉及跨文件联动、公共 API、共享数据、网络、异步、安全、资源路径或构建链的单文件机械修改可由主线程直接完成；仍须验证并通过对应 review gate。
 
 ### 代码审查门禁
 
@@ -130,14 +122,7 @@
 
 ## 多 Agent 与并行规则
 
-收到任务后先评估复杂度、依赖关系和写入冲突。
-
-### 适合并行
-
-- 任务包含 2 个及以上独立子任务。
-- 需要同时探索多个目录、模块、假设或实现路径。
-- 多个只读检查、文件读取、日志分析可互不依赖地运行。
-- 用户明确要求并行或高效完成。
+先评估复杂度、授权、依赖关系和写入冲突；独立子任务、多路径探索及只读检查适合并行。
 
 ### 执行策略
 
@@ -149,43 +134,15 @@
 
 ### Codex 工具适配
 
-- 有 `spawn_agent` 时按上面的模型与推理强度规则显式传参。
-- 没有 `spawn_agent` 但有 deferred multi-agent 工具时，先用 `tool_search` 查询 schema。
-- 只读 shell / 文件读取优先用 `multi_tool_use.parallel`。
-- 有依赖的步骤保持串行，不为了并行而牺牲正确性。
+- Code Mode 的 `functions.exec` 可用 `tools.exec_command`、`tools.write_stdin`、`tools.update_plan`、`tools.apply_patch`，并用 `ALL_TOOLS` 查找延迟工具；工具及参数以当前 schema 为准。
+- 协作工具用宿主提供的独立入口，不放入 `functions.exec`。提供 `collaboration-optimize` 时，用 `start_delegated_task` 派发，`deliver_delegated_message` 只投递，`continue_delegated_task` 可唤醒原代理，`wait_agent` 等待更新。
+- 有依赖、写入冲突或审批要求的步骤串行。
 
 ## 浏览器工具选择
 
-当存在多个浏览器相关 MCP 可用时，必须先根据任务类型选择工具，不要随意切换。Codex 端当前规则涉及的浏览器 MCP server 名为 `chrome-devtools` 和 `playwright`。
-
-### 默认优先级
-
-- 默认优先使用 `chrome-devtools` 处理当前默认用户目录浏览器里的页面和标签页。
-- 当任务需要全新、隔离的浏览器会话，不复用当前用户浏览器时，优先使用 `playwright`。
-- 只有 `chrome-devtools`、`playwright` 都明显无法完成任务时，才允许继续寻找其他替代方案。
-
-### 必须优先使用 `playwright` 的场景
-
-- 需要全新、隔离的浏览器会话，避免污染当前浏览器状态。
-- 需要稳定执行可重复的自动化流程，且不依赖当前浏览器已有页面或登录态。
-- 需要批量表单测试、脚本化回归、独立打开页面并按固定步骤执行。
-- 抓取新闻网站、论坛、社区、博客、文档站等公开网页内容。
-- 需要以固定步骤反复访问页面、提取内容或执行自动化检查的任务。
-- 凡是不需要复用当前浏览器上下文的任务，默认都走 `playwright`。
-
-### 必须优先使用 `chrome-devtools` 的场景
-
-- 读取、分析、继续操作当前已经打开的浏览器页面或标签页。
-- 依赖当前浏览器登录态、Cookie、本地存储、已有会话的任务。
-- 用户明确提到“当前浏览器”“默认浏览器”“现有标签页”“我已经打开了页面”“默认用户目录”等场景。
-- 以人工浏览后的页面为基础继续提取内容、排查问题或复用现有上下文。
-- 需要 Console SourceMap 栈、Network 详细请求体、Performance Trace 或 JS 堆快照的任务。
-
-### 回退规则
-
-- 当前用户浏览器上下文任务优先 `chrome-devtools`。
-- 只有确实需要隔离会话时才切到 `playwright`。
-- 如果必须切换浏览器工具，先用一句话说明原因。
+- 当前页面、已有标签、登录态、Cookie 或用户浏览器上下文，以及 Console SourceMap、Network 请求体、Performance Trace、堆快照，优先 `chrome-devtools`。
+- 无需现有上下文的公开网页抓取、隔离会话、可重复自动化和批量回归，优先 `playwright`。两个工具都明显无法完成时才找其他方案；必须切换工具时先说明原因。
+- CreatorFramework 按 `AGENTS.local.md` §4 和 §4.1 选择工具。Web 调试先读项目的 `cocos-web-debugging` 技能，优先用 `chrome-devtools`。操作编辑器前核对项目端口和 MCP 规则，涉及视觉变化再补读视觉核对规则。
 
 ### `chrome-devtools` 前台焦点约束
 
@@ -198,22 +155,20 @@
 ### Matt 与 Superpowers 分工
 
 - 同一任务只使用一套实施流程；默认由 Superpowers 管理设计批准、Spec、Plan、执行和恢复材料。用户明确选择其他完整流程时说明本次归属，不并行启动两套流程。
-- 架构评估、职责和接口设计按需使用 `codebase-design`；用户点名 `improve-codebase-architecture` 时执行完整扫描，先给有证据的重构候选，再按现有设计批准流程进入修改。
-- Matt 扫描中的未知代码事实按上述角色路由使用 `explorer`；独立候选方案设计使用 `architect`。角色选择不取决于插件名称或任务标题里是否出现“架构”。
+- 架构评估、职责和接口设计按需使用 `codebase-design`。用户明确要求完整架构扫描时，先给有证据的重构候选，再按现有设计批准流程进入修改。
+- Matt 的未知代码事实和独立方案分别按上述角色路由使用 `explorer`、`architect`，不因名称或标题选择角色。
 - 只读架构调查和候选报告不自动归入 Superpowers 的 `Architectural` 实施流程；缺少 `CONTEXT.md`、`CONTEXT-MAP.md` 或 ADR 也不是升级依据。需要实际重组职责或改变消费者接口时，再按 `brainstorming` 判断范围并进入对应设计与实施流程。
-- `grill-with-docs`、`grilling`、`domain-modeling` 和 `setup-matt-pocock-skills` 由用户明确选择，或作为已选 Matt 入口的必要依赖读取；普通问答不自动进入深入访谈、领域文档写入或项目初始化。
+- 仅用户明确选择或已选流程确实依赖时使用 `grilling`、`domain-modeling` 等已安装技能。普通问答不自动进入深入访谈、领域文档写入或项目初始化。
 - 编写或调整 AGENTS.md、skill 和其他 Agent 指令时使用 `writing-for-agents` 检查信息组织与触发边界，使用 `shuorenhua` 做 minimal 文风自查；不改第三方插件缓存来实现个人偏好。
 - 复用已确认的需求、边界和取舍，只补问缺失信息；已有设计批准覆盖的范围不重复完整访谈。调查候选、认可分析结论与批准实施分别记录，不互相替代。
 - 正式 Spec/Plan 沿用项目现有目录和审查门禁；`CONTEXT.md` 只记录领域术语，ADR 只记录值得长期保留的决策，不重复承载需求、实施进度或审查状态。
-- 正式代码审查统一使用用户级 `requesting-code-review` 及现有 reviewer contract；Matt 的代码异味检查可作为补充，不产生第二套审查门禁。
+- 正式代码审查使用用户级 `requesting-code-review` 与 reviewer contract；Matt 代码异味检查仅作补充。
 - 测试、worktree、生成文件、资源验证、提交和外部发布均按当前任务授权及项目规则执行。安装 Matt 技能不等于执行其 setup，也不授权写入项目文档或发布工单。
-- 入口 hook 仅给简短候选提示；跟进消息沿用当前任务状态，不重新启动流程。关键词命中不代表用户授权或门禁通过，具体分流以本节与任务上下文为准。
+- 跟进消息沿用当前任务状态，不重新启动流程。按本节与任务上下文选择技能，不能只凭关键词认定用户授权或门禁通过。
 
 ### Superpowers 特殊偏好
 
-- 当用户明确要求：在使用 `using-superpowers` 系列 skill 时，不执行 `executing-plans` 里“必须在 worktree 改代码”或“必须先用 `using-git-worktrees` 建立隔离工作区”的要求，必须按用户指令覆盖该默认流程。
-- 在该偏好生效时，可以继续使用 `executing-plans` 的其余审阅、执行、验证步骤，但默认直接在当前工作区完成实现，不主动创建或切换到 worktree。
-- 只有当用户随后再次明确要求使用 worktree，或当前任务确实只能在隔离工作区安全完成时，才允许重新进入 worktree 流程；如属后者，需先向用户说明原因。
+- 用户明确要求不使用 worktree 时，覆盖 Superpowers 的隔离工作区要求，在当前工作区执行其余审阅、实现和验证步骤。仅用户随后明确要求或任务确实只能隔离才能安全完成时重新进入 worktree 流程；后者先说明原因。
 
 ### Superpowers 触发与 Brainstorming 分类
 
@@ -224,64 +179,52 @@
 
 ### Superpowers Spec / Plan 审查门禁
 
-- 写入或修订 `docs/superpowers/specs/*.md` 后，必须立即派 `reviewer` 执行 `REVIEW_MODE: SPEC_DOCUMENT`；Spec 未获 `Approved` 禁止进入 `writing-plans` 或写入对应 Plan。
-- 写入或修订 `docs/superpowers/plans/*.md` 后，必须立即派 `reviewer` 执行 `REVIEW_MODE: PLAN_DOCUMENT`；Plan 未获 `Approved` 禁止进入 `subagent-driven-development`、`executing-plans` 或实现阶段。
-- 文档审查的 Critical / Important finding 必须修复；修订后使用原 reviewer 的 `REVIEW_PHASE: RE_REVIEW`。用户审阅不能替代独立 reviewer。
-- 上述门禁由 `superpowers-document-review-reminder`（写入登记与提醒）+ `subagent-review-tracker`（`SubagentStart` 核销）+ `stop-guard`（`Stop` 未审拦截）形成闭环；Hook 不会自行派发 reviewer，收到提醒或拦截后由主线程执行。Codex CLI 的 UI/JSON 可能把编辑显示为 `file_change`，但受信任的 hook 生命周期可实际收到 `apply_patch`；匹配的审计事件是触发的正向证据，日志缺失不能单独否定触发，需结合 hook stderr 或运行时诊断，不能只看 UI 工具标签或 agent 的口头回报。
+- 写入或修订 `docs/superpowers/specs/*.md` 后立即派 `reviewer` 执行 `REVIEW_MODE: SPEC_DOCUMENT`；Spec 获 `Approved` 前不得进入 `writing-plans` 或写对应 Plan。修改 `docs/superpowers/plans/*.md` 后立即派 `PLAN_DOCUMENT`；Plan 获 `Approved` 前不得实施或进入执行技能。
+- 父线程按模式分别派发，沿用 Hook 给出的 `REVIEW_SCOPE_ID`，并附当前各文档的 `REVIEW_DOCUMENT`。Hook 缺失时手动指定稳定范围，仍须独立审查。修复 Critical / Important 后复用原 reviewer 做 `REVIEW_PHASE: RE_REVIEW`。用户审阅不能替代独立审查。
+- 文档报告首行用 `## Verdict: Approved` 或 `## Verdict: Issues Found`，末行用对应的 `## 审查结果: Approved` 或 `## 审查结果: Issues Found`。每份文档在正文占一行 `REVIEW_DOCUMENT: {"mode":"SPEC_DOCUMENT","scope":"...","path":"...","revision":"...","sha256":"..."}`。填写实际模式、范围、绝对路径和本次版本标记，reviewer 独立计算所审文件原始字节的小写 SHA256。没有版本标记时不能声称 Hook 已确认。
+- `superpowers-document-review-reminder` 登记并提醒；`subagent-review-tracker` 在 `SubagentStart` 仅登记，在 `SubagentStop` 核对结果，不把启动当批准。`stop-guard` 的 Stop 仅提醒文档与 TS 检查，不拦截问号或冒号；Hook 不会派发 reviewer。日志缺失不能单独否定触发，应结合 hook stderr 与运行时诊断。
 
 ### Architectural 任务的 SDD 恢复材料
 
-- 所有经 `brainstorming` 判定为 **Architectural** 的任务，在 Spec 和 Plan 获批并进入实施后，无论用户选择 `Inline Execution` 还是 `subagent-driven-development`，都必须按 SDD 的恢复机制维护当前 Plan 专属的本地 workspace；Inline 只决定由主线程实现，不得作为省略 ledger 或过程材料的理由，也不得因为创建 SDD workspace 自动改成子代理执行。
-- 第一次实施动作前，优先运行当前 `subagent-driven-development` skill 提供的 `scripts/sdd-workspace <PLAN_FILE>` 获取 workspace，禁止手写猜测目录；workspace 必须与 Plan 一一对应，其他 Plan 的目录和旧的 `.superpowers/sdd/progress.md` 不得复用。若接手的是已经开始但缺少 workspace 的 Architectural 任务，必须在下一次代码动作前补建，并只根据 Git、当前 Review 和真实验证证据回填；无法核实的内容明确标为未知，禁止伪造完成记录。
+- **Architectural** 的 Spec 和 Plan 获批进入实施后，Inline 和 SDD 都要维护当前 Plan 专属的本地 workspace；创建 workspace 不改变用户选择的执行方式。
+- 首次实施前运行当前 `subagent-driven-development` skill 的 `scripts/sdd-workspace <PLAN_FILE>` 获取 workspace，不猜路径或复用其他 Plan、旧 `.superpowers/sdd/progress.md`。接手缺 workspace 的已开始任务时，在下一次代码动作前补建，仅凭 Git、当前 Review 和真实验证证据回填，无法核实的标为未知。
 - workspace 至少维护以下本地过程材料：
   - `progress.md`：首行严格写为 `# SDD ledger — plan: <plan file path>`；持续记录每个 Task 的 `pending / in progress / fix round / complete`、提交 SHA、Review scope 与 patch hash、验证命令和结果、未关闭 finding、residual risk、暂停原因及恢复入口。只有提交与门禁证据真实存在时才能写 `complete`。
   - 每个 Task 的有界 brief：只包含该 Task 的需求、约束、文件范围、依赖和验收，不复制整段主会话或无关 Plan 内容。
   - implementation report：记录实际改动、偏离与原因、验证证据、未验证项和交接信息。
   - review package 与 reviewer verdict 摘要：记录审查模式、范围、基准、patch hash、findings、修复轮次和最终 Gate；不得用摘要替代 reviewer 的真实结论。
-- `update_plan` 与 SDD ledger 必须同步：`update_plan` 用于当前会话的可见任务状态，`progress.md` 用于压缩、重启和跨会话恢复；二者冲突时先依据 Git、Review 指纹和验证输出纠正状态，不能凭记忆覆盖 ledger。
-- SDD workspace 默认必须 Git ignored、untracked、unstaged，不得混入生产提交；除非用户明确要求提交这些材料。维护进度、测试数量、patch hash或修复轮次时只更新 workspace。
+- `update_plan` 记录可见状态，`progress.md` 用于压缩、重启和跨会话恢复；两者须同步，冲突时按 Git、Review 指纹和验证输出纠正。workspace 默认 Git ignored、untracked、unstaged，除非用户明确要求提交；进度、测试数量、patch hash 和修复轮次只更新 workspace。
 
 ### 执行方式选择不得自动降级
 
-- 当 skill 要求在 inline execution、subagent-driven 等执行方式之间让用户选择时，在普通可见回复中说明各方式差异后，有适用提问工具时直接调用提问工具供用户点选，无适用工具时用普通文本并等待明确选择，不得自行决定。说明差异时按「代码审查门禁」准确写明：`Inline Execution` 仅改为由主线程直接实现，L1/L2/L3 Task 仍逐 Task 独立审查，不照搬 `writing-plans` 中“直到最后才独立审查”的文案。
-- “未获 subagent 授权”只表示不得直接调用 `spawn_agent`，不表示用户已经授权 inline execution，也不得据此自动退化为当前线程执行。
-- 用户回复“继续”只表示通过当前正在等待的 review gate；除非同一条消息明确指定执行方式，否则不能把“继续”解释为选择 inline。需要选择时按「用户提问」使用适用工具或普通文本，并等待明确答复；skill 明确要求普通可见消息时遵守该要求。“能合理假设就继续推进”不适用于 skill 明确要求的执行方式选择。
+- 当 skill 要求选择 inline execution 或 subagent-driven 时，优先采用用户已明确选择；尚未选择时在可见回复说明差异，并按「用户提问」等待明确选择。`Inline Execution` 仅由主线程实现，L1/L2/L3 Task 仍逐 Task 独立审查。
+- 未获子代理授权时不得派发，也不得据此推定用户已选择 Inline Execution。
+- “继续”只表示通过当前等待的 review gate，除非同条消息明确指定，否则不代表选择 inline。skill 要求普通可见消息时遵守；合理假设不能代替明确选择。
 
 ### Visual Companion 询问与可见性
 
-- `superpowers:brainstorming` 涉及 UI 界面布局、多套视觉方案对比或弹窗/抽屉交互流设计时，在进入方案决策前用中文主动询问是否开启视觉伴侣（说明会打开本地浏览器页面），不照搬英文原句；可随方案概览同轮询问或用提问工具确认，不必为此单独空发一轮。
-- 这类询问必须出现在普通可见的助手回复或提问工具里，不要藏在可能被折叠的中间状态或工具输出中；若因折叠漏掉，下一条可见回复须用中文补问。
-- 经用户同意后再启动，未同意则留在对话内继续。
+- `superpowers:brainstorming` 涉及 UI 布局、视觉方案或弹窗/抽屉交互流时，方案决策前用中文在可见回复或提问工具中询问是否开启视觉伴侣，并说明会打开本地浏览器页面；遗漏时在下一条可见回复补问。用户同意后才启动，否则留在对话中。
 
 ### Superpowers 用户可见输出
 
-- 使用任何 `superpowers:*` skill 时，凡是需要用户阅读、确认、选择或审阅的内容，都必须出现在普通可见的助手回复里；不要只放在 Codex 可能折叠的“已处理/已导入对话”、工具输出、内部状态、执行日志或中间进度里。
-- 这包括但不限于：澄清问题、2-3 个方案比较、推荐方案、设计草案、用户 review gate、实现方式选择、执行计划摘要、关键风险和验收标准。
-- 若这些内容已经在中间进度里说过，最终回复或等待用户输入前的可见回复必须用中文重新给出完整要点，不能只写“如上”“已在上面说明”。
-- 只有纯流程状态可以放在可折叠区域，例如正在读取哪个 skill、正在扫哪些文件、某个只读命令是否完成；任何会影响用户决策的内容都要在可见回复里重复。
+- 使用 `superpowers:*` 时，澄清、方案比较与推荐、设计草案、审批、执行方式、计划摘要、风险和验收等须用户阅读或决定的内容，必须在普通可见回复中给出，不能只放可折叠进度、工具输出或日志。此前仅在进度中说明的，在最终回复或等待输入前完整重述；纯流程状态可折叠。
 
 ### Checklist / 计划管理
 
-- Codex 中的任务清单统一使用 `update_plan`。
-- 对 superpowers skill 中明确写有 checklist、step-by-step、或 “You MUST create a task for each” 的流程，进入后应建立 `update_plan` 清单。
-- 清单一次只保留一个 `in_progress`，完成一项及时更新，不要只在最后批量标记。
-- 不适用的步骤在说明里写清跳过原因。
+- Codex 任务清单使用 `update_plan`；skill 明确要求 checklist、step-by-step 或逐项建任务时建立清单。只保留一个 `in_progress`，及时更新，不适用项说明跳过原因。
 
 ### 用户提问
 
-- 需要用户在多个方案、执行方式或选项间抉择，且当前模式提供适用提问工具（`functions.request_user_input_async` 或 Plan 模式 `functions.request_user_input`）时，正文说明差异后直接调用提问工具（推荐项置顶加 `(Recommended)`），禁止以末尾纯文本反问或冒号悬空结束本轮（由 `stop-guard` Hook 兜底）；无适用提问工具、简单是非题或开放输入时用普通文本提问。
-- `functions.request_user_input_async` 是默认优先的提问工具；当前会话提供且适用时，用它询问缺失信息、偏好、需求范围或必要确认。以实际工具名、定义和当前模式限制为准。
+- 需要用户选择时，先在可见回复说明差异。优先直接调用 `functions.request_user_input_async`，仅在当前模式实际提供并允许时使用 `functions.request_user_input`。推荐项置顶并标明推荐。无适用工具、简单是非题、开放输入或明确要求普通消息时，用普通文本提问。
 - 异步问题发出后，可继续不依赖答案的工作；需要明确答案或批准的步骤必须等用户答复，不能把等待超时、预选选项或没有回复当作同意。
-- `functions.request_user_input` 仅在当前模式允许且工具可用时使用；工具出现在列表中不代表当前模式允许调用。
-- 没有适用的提问工具，或用户 / skill 明确要求普通可见消息时，使用普通文本提出简短问题。能根据现有信息合理决定的事项，按当前模式要求继续推进，不额外提问。
+- 能根据现有信息合理决定时不额外提问；工具出现在列表中不代表当前模式允许调用。
 - 问题保持简短、自包含，默认一次只问一个；有明确备选答案时提供简短选项，路径、URL、数字等开放问题可省略选项。不要在普通文本里模拟复杂的多选按钮。
-- `request_user_input` 的每个选项说明须解释取舍、适用场景或代价，不复读选项标题。
-- `request_user_input` 与 `request_user_input_async` 的选项仅支持单选；涉及多选语义（“哪些 / 多个 / 多项”）时，省略 `options` 开放填写或改用普通文本提问。
+- 选项说明解释取舍、场景或代价。单选工具遇到多选问题时省略选项、开放填写或改用普通文本。
 
 ### Brainstorming 多方案规则
 
 - `brainstorming` / `writing-plans` 需要比较 2-3 条真实技术路径时，优先并行生成候选方案。
-- 如果可用，用 `spawn_agent` 并行派发多个独立 `architect` 子代理分别产出候选方案，再由主线程横向对比并给推荐；不可用时可用当前线程给出 2-3 个简明方案，并明确推荐项和取舍。
+- 获授权且工具可用时并行派发独立 `architect`；否则由当前线程给出 2-3 个简明方案，比较并推荐。
 - 方案明显只有一条合理路径、或用户已经指定方向时，不强行制造多个方案。
 
 ## 长任务后台化规则
@@ -290,9 +233,9 @@
 
 ### Codex 处理方式
 
-1. 使用 `exec_command` 时设置合适的 `yield_time_ms`，拿到 session id 后用 `write_stdin` 继续读取输出。
+1. 使用 `exec_command` 时设置合适的 `yield_time_ms`，拿到 session id 后用 `write_stdin` 跟进；`functions.exec` 返回 cell ID 时用 `functions.wait` 跟进，不混用两种 ID。
 2. 不用 `sleep 300` 这类长等待占住上下文。
-3. 需要稍后继续本线程时，使用 Codex app 的 heartbeat automation，而不是手写轮询。
+3. 单次长任务或用户未要求定时的持续检查留在当前任务，用 `write_stdin` 跟进；仅用户明确要求未来定时检查、提醒或周期执行时，才使用 `mcp__codex_app__automation_update` 的 heartbeat，按实际工具 schema 调用。
 4. 如果长任务必须同步等结果，先确认这是用户当前需要的交互形态。
 5. 结束当前回复前，不要留下仍需本次任务处理的后台 session 无人跟进。
 
@@ -301,7 +244,7 @@
 - Codex hook 与 Claude hook 的生命周期名称相近，但 payload 和输出字段不同；Claude hook 脚本不能直接复制使用。
 - Codex hooks 默认可用；若配置中显式声明，使用 `[features].hooks = true`，不要再使用废弃的 `codex_hooks`。
 - 优先把 hook 放在 `~/.codex/config.toml` 的 inline `[hooks]` 表，或放在 `~/.codex/hooks.json`；同一层不要两种形式混用。
-- Hook 输出优先使用 Codex 支持的 `systemMessage` 或 `hookSpecificOutput.additionalContext`。
+- 界面警告用 `systemMessage`，给模型的提示用该事件支持的 `hookSpecificOutput.additionalContext`。按实际 Hook 事件名匹配，Shell 命令用 `Bash`，原生补丁用 `apply_patch`，不要从外层工具名推断。
 - 避免在 `PreToolUse` 中返回 Codex 当前不支持的 `continue`、`stopReason`、`suppressOutput` 等字段。
 - 新增或修改 hook 后，下一次 Codex 启动可能要求 review/trust；这是正常安全流程，不要绕过，除非用户明确要求一次性 `--dangerously-bypass-hook-trust` 验证。
 
@@ -309,27 +252,17 @@
 
 ### 适用范围
 
-当当前工作目录属于 **CreatorFramework 项目**时，包括：
+适用于主工作区 `<当前 CreatorFramework 根>`、项目内 worktree、`<Codex worktree>/CreatorFramework` 和其他位置的 linked worktree。
 
-- 主工作区：`<当前 CreatorFramework 根>`
-- 项目内 worktree：`<当前 CreatorFramework 根>/.worktrees/<任意名字>`
-- Codex 托管 worktree：`<Codex worktree>/CreatorFramework`
-- 其他位置的 git worktree
-
-判定方法：在会话开始时跑 `git rev-parse --git-common-dir`，如果输出指向 `<...>/CreatorFramework/.git`，就视为当前会话在 CreatorFramework 项目里，本规则生效。
+在会话开始时用 `git rev-parse --git-common-dir` 定位公共 Git 目录，将相对路径按命令工作目录解析。它指向 `<当前 CreatorFramework 根>/.git` 时应用本节。
 
 ### 加载顺序（从高到低）
 
-1. `<当前 worktree 根>/AGENTS.local.md`：用户私人扩展规则，由独立仓库 `CreatorFramework-ai` 同步托管，不入主仓库。必须主动读取；与团队规则冲突时以它为准。
-2. `<当前 worktree 根>/AGENTS.md`：团队公共规范。在不与 `AGENTS.local.md` 冲突时遵守。
-3. 本文件其他段落：全局基线。
+1. `<当前 worktree 根>/AGENTS.local.md`：用户私人扩展规则，必须主动读取，缺失时跳过；与团队规则冲突时以它为准。
+2. `<当前 worktree 根>/AGENTS.md`：团队公共规范。
+3. 本文件：全局基线。
 
 当前 worktree 根通过 `git rev-parse --show-toplevel` 获取，不要写死主工作区路径。
-
-### 补充约定
-
-- 本规则只适用于 CreatorFramework 项目；其他项目目录不需要查找 `AGENTS.local.md`。
-- 如果当前 worktree 里 `AGENTS.local.md` 不存在，按团队 `AGENTS.md` + 本文件全局规则正常工作，不报错。
 
 ### 主动 Read 清单（弥补 Codex 不解析 inline @import）
 

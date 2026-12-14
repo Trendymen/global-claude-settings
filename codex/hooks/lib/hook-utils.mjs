@@ -109,13 +109,13 @@ export function writeJson(obj) {
   process.stdout.write(JSON.stringify(obj));
 }
 
-/** 提取当前会话标识，缺失时返回 default。 */
+/** 提取当前会话标识，缺失时返回空串。 */
 export function getSessionId(input) {
   for (const candidate of [input?.session_id, input?.sessionId, input?.thread_id, input?.threadId]) {
     if (typeof candidate === 'string' && candidate.trim()) return candidate.trim();
     if (typeof candidate === 'number' && Number.isFinite(candidate)) return String(candidate);
   }
-  return 'default';
+  return '';
 }
 
 /** 将会话标识清洗为安全文件名，防止路径穿越和系统保留名。 */
@@ -268,6 +268,7 @@ function releaseStateLock(lockPath) {
 
 /** 读取会话状态对象，文件不存在或损坏时返回空对象。 */
 export function readSessionState(sessionId) {
+  if (sessionId == null || !String(sessionId).trim()) return {};
   const filePath = getStateFilePath(sessionId);
   try {
     if (!existsSync(filePath)) return {};
@@ -280,6 +281,7 @@ export function readSessionState(sessionId) {
 
 /** 原子写入会话状态文件，并清理超过 7 天的旧状态。 */
 export function writeSessionState(sessionId, state, { chmod = chmodSync, rename = renameSync } = {}) {
+  if (sessionId == null || !String(sessionId).trim()) return false;
   const stateDir = getStateDir();
   const safeId = sanitizeSessionId(sessionId);
   const fileName = `${safeId}.json`;
@@ -311,10 +313,12 @@ export function writeSessionState(sessionId, state, { chmod = chmodSync, rename 
 /** 加锁串行执行读改写更新会话状态，防止并发覆盖丢失字段。 */
 export function updateSessionState(sessionId, updater, options = {}) {
   if (typeof updater !== 'function') return undefined;
+  if (sessionId == null || !String(sessionId).trim()) return updater({});
   const stateDir = getStateDir();
   const safeId = sanitizeSessionId(sessionId);
   const lockPath = path.join(stateDir, `${safeId}.lock`);
   const acquired = acquireStateLock(stateDir, lockPath, options);
+  if (!acquired) return undefined;
 
   try {
     const state = readSessionState(sessionId);
@@ -322,13 +326,11 @@ export function updateSessionState(sessionId, updater, options = {}) {
     const result = updater(state);
     const afterSnapshot = JSON.stringify(state);
     if (afterSnapshot !== beforeSnapshot) {
-      writeSessionState(sessionId, state);
+      if (!writeSessionState(sessionId, state, options)) return undefined;
     }
     return result;
   } finally {
-    if (acquired) {
-      releaseStateLock(lockPath);
-    }
+    releaseStateLock(lockPath);
   }
 }
 

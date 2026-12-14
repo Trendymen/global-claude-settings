@@ -36,7 +36,7 @@ export const MANAGED_RULE_FILES = Object.freeze([
 // Antigravity 单文件超过 24,000 字节会被平台按行截断，因此 codex-core.md 提前在 22,000 字节告警）
 export const DEFAULT_RULE_SIZE_WARNINGS = Object.freeze({
   files: Object.freeze({
-    'codex/AGENTS.md': Object.freeze({ warnLines: 380, warnBytes: 38 * 1024 }),
+    'codex/AGENTS.md': Object.freeze({ warnLines: 375, warnBytes: 38000 }),
     'antigravity/plugins/codex-migrated/rules/codex-core.md': Object.freeze({ warnLines: 240, warnBytes: 22000 }),
     'antigravity/plugins/codex-migrated/rules/codex-superpowers.md': Object.freeze({ warnLines: 110, warnBytes: 13 * 1024 }),
     'antigravity/GEMINI.md': Object.freeze({ warnLines: 35, warnBytes: 4 * 1024 }),
@@ -51,7 +51,13 @@ const ANTIGRAVITY_GLOBAL_ALWAYS_ON_FILES = new Set([
   'antigravity/agents-rules/claude-mem-context.md',
 ]);
 
-const CODEX_HOOK_LIBRARIES = new Set(['creatorframework-root.mjs']);
+const CODEX_HOOK_LIBRARIES = new Set([
+  'creatorframework-root.mjs',
+  'enforce-plain-comments.mjs',
+  'safe-git-grep.mjs',
+  'session-context-guard.mjs',
+  'superpowers-document-review-reminder.mjs',
+]);
 const SENSITIVE_CLAUDE_MEM_KEY_RE = /(?:KEY|TOKEN|SECRET|PASSWORD|DEVICE_ID|PROJECT_ENVIRONMENTS)/i;
 
 const REQUIRED_PARITY_TOPICS = Object.freeze([
@@ -760,8 +766,8 @@ export function auditRepositoryRules({
   }
 
   // 记录已知能力级单端独占 Hook 供巡检观察（info 级不阻断）
-  const agOnlyHooks = ['enforce-chinese-ui.mjs'].filter((name) => agHookRegistered.has(name));
-  const codexOnlyHooks = [];
+  const agOnlyHooks = ['enforce-chinese-ui.mjs', 'prefer-node-script.mjs'].filter((name) => agHookRegistered.has(name));
+  const codexOnlyHooks = ['subagent-review-tracker.mjs'].filter((name) => codexHookRegistered.has(name));
   if (agOnlyHooks.length > 0 || codexOnlyHooks.length > 0) {
     addFinding(
       'info',

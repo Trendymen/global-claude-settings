@@ -18,25 +18,21 @@ const SAMPLE_BUN_BIN = HOST === 'win32' ? 'C:\\Users\\Alice\\.bun\\bin\\bun.exe'
 const AGENT_FILES = ['architect.toml', 'explorer.toml', 'general.toml', 'reviewer.toml'];
 
 const HOOK_FILES = [
-  'creatorframework-agents-reminder.mjs',
-  'creatorframework-post-tool-tracker.mjs',
-  'creatorframework-pre-tool-guard.mjs',
   'creatorframework-root.mjs',
-  'creatorframework-rule-sync-reminder.mjs',
-  'creatorframework-tscheck-reminder.mjs',
   'enforce-plain-comments.mjs',
   'no-chrome-bring-to-front.mjs',
-  'prefer-node-script.mjs',
+  'post-tool-tracker.mjs',
+  'pre-tool-guard.mjs',
   'safe-git-grep.mjs',
   'session-compaction-reinject.mjs',
   'session-context-guard.mjs',
   'stop-guard.mjs',
   'subagent-review-tracker.mjs',
   'superpowers-document-review-reminder.mjs',
-  'superpowers-reminder.mjs',
+  'user-prompt.mjs',
 ];
 
-const HOOK_LIB_FILES = ['compaction-guard.mjs', 'hook-utils.mjs'];
+const HOOK_LIB_FILES = ['compaction-guard.mjs', 'creatorframework-delegate.mjs', 'hook-utils.mjs'];
 
 const LEGACY_CODEX_CONFIG_FIXTURE = [
   'model = "gpt-6.2-sol"',
@@ -90,7 +86,7 @@ function makeCodexHome({ withBackup = false } = {}) {
   fs.mkdirSync(path.join(codexHome, 'hooks', 'lib'), { recursive: true });
   const hooksPrefix = 'node "' + codexHome.replaceAll('\\', '/') + '/hooks/';
   fs.writeFileSync(path.join(codexHome, 'AGENTS.md'), 'agents\n');
-  fs.writeFileSync(path.join(codexHome, 'config.toml'), hooksPrefix + 'prefer-node-script.mjs"\n');
+  fs.writeFileSync(path.join(codexHome, 'config.toml'), hooksPrefix + 'pre-tool-guard.mjs"\n');
   for (const name of AGENT_FILES) fs.writeFileSync(path.join(codexHome, 'agents', name), '');
   for (const name of HOOK_FILES) fs.writeFileSync(path.join(codexHome, 'hooks', name), '');
   for (const name of HOOK_LIB_FILES) fs.writeFileSync(path.join(codexHome, 'hooks', 'lib', name), '');
@@ -137,11 +133,11 @@ test('旧兼容用法（仅传 CODEX_HOME）：校验顶层 4 项、16 hook 与 
 test('hooks 基线漂移与 config.toml / AGENTS.md 残留占位符均被拦截', () => {
   const fixture = makeCodexHome();
   try {
-    fs.rmSync(path.join(fixture.codexHome, 'hooks', 'prefer-node-script.mjs'));
+    fs.rmSync(path.join(fixture.codexHome, 'hooks', 'pre-tool-guard.mjs'));
     const drift = runVerify({ CODEX_HOME: fixture.codexHome });
     assert.equal(drift.status, 1);
     assert.match(drift.stderr + drift.stdout, /基线清单不符/);
-    fs.writeFileSync(path.join(fixture.codexHome, 'hooks', 'prefer-node-script.mjs'), '');
+    fs.writeFileSync(path.join(fixture.codexHome, 'hooks', 'pre-tool-guard.mjs'), '');
 
     // 删除 hooks/lib/hook-utils.mjs 或 compaction-guard.mjs 应被拦截
     for (const libName of HOOK_LIB_FILES) {
@@ -162,7 +158,7 @@ test('hooks 基线漂移与 config.toml / AGENTS.md 残留占位符均被拦截'
 
     // 恢复 config.toml 后，向 AGENTS.md 注入 {{HOME}} 残留占位符也应被拦截
     const hooksPrefix = 'node "' + fixture.codexHome.replaceAll('\\', '/') + '/hooks/';
-    fs.writeFileSync(path.join(fixture.codexHome, 'config.toml'), hooksPrefix + 'prefer-node-script.mjs"\n');
+    fs.writeFileSync(path.join(fixture.codexHome, 'config.toml'), hooksPrefix + 'pre-tool-guard.mjs"\n');
     fs.writeFileSync(path.join(fixture.codexHome, 'AGENTS.md'), 'path: {{HOME}}/.agents/skills\n');
     const agentsPlaceholder = runVerify({ CODEX_HOME: fixture.codexHome });
     assert.equal(agentsPlaceholder.status, 1);

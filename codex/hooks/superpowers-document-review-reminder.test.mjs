@@ -1,241 +1,208 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { spawnSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
-import { buildReminder } from './superpowers-document-review-reminder.mjs';
-import * as documentReview from './superpowers-document-review-reminder.mjs';
+import { readSessionState, writeSessionState } from './lib/hook-utils.mjs';
+import { buildAuditEvent, buildReminder, handleDocumentReviewPostTool } from './superpowers-document-review-reminder.mjs';
 
-const HOOKS_DIRECTORY = path.dirname(fileURLToPath(import.meta.url));
-const REPO_ROOT = path.resolve(HOOKS_DIRECTORY, '..', '..');
-const CONFIG_PATH = path.join(REPO_ROOT, 'codex', 'config.toml');
-const DOCUMENT_REVIEW_HOOK_PATH = path.join(
-  HOOKS_DIRECTORY,
-  'superpowers-document-review-reminder.mjs',
-);
+const script = fileURLToPath(new URL('./superpowers-document-review-reminder.mjs', import.meta.url));
+const hash = (content) => createHash('sha256').update(content).digest('hex');
 
-test('要求审查新写入的 Spec 文档', () => {
-  const message = buildReminder({
-    tool_input: {
-      patch: '*** Add File: docs/superpowers/specs/2026-08-18-review-design.md\n+content',
-    },
-  });
-
-  assert.match(message, /REVIEW_MODE: SPEC_DOCUMENT/);
-  assert.match(message, /子代理审查/);
-});
-
-test('要求审查新写入的 Plan 文档', () => {
-  const message = buildReminder({
-    tool_input: {
-      patch: '*** Update File: docs/superpowers/plans/2026-08-18-review-plan.md\n+content',
-    },
-  });
-
-  assert.match(message, /REVIEW_MODE: PLAN_DOCUMENT/);
-});
-
-test('识别绝对路径中的 Superpowers 文档', () => {
-  const message = buildReminder({
-    tool_input: {
-      patch: '*** Add File: /workspace/docs/superpowers/specs/2026-08-18-review-design.md\n+content',
-    },
-  });
-
-  assert.match(message, /REVIEW_MODE: SPEC_DOCUMENT/);
-});
-
-test('识别 Windows 风格路径中的 Superpowers 文档', () => {
-  const message = buildReminder({
-    tool_input: {
-      patch: '*** Add File: C:\\workspace\\docs\\superpowers\\plans\\review.md\n+content',
-    },
-  });
-
-  assert.match(message, /REVIEW_MODE: PLAN_DOCUMENT/);
-});
-
-test('忽略不在 Superpowers 文档目录的编辑', () => {
-  const message = buildReminder({
-    tool_input: {
-      patch: '*** Update File: src/example.ts\n+content',
-    },
-  });
-
-  assert.equal(message, '');
-});
-
-test('识别 exec 中带转义换行的 Spec patch', () => {
-  const message = buildReminder({
-    tool_name: 'exec',
-    tool_input: {
-      source: 'const patch = "*** Begin Patch\\n*** Add File: /tmp/docs/superpowers/specs/hook-smoke.md\\n+secret";',
-    },
-  });
-
-  assert.match(message, /REVIEW_MODE: SPEC_DOCUMENT/);
-});
-
-test('文档审查 hook 订阅 exec', async () => {
-  const config = await readFile(CONFIG_PATH, 'utf8');
-
-  assert.match(
-    config,
-    /command = 'node "\{\{CODEX_HOME\}\}\/hooks\/superpowers-document-review-reminder\.mjs"'/,
-  );
-  const matcher = config.match(
-    /\[\[hooks\.PostToolUse\]\]\r?\nmatcher = "([^"]+)"\r?\n\[\[hooks\.PostToolUse\.hooks\]\]\r?\ntype = "command"\r?\ncommand = 'node "\{\{CODEX_HOME\}\}\/hooks\/superpowers-document-review-reminder\.mjs"'/,
-  )?.[1];
-  assert.ok(matcher, '未找到文档审查 hook 的 matcher');
-  const runtimeMatcher = matcher.replaceAll('\\\\', '\\');
-  assert.equal(new RegExp(runtimeMatcher).test('exec'), true);
-  assert.equal(new RegExp(runtimeMatcher).test('functions.exec'), true);
-  assert.equal(new RegExp(runtimeMatcher).test('file_change'), false);
-});
-
-test('移动进入 Superpowers Plan 目录也触发审查', () => {
-  const message = buildReminder({
-    tool_name: 'apply_patch',
-    tool_input: {
-      patch: '*** Update File: README.md\n*** Move to: docs/superpowers/plans/moved.md',
-    },
-  });
-
-  assert.match(message, /REVIEW_MODE: PLAN_DOCUMENT/);
-});
-
-test('exec 的只读 source 不会成为路径、提醒或审计内容', () => {
-  const input = {
-    tool_name: 'exec',
-    tool_input: {
-      source: 'TOKEN=top-secret sed -n 1,20p /tmp/docs/superpowers/specs/read-only.md',
-    },
-  };
-
-  assert.equal(buildReminder(input), '');
-  const event = documentReview.buildAuditEvent(input);
-  assert.deepEqual(event.paths, []);
-  assert.equal(event.emitted, false);
-  assert.doesNotMatch(JSON.stringify(event), /top-secret/);
-});
-
-test('审计事件只记录触发元数据，不记录 patch 内容', () => {
-  assert.equal(typeof documentReview.buildAuditEvent, 'function');
-  const event = documentReview.buildAuditEvent({
-    tool_name: 'exec',
-    session_id: 'session-123',
-    tool_input: {
-      source: 'const patch = "*** Begin Patch\\n*** Add File: /tmp/docs/superpowers/specs/audit.md\\n+secret-content";',
-    },
-  });
-
-  assert.deepEqual(event, {
-    toolName: 'exec',
-    sessionId: 'session-123',
-    paths: ['/tmp/docs/superpowers/specs/audit.md'],
-    modes: ['SPEC_DOCUMENT'],
-    emitted: true,
-  });
-  assert.doesNotMatch(JSON.stringify(event), /secret-content/);
-});
-
-test('CLI 写入可审计的文档审查事件并记录 pendingStopDocReview', async () => {
-  const directory = await mkdtemp(path.join(tmpdir(), 'codex-doc-review-'));
-  const logPath = path.join(directory, 'audit.jsonl');
-  const stateDir = path.join(directory, 'hook-state');
-  const transcriptPath = path.join(directory, 'transcript.jsonl');
+function withFixture(fn) {
+  const root = mkdtempSync(path.join(tmpdir(), 'doc-review-'));
+  const oldState = process.env.CODEX_HOOK_STATE_DIR;
+  const oldLog = process.env.CODEX_SUPERPOWERS_DOCUMENT_REVIEW_LOG;
+  process.env.CODEX_HOOK_STATE_DIR = path.join(root, 'state');
+  process.env.CODEX_SUPERPOWERS_DOCUMENT_REVIEW_LOG = path.join(root, 'audit.jsonl');
   try {
-    const firstChunk = `${JSON.stringify({ type: 'session_meta', payload: { id: 's1' } })}\n`;
-    await writeFile(transcriptPath, firstChunk, 'utf8');
-    const firstOffset = Buffer.byteLength(firstChunk, 'utf8');
-
-    const baseEnv = {
-      ...process.env,
-      CODEX_SUPERPOWERS_DOCUMENT_REVIEW_LOG: logPath,
-      CODEX_HOOK_STATE_DIR: stateDir,
-    };
-
-    const result = spawnSync(
-      process.execPath,
-      [DOCUMENT_REVIEW_HOOK_PATH],
-      {
-        input: JSON.stringify({
-          tool_name: 'exec',
-          session_id: 'session-audit',
-          transcript_path: transcriptPath,
-          tool_input: {
-            source: 'const patch = "*** Begin Patch\\n*** Add File: /tmp/docs/superpowers/specs/audit-cli.md\\n+secret-content";',
-          },
-        }),
-        encoding: 'utf8',
-        env: baseEnv,
-      },
-    );
-
-    assert.equal(result.status, 0, result.stderr);
-    const [event] = (await readFile(logPath, 'utf8')).trim().split('\n').map(JSON.parse);
-    const logStat = await stat(logPath);
-    assert.equal(event.toolName, 'exec');
-    assert.equal(event.sessionId, 'session-audit');
-    assert.deepEqual(event.paths, ['/tmp/docs/superpowers/specs/audit-cli.md']);
-    assert.equal(event.emitted, true);
-    assert.doesNotMatch(JSON.stringify(event), /secret-content/);
-    if (process.platform !== 'win32') {
-      assert.equal(logStat.mode & 0o777, 0o600);
-    }
-
-    const statePath = path.join(stateDir, 'session-audit.json');
-    const firstState = JSON.parse(await readFile(statePath, 'utf8'));
-    assert.deepEqual(firstState.pendingStopDocReview?.paths, ['/tmp/docs/superpowers/specs/audit-cli.md']);
-    assert.deepEqual(firstState.pendingStopDocReview?.modes, ['SPEC_DOCUMENT']);
-    assert.equal(firstState.pendingStopDocReview?.transcriptOffsetAtWrite, firstOffset);
-
-    // 追加 transcript 并连续写入 Spec（重复路径）与 Plan，验证合并去重与刷新偏移
-    const secondChunk = `${firstChunk}${JSON.stringify({ type: 'response_item', payload: { type: 'message' } })}\n`;
-    await writeFile(transcriptPath, secondChunk, 'utf8');
-    const secondOffset = Buffer.byteLength(secondChunk, 'utf8');
-
-    const secondRes = spawnSync(
-      process.execPath,
-      [DOCUMENT_REVIEW_HOOK_PATH],
-      {
-        input: JSON.stringify({
-          tool_name: 'apply_patch',
-          session_id: 'session-audit',
-          transcript_path: transcriptPath,
-          tool_input: {
-            command: [
-              '*** Begin Patch',
-              '*** Update File: /tmp/docs/superpowers/specs/audit-cli.md',
-              '+updated',
-              '*** Add File: docs/superpowers/plans/audit-plan.md',
-              '+plan',
-              '*** End Patch',
-            ].join('\n'),
-          },
-        }),
-        encoding: 'utf8',
-        env: baseEnv,
-      },
-    );
-
-    assert.equal(secondRes.status, 0, secondRes.stderr);
-    const mergedState = JSON.parse(await readFile(statePath, 'utf8'));
-    assert.deepEqual(mergedState.pendingStopDocReview?.paths, [
-      '/tmp/docs/superpowers/specs/audit-cli.md',
-      'docs/superpowers/plans/audit-plan.md',
-    ]);
-    assert.deepEqual(mergedState.pendingStopDocReview?.modes, ['SPEC_DOCUMENT', 'PLAN_DOCUMENT']);
-    assert.equal(mergedState.pendingStopDocReview?.transcriptOffsetAtWrite, secondOffset);
-    assert.deepEqual(mergedState.pendingStopDocReview?.modeOffsets, {
-      SPEC_DOCUMENT: secondOffset,
-      PLAN_DOCUMENT: secondOffset,
-    });
-    assert.ok(mergedState.pendingStopDocReview?.transcriptPath);
+    return fn(root);
   } finally {
-    await rm(directory, { recursive: true, force: true });
+    if (oldState === undefined) delete process.env.CODEX_HOOK_STATE_DIR;
+    else process.env.CODEX_HOOK_STATE_DIR = oldState;
+    if (oldLog === undefined) delete process.env.CODEX_SUPERPOWERS_DOCUMENT_REVIEW_LOG;
+    else process.env.CODEX_SUPERPOWERS_DOCUMENT_REVIEW_LOG = oldLog;
+    rmSync(root, { recursive: true, force: true });
   }
+}
+
+function writeDoc(root, relative, content) {
+  const target = path.join(root, relative);
+  mkdirSync(path.dirname(target), { recursive: true });
+  writeFileSync(target, content);
+  return realpathSync(target);
+}
+
+function event(root, lines, overrides = {}) {
+  return {
+    session_id: 'session', cwd: root, tool_name: 'apply_patch',
+    tool_input: { command: ['*** Begin Patch', ...lines, '*** End Patch'].join('\n') },
+    ...overrides,
+  };
+}
+
+test('真实 apply_patch 登记每份绝对路径、摘要和模式并向模型提供 scope', () => {
+  withFixture((root) => {
+    const spec = writeDoc(root, 'docs/superpowers/specs/a.md', 'spec 1');
+    const spec2 = writeDoc(root, 'docs/superpowers/specs/b.md', 'spec 2');
+    const plan = writeDoc(root, 'docs/superpowers/plans/p.md', 'plan');
+    const input = event(root, [
+      '*** Add File: docs/superpowers/specs/a.md', '+spec 1',
+      '*** Update File: docs/superpowers/specs/b.md', '+spec 2',
+      '*** Add File: docs/superpowers/plans/p.md', '+plan',
+    ]);
+    const output = handleDocumentReviewPostTool(input);
+    assert.equal(output?.hookSpecificOutput?.hookEventName, 'PostToolUse');
+    const docs = readSessionState('session').pendingStopDocReview.documents;
+    assert.deepEqual(docs.map(({ path: file, mode, sha256 }) => ({ path: file, mode, sha256 })), [
+      { path: spec, mode: 'SPEC_DOCUMENT', sha256: hash('spec 1') },
+      { path: spec2, mode: 'SPEC_DOCUMENT', sha256: hash('spec 2') },
+      { path: plan, mode: 'PLAN_DOCUMENT', sha256: hash('plan') },
+    ]);
+    assert.match(docs[0].scope, /^doc-[a-f0-9]{32}$/);
+    assert.equal(docs[0].scope, docs[1].scope);
+    assert.notEqual(docs[0].scope, docs[2].scope);
+    for (const { mode, scope, path: file, sha256, revision } of docs) {
+      assert.ok(output.hookSpecificOutput.additionalContext.includes(
+        `待审版本: ${JSON.stringify({ mode, scope, path: file, sha256, revision })}`,
+      ));
+    }
+    assert.match(output.hookSpecificOutput.additionalContext, /独立读取.*计算/);
+    assert.match(output.hookSpecificOutput.additionalContext, /不得抄用/);
+    const audit = JSON.parse(readFileSync(process.env.CODEX_SUPERPOWERS_DOCUMENT_REVIEW_LOG, 'utf8').trim());
+    assert.deepEqual(audit.modes, ['SPEC_DOCUMENT', 'PLAN_DOCUMENT']);
+    assert.deepEqual(audit.paths, ['docs/superpowers/specs/a.md', 'docs/superpowers/specs/b.md', 'docs/superpowers/plans/p.md']);
+    assert.equal(JSON.stringify(audit).includes(root), false);
+    assert.doesNotMatch(JSON.stringify(audit), /spec 1|spec 2/);
+  });
+});
+
+test('重复编辑更新版本并保留同模式 scope，各文档互不覆盖', () => {
+  withFixture((root) => {
+    const a = writeDoc(root, 'docs/superpowers/specs/a.md', 'first');
+    writeDoc(root, 'docs/superpowers/specs/b.md', 'second');
+    handleDocumentReviewPostTool(event(root, ['*** Add File: docs/superpowers/specs/a.md']));
+    handleDocumentReviewPostTool(event(root, ['*** Add File: docs/superpowers/specs/b.md']));
+    const before = readSessionState('session').pendingStopDocReview.documents;
+    writeFileSync(a, 'changed');
+    handleDocumentReviewPostTool(event(root, ['*** Update File: docs/superpowers/specs/a.md']));
+    const after = readSessionState('session').pendingStopDocReview.documents;
+    const oldA = before.find((item) => item.path === a);
+    const newA = after.find((item) => item.path === a);
+    assert.equal(after.length, 2);
+    assert.equal(newA.sha256, hash('changed'));
+    assert.equal(newA.scope, oldA.scope);
+    assert.notEqual(newA.revision, oldA.revision);
+    assert.deepEqual(after.find((item) => item.path !== a), before.find((item) => item.path !== a));
+  });
+});
+
+test('忽略 exec、伪造字段、删除和移出；移动进入或移动到另一份文档才登记目标', () => {
+  withFixture((root) => {
+    writeDoc(root, 'docs/superpowers/specs/a.md', 'a');
+    const command = '*** Add File: docs/superpowers/specs/a.md\n+content';
+    for (const input of [
+      event(root, [], { tool_name: 'exec', tool_input: { command } }),
+      event(root, [], { tool_name: 'apply_patch', tool_input: { patch: command } }),
+      event(root, [], { tool_name: 'apply_patch', tool_input: { command: 'read docs/superpowers/specs/a.md' } }),
+      event(root, [], { tool_name: 'apply_patch', tool_input: { command }, tool_response: { isError: true } }),
+      event(root, [], { tool_name: 'apply_patch', tool_input: { command }, tool_response: { exit_code: 1 } }),
+    ]) {
+      assert.equal(handleDocumentReviewPostTool(input), null);
+      assert.equal(buildReminder(input), '');
+      assert.equal(buildAuditEvent(input).emitted, false);
+    }
+    handleDocumentReviewPostTool(event(root, ['*** Add File: docs/superpowers/specs/a.md']));
+    const original = path.join(root, 'docs/superpowers/specs/a.md');
+    const moved = path.join(root, 'docs/superpowers/plans/moved.md');
+    mkdirSync(path.dirname(moved), { recursive: true });
+    renameSync(original, moved);
+    const output = handleDocumentReviewPostTool(event(root, [
+      '*** Update File: docs/superpowers/specs/a.md',
+      '*** Move to: docs/superpowers/plans/moved.md',
+    ]));
+    assert.match(output.hookSpecificOutput.additionalContext, /PLAN_DOCUMENT/);
+    assert.deepEqual(readSessionState('session').pendingStopDocReview.documents.map((item) => item.path), [realpathSync(moved)]);
+    const outside = path.join(root, 'outside.md');
+    renameSync(moved, outside);
+    assert.equal(handleDocumentReviewPostTool(event(root, [
+      '*** Update File: docs/superpowers/plans/moved.md', '*** Move to: outside.md',
+    ])), null);
+    assert.equal(readSessionState('session').pendingStopDocReview, null);
+
+    const newSpec = path.join(root, 'docs/superpowers/specs/new.md');
+    renameSync(outside, newSpec);
+    assert.ok(handleDocumentReviewPostTool(event(root, [
+      '*** Update File: outside.md', '*** Move to: docs/superpowers/specs/new.md',
+    ])));
+    unlinkSync(newSpec);
+    assert.equal(handleDocumentReviewPostTool(event(root, ['*** Delete File: docs/superpowers/specs/new.md'])), null);
+    assert.equal(readSessionState('session').pendingStopDocReview, null);
+  });
+});
+
+test('缺少会话 ID 时提醒手动审查且不生成假 scope', () => {
+  withFixture((root) => {
+    const doc = writeDoc(root, 'docs/superpowers/specs/a.md', 'a');
+    const output = handleDocumentReviewPostTool(event(root, ['*** Add File: docs/superpowers/specs/a.md'], { session_id: '' }));
+    const context = output.hookSpecificOutput.additionalContext;
+    assert.match(context, /手动.*审查/);
+    assert.ok(context.includes(doc));
+    assert.doesNotMatch(context, /doc-[a-f0-9]{32}/);
+    const audit = JSON.parse(readFileSync(process.env.CODEX_SUPERPOWERS_DOCUMENT_REVIEW_LOG, 'utf8').trim());
+    assert.equal(audit.emitted, true);
+    assert.equal(audit.registration, 'missing_session');
+  });
+});
+
+test('会话状态锁被占用或状态文件不可写时提醒手动审查并记录登记失败', () => {
+  for (const failure of ['lock', 'write']) {
+    withFixture((root) => {
+      const doc = writeDoc(root, 'docs/superpowers/specs/a.md', 'a');
+      const stateDir = path.join(root, 'state');
+      mkdirSync(stateDir, { recursive: true });
+      if (failure === 'lock') writeFileSync(path.join(stateDir, 'session.lock'), 'held');
+      else mkdirSync(path.join(stateDir, 'session.json'));
+      const output = handleDocumentReviewPostTool(event(root, ['*** Add File: docs/superpowers/specs/a.md']));
+      const context = output?.hookSpecificOutput?.additionalContext;
+      assert.match(context, /手动.*审查/, failure);
+      assert.ok(context.includes(doc));
+      assert.doesNotMatch(context, /doc-[a-f0-9]{32}/);
+      const audit = JSON.parse(readFileSync(process.env.CODEX_SUPERPOWERS_DOCUMENT_REVIEW_LOG, 'utf8').trim());
+      assert.equal(audit.emitted, true);
+      assert.equal(audit.registration, 'failed');
+    });
+  }
+});
+
+test('旧状态不被覆盖，重新编辑的路径升级为带摘要的记录', () => {
+  withFixture((root) => {
+    const a = writeDoc(root, 'docs/superpowers/specs/a.md', 'content');
+    const b = path.join(root, 'docs/superpowers/plans/old.md');
+    writeSessionState('session', { pendingStopDocReview: { paths: [a, b], modes: ['SPEC_DOCUMENT', 'PLAN_DOCUMENT'] } });
+    handleDocumentReviewPostTool(event(root, ['*** Update File: docs/superpowers/specs/a.md']));
+    const pending = readSessionState('session').pendingStopDocReview;
+    assert.deepEqual(pending.legacyPaths, [b]);
+    assert.equal(pending.documents[0].path, a);
+    assert.equal(pending.documents[0].sha256, hash('content'));
+  });
+});
+
+test('CLI 只返回有效上下文，非法输入安静退出', () => {
+  withFixture((root) => {
+    writeDoc(root, 'docs/superpowers/specs/cli.md', 'cli');
+    const result = spawnSync(process.execPath, [script], {
+      input: JSON.stringify(event(root, ['*** Add File: docs/superpowers/specs/cli.md'])),
+      encoding: 'utf8', env: process.env,
+    });
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(JSON.parse(result.stdout).hookSpecificOutput.additionalContext, /待审版本:/);
+    const bad = spawnSync(process.execPath, [script], { input: '{', encoding: 'utf8', env: process.env });
+    assert.equal(bad.status, 0, bad.stderr);
+    assert.equal(bad.stdout, '');
+  });
 });

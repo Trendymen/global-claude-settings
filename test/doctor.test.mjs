@@ -218,7 +218,7 @@ test('runDoctor 精准识别 NODE_BIN 断链、BUN_BIN 缺失、损坏 JSON、si
     );
 
     // 5. 删掉一个 Codex hook 脚本触发 codex:hooks error
-    fs.unlinkSync(path.join(homeDir, '.codex', 'hooks', 'superpowers-reminder.mjs'));
+    fs.unlinkSync(path.join(homeDir, '.codex', 'hooks', 'user-prompt.mjs'));
 
     // 6. 在 ~/.agents/skills 下创建悬空软链（仅 POSIX 无管理员权限即可稳定创建）
     if (HOST !== 'win32') {

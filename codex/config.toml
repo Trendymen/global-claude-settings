@@ -44,76 +44,39 @@ standalone_web_search = true
 enabled = true
 
 [[hooks.SessionStart]]
-matcher = "compact"
+matcher = "^compact$"
 [[hooks.SessionStart.hooks]]
 type = "command"
 command = 'node "{{CODEX_HOME}}/hooks/session-compaction-reinject.mjs"'
 async = false
 timeout = 10
-statusMessage = "重注压缩后的会话边界与早期指令"
+statusMessage = "恢复压缩后的有效会话边界"
 
 [[hooks.PostCompact]]
-matcher = "auto|manual"
+matcher = "^(auto|manual)$"
 [[hooks.PostCompact.hooks]]
 type = "command"
 command = 'node "{{CODEX_HOME}}/hooks/session-compaction-reinject.mjs"'
 async = false
 timeout = 10
-statusMessage = "记录上下文压缩状态锚点"
+statusMessage = "记录本次压缩"
 
 [[hooks.UserPromptSubmit]]
-matcher = ".*"
 [[hooks.UserPromptSubmit.hooks]]
 type = "command"
-command = 'node "{{CODEX_HOME}}/hooks/session-context-guard.mjs"'
+command = 'node "{{CODEX_HOME}}/hooks/user-prompt.mjs"'
 async = false
 timeout = 10
-statusMessage = "记录会话输入与检查防压缩边界"
+statusMessage = "检查会话边界与项目入口"
 
-[[hooks.UserPromptSubmit]]
-matcher = ".*"
-[[hooks.UserPromptSubmit.hooks]]
+[[hooks.PreToolUse]]
+matcher = "^(Bash|apply_patch|mcp__ben[-_]cocos[-_]mcp__.*)$"
+[[hooks.PreToolUse.hooks]]
 type = "command"
-command = 'node "{{CODEX_HOME}}/hooks/superpowers-reminder.mjs"'
-async = false
-timeout = 5
-statusMessage = "检查 Superpowers 提醒"
-
-[[hooks.UserPromptSubmit]]
-matcher = ".*"
-[[hooks.UserPromptSubmit.hooks]]
-type = "command"
-command = 'node "{{CODEX_HOME}}/hooks/creatorframework-agents-reminder.mjs"'
+command = 'node "{{CODEX_HOME}}/hooks/pre-tool-guard.mjs"'
 async = false
 timeout = 10
-statusMessage = "提醒当前项目 AGENTS.local 优先级"
-
-[[hooks.PreToolUse]]
-matcher = "^(Bash|exec_command|shell|shell_command)$"
-[[hooks.PreToolUse.hooks]]
-type = "command"
-command = 'node "{{CODEX_HOME}}/hooks/safe-git-grep.mjs"'
-async = false
-timeout = 5
-statusMessage = "检查 git grep 二进制安全参数"
-
-[[hooks.PreToolUse]]
-matcher = "^(Bash|exec_command|shell|shell_command|apply_patch|Write|Edit|create_file_code|replace_lines_code|copy_file_code|move_file_code|rename_file_code|mcp__ben[-_]cocos[-_]mcp__.*)$"
-[[hooks.PreToolUse.hooks]]
-type = "command"
-command = 'node "{{CODEX_HOME}}/hooks/creatorframework-pre-tool-guard.mjs"'
-async = false
-timeout = 10
-statusMessage = "检查 CreatorFramework 写前规则与提交门禁"
-
-[[hooks.PreToolUse]]
-matcher = "^(apply_patch|Write|Edit|create_file_code|replace_lines_code|copy_file_code|move_file_code|rename_file_code)$"
-[[hooks.PreToolUse.hooks]]
-type = "command"
-command = 'node "{{CODEX_HOME}}/hooks/enforce-plain-comments.mjs"'
-async = false
-timeout = 5
-statusMessage = "检查新增代码注释说人话规范"
+statusMessage = "检查搜索、注释及项目操作"
 
 [[hooks.PreToolUse]]
 matcher = "^mcp__chrome[-_]devtools__(select_page|new_page)$"
@@ -122,61 +85,34 @@ type = "command"
 command = 'node "{{CODEX_HOME}}/hooks/no-chrome-bring-to-front.mjs"'
 async = false
 timeout = 5
-statusMessage = "检查 chrome-devtools 后台焦点参数"
-
-[[hooks.PreToolUse]]
-matcher = "^(Bash|exec_command|shell|shell_command|apply_patch|Write|Edit|create_file_code|replace_lines_code|copy_file_code|move_file_code|rename_file_code)$"
-[[hooks.PreToolUse.hooks]]
-type = "command"
-command = 'node "{{CODEX_HOME}}/hooks/prefer-node-script.mjs"'
-async = false
-timeout = 5
-statusMessage = "检查脚本语言偏好"
+statusMessage = "保持 Chrome 在后台"
 
 [[hooks.PostToolUse]]
-matcher = "^(apply_patch|Write|Edit|create_file_code|replace_lines_code|copy_file_code|move_file_code|rename_file_code)$"
+matcher = "^(Bash|apply_patch)$"
 [[hooks.PostToolUse.hooks]]
 type = "command"
-command = 'node "{{CODEX_HOME}}/hooks/creatorframework-rule-sync-reminder.mjs"'
-async = false
-timeout = 5
-statusMessage = "提醒 CreatorFramework AI 规则同步"
-
-[[hooks.PostToolUse]]
-matcher = "^(apply_patch|Write|Edit|create_file_code|replace_lines_code|copy_file_code|move_file_code|rename_file_code)$"
-[[hooks.PostToolUse.hooks]]
-type = "command"
-command = 'node "{{CODEX_HOME}}/hooks/creatorframework-tscheck-reminder.mjs"'
+command = 'node "{{CODEX_HOME}}/hooks/post-tool-tracker.mjs"'
 async = false
 timeout = 10
-statusMessage = "提醒 CreatorFramework TypeScript 类型检查"
-
-[[hooks.PostToolUse]]
-matcher = "^(exec|functions\\.exec|apply_patch|Write|Edit|create_file_code|replace_lines_code|copy_file_code|move_file_code|rename_file_code)$"
-[[hooks.PostToolUse.hooks]]
-type = "command"
-command = 'node "{{CODEX_HOME}}/hooks/superpowers-document-review-reminder.mjs"'
-async = false
-timeout = 5
-statusMessage = "提醒 Superpowers 文档审查"
-
-[[hooks.PostToolUse]]
-matcher = "^(Bash|exec_command|shell|shell_command)$"
-[[hooks.PostToolUse.hooks]]
-type = "command"
-command = 'node "{{CODEX_HOME}}/hooks/creatorframework-post-tool-tracker.mjs"'
-async = false
-timeout = 10
-statusMessage = "追踪 CreatorFramework tscheck 与规则已读状态"
+statusMessage = "记录文档审查与类型检查范围"
 
 [[hooks.SubagentStart]]
-matcher = "reviewer"
+matcher = "^reviewer$"
 [[hooks.SubagentStart.hooks]]
 type = "command"
 command = 'node "{{CODEX_HOME}}/hooks/subagent-review-tracker.mjs"'
 async = false
 timeout = 5
-statusMessage = "记录 reviewer 派发并核销待审文档"
+statusMessage = "登记审查代理"
+
+[[hooks.SubagentStop]]
+matcher = "^reviewer$"
+[[hooks.SubagentStop.hooks]]
+type = "command"
+command = 'node "{{CODEX_HOME}}/hooks/subagent-review-tracker.mjs"'
+async = false
+timeout = 5
+statusMessage = "核对文档审查结果"
 
 [[hooks.Stop]]
 [[hooks.Stop.hooks]]
@@ -184,7 +120,7 @@ type = "command"
 command = 'node "{{CODEX_HOME}}/hooks/stop-guard.mjs"'
 async = false
 timeout = 10
-statusMessage = "执行 Stop 门禁与输出完整性检查"
+statusMessage = "汇总未完成的文档审查和类型检查"
 
 [desktop]
 sansFontSize = 13

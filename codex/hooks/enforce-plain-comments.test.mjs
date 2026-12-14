@@ -109,10 +109,9 @@ test('apply_patch: 拦截 + 新增行里的黑话、无意义 @returns 与新增
   assert.equal(returnsRes?.hookSpecificOutput?.permissionDecision, 'deny');
   assert.match(returnsRes?.hookSpecificOutput?.permissionDecisionReason ?? '', /无意义 @returns/);
 
-  // 新增完整 /** 超长首句拦截（单分句过长、连词堆叠、总字数偏长）
+  // 分句和整句分别限制长度。
   for (const [summaryLine, expectedRule] of [
     [' * 启动弹窗关闭缩小动画结束后恢复关闭前缩放与最新分辨率适配。', /JSDoc 首句过长/],
-    [' * 启动弹窗关闭动画并恢复缩放与位置及通知上层。', /JSDoc 长定语堆叠/],
     [
       ' * 先停止当前缩放动画，再恢复打开前的原始缩放值，然后刷新分辨率适配结果，最后把关闭状态通知给上层页面。',
       /JSDoc 首句偏长/,
@@ -131,6 +130,17 @@ test('apply_patch: 拦截 + 新增行里的黑话、无意义 @returns 与新增
     assert.equal(res?.hookSpecificOutput?.permissionDecision, 'deny');
     assert.match(res?.hookSpecificOutput?.permissionDecisionReason ?? '', expectedRule);
   }
+});
+
+test('长度合规的首句不会因为连接词数量被拒绝', () => {
+  const patch = [
+    '*** Begin Patch',
+    '*** Add File: src/Panel.ts',
+    '+/** 对比本地与远端的目录及文件并列出修改项。 */',
+    '+export function changes() {}',
+    '*** End Patch',
+  ].join('\n');
+  assert.equal(handleEnforcePlainComments(makePatchPayload(patch)), null);
 });
 
 test('apply_patch: 放行 - 删除行与空格上下文行里的旧黑话，以及局部修改的多行注释续行', () => {

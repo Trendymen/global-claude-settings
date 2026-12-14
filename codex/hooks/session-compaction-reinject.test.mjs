@@ -149,7 +149,7 @@ test('hook-utils: 原子写盘、0700/0600 权限、无临时文件残留且自�
 test('hook-utils: ID 清洗、CWD 优先级、工具提取与 Codex 输出构造器符合 Schema', () => {
   assert.equal(getSessionId({ session_id: 's1', thread_id: 't1' }), 's1');
   assert.equal(getSessionId({ thread_id: 't1' }), 't1');
-  assert.equal(getSessionId({}), 'default');
+  assert.equal(getSessionId({}), '');
 
   const safe = sanitizeSessionId('../evil/../../session:id');
   assert.equal(safe.includes('/'), false);
@@ -333,6 +333,37 @@ test('hook-utils: 多进程并发 updateSessionState 不丢字段，且支持过
   });
 });
 
+test('锁获取失败不运行更新器，缺失会话 ID 不读取或写入默认状态', () => {
+  withTempHookEnv(({ stateDir }) => {
+    writeSessionState('locked', { value: 1 });
+    writeFileSync(path.join(stateDir, 'locked.lock'), 'held');
+    let called = false;
+    assert.equal(updateSessionState('locked', (state) => {
+      called = true;
+      state.value = 2;
+    }, { maxAttempts: 1, staleMs: 60_000 }), undefined);
+    assert.equal(called, false);
+    assert.deepEqual(readSessionState('locked'), { value: 1 });
+
+    writeSessionState('write-fails', { value: 1 });
+    const failed = updateSessionState('write-fails', (state) => {
+      state.value = 2;
+      return 'not-persisted';
+    }, { rename: () => { throw new Error('synthetic write failure'); } });
+    assert.equal(failed, undefined);
+    assert.deepEqual(readSessionState('write-fails'), { value: 1 });
+
+    writeSessionState('default', { sentinel: true });
+    assert.deepEqual(readSessionState(''), {});
+    assert.equal(writeSessionState('', { leaked: true }), false);
+    assert.equal(updateSessionState('', (state) => {
+      state.leaked = true;
+      return 'ephemeral';
+    }), 'ephemeral');
+    assert.deepEqual(readSessionState('default'), { sentinel: true });
+  });
+});
+
 test('extractFallbackUserPromptsFromTranscript: 同下标配对仅提取 user 的 input_text 并跳过空 metadata', () => {
   withTempHookEnv(({ root }) => {
     const transcriptPath = path.join(root, 'session.jsonl');
@@ -459,7 +490,9 @@ function setupCompactionFixture({ root, sessionId }) {
   const lines = [];
   const state = readSessionState(sessionId);
   for (let i = 1; i <= 12; i += 1) {
-    const prompt = `第 ${i} 轮用户原话指令`;
+    const prompt = i <= 2
+      ? `第 ${i} 轮用户原话指令：本会话禁止修改文件`
+      : `第 ${i} 轮普通请求`;
     recordUserPrompt(state, prompt, `turn-${i}`);
     lines.push(makeCodexUserMessageLine([{ provenance: 'user', text: prompt }]));
   }
@@ -483,6 +516,7 @@ test('双事件去重场景 A: PostCompact -> SessionStart(compact) -> UserPromp
       transcript_path: transcriptPath,
     });
     assert.equal(r1, null, 'PostCompact 必须静默返回 null，不得返回 hookSpecificOutput');
+    assert.equal(readSessionState(sessionId).compactionScan, undefined, 'PostCompact 不应扫描 transcript');
 
     const r2 = handleCompactionEvent({
       hook_event_name: 'SessionStart',
@@ -495,7 +529,7 @@ test('双事件去重场景 A: PostCompact -> SessionStart(compact) -> UserPromp
     assert.match(r2.hookSpecificOutput.additionalContext, /本会话放行单测，不要动上一阶段提交/);
     assert.match(r2.hookSpecificOutput.additionalContext, /第 1 轮用户原话指令/);
     assert.match(r2.hookSpecificOutput.additionalContext, /第 2 轮用户原话指令/);
-    assert.doesNotMatch(r2.hookSpecificOutput.additionalContext, /第 12 轮用户原话指令/);
+    assert.doesNotMatch(r2.hookSpecificOutput.additionalContext, /第 12 轮普通请求/);
 
     const r3 = handleSessionContextGuard({
       hook_event_name: 'UserPromptSubmit',
@@ -581,13 +615,115 @@ test('双事件去重场景 C: 仅 PostCompact -> UserPromptSubmit 补注一次�
   });
 });
 
+test('日志压缩记录晚于 SessionStart 写入时，后续提示不重复注入', () => {
+  withTempHookEnv(({ root }) => {
+    const sessionId = 'late-anchor';
+    const transcriptPath = path.join(root, 'late-anchor.jsonl');
+    const constraintsPath = getSessionConstraintsPath(sessionId);
+    mkdirSync(path.dirname(constraintsPath), { recursive: true });
+    writeFileSync(constraintsPath, '- 本会话放行单测\n');
+    assert.ok(handleCompactionEvent({ hook_event_name: 'SessionStart', source: 'compact', session_id: sessionId, transcript_path: transcriptPath }));
+    handleCompactionEvent({ hook_event_name: 'PostCompact', session_id: sessionId, turn_id: 'old', transcript_path: transcriptPath });
+    writeFileSync(transcriptPath, `${makeCompactedLine()}\n`);
+    assert.equal(handleSessionContextGuard({ session_id: sessionId, turn_id: 'next', transcript_path: transcriptPath, prompt: '继续' }), null);
+    assert.equal(readSessionState(sessionId).lastInjectedCompactionCount, 1);
+  });
+});
+
+test('无日志时 PostCompact 补注后，迟到的 SessionStart 不重复注入', () => {
+  withTempHookEnv(() => {
+    const sessionId = 'late-start';
+    const constraintsPath = getSessionConstraintsPath(sessionId);
+    mkdirSync(path.dirname(constraintsPath), { recursive: true });
+    writeFileSync(constraintsPath, '- 本会话放行单测\n');
+    handleCompactionEvent({ hook_event_name: 'PostCompact', session_id: sessionId, turn_id: 'old' });
+    assert.ok(handleSessionContextGuard({ session_id: sessionId, turn_id: 'next', prompt: '继续' }));
+    assert.equal(handleCompactionEvent({ hook_event_name: 'SessionStart', source: 'compact', session_id: sessionId }), null);
+  });
+});
+
+test('下一轮提示前出现两次不同压缩时，第二次 PostCompact 仍能触发补注', () => {
+  withTempHookEnv(({ root }) => {
+    const sessionId = 'two-compactions';
+    const transcriptPath = path.join(root, 'two-compactions.jsonl');
+    const constraintsPath = getSessionConstraintsPath(sessionId);
+    mkdirSync(path.dirname(constraintsPath), { recursive: true });
+    writeFileSync(constraintsPath, '- 本会话放行单测\n');
+    writeFileSync(transcriptPath, `${makeCompactedLine(1)}\n`);
+    assert.ok(handleCompactionEvent({ hook_event_name: 'SessionStart', source: 'compact', session_id: sessionId, transcript_path: transcriptPath }));
+    handleCompactionEvent({ hook_event_name: 'PostCompact', session_id: sessionId, turn_id: 'first' });
+    appendFileSync(transcriptPath, `${makeCompactedLine(2)}\n`);
+    handleCompactionEvent({ hook_event_name: 'PostCompact', session_id: sessionId, turn_id: 'second' });
+    assert.equal(readSessionState(sessionId).pendingCompactionReinject, true);
+    const output = handleSessionContextGuard({ session_id: sessionId, turn_id: 'next', transcript_path: transcriptPath, prompt: '继续' });
+    assert.match(output?.hookSpecificOutput?.additionalContext ?? '', /第 2 次/);
+  });
+});
+
+test('两次 SessionStart 均无 turn_id 时，各自的 PostCompact 不重复标记', () => {
+  withTempHookEnv(({ root }) => {
+    const sessionId = 'two-start-first';
+    const transcriptPath = path.join(root, 'two-start-first.jsonl');
+    const constraintsPath = getSessionConstraintsPath(sessionId);
+    mkdirSync(path.dirname(constraintsPath), { recursive: true });
+    writeFileSync(constraintsPath, '- 本会话放行单测\n');
+    writeFileSync(transcriptPath, `${makeCompactedLine(1)}\n`);
+
+    for (let round = 1; round <= 2; round += 1) {
+      if (round === 2) appendFileSync(transcriptPath, `${makeCompactedLine(round)}\n`);
+      const start = handleCompactionEvent({ hook_event_name: 'SessionStart', source: 'compact', session_id: sessionId, transcript_path: transcriptPath });
+      assert.match(start?.hookSpecificOutput?.additionalContext ?? '', new RegExp(`第 ${round} 次`));
+      assert.equal(handleCompactionEvent({ hook_event_name: 'PostCompact', session_id: sessionId, turn_id: `compact-${round}`, transcript_path: transcriptPath }), null);
+      assert.equal(readSessionState(sessionId).pendingCompactionReinject, false);
+      assert.equal(handleSessionContextGuard({ session_id: sessionId, turn_id: `next-${round}`, transcript_path: transcriptPath, prompt: '继续' }), null);
+    }
+  });
+});
+
+test('状态写入失败时 SessionStart 和 UserPromptSubmit 仍返回脱敏补注，稍后可重试', () => {
+  withTempHookEnv(({ root, stateDir }) => {
+    const marker = 'SYNTHETIC_WRITE_FAILURE_SECRET';
+    for (const event of ['SessionStart', 'UserPromptSubmit']) {
+      const sessionId = `write-failure-${event}`;
+      const transcriptPath = path.join(root, `${sessionId}.jsonl`);
+      const lines = [
+        `本会话禁止修改文件，OPENAI_API_KEY=${marker}`,
+        '本会话禁止修改配置',
+        ...Array.from({ length: 10 }, (_, i) => `普通请求 ${i}`),
+      ].map((text) => makeCodexUserMessageLine([{ provenance: 'user', text }]));
+      writeFileSync(transcriptPath, `${lines.join('\n')}\n${makeCompactedLine()}\n`);
+      const constraintsPath = getSessionConstraintsPath(sessionId);
+      mkdirSync(path.dirname(constraintsPath), { recursive: true });
+      writeFileSync(constraintsPath, `- 本会话放行单测\n- Cookie: ${marker}\n`);
+      const blockedTarget = path.join(stateDir, `${sessionId}.json`);
+      mkdirSync(blockedTarget, { recursive: true });
+      const input = { session_id: sessionId, turn_id: 'turn', transcript_path: transcriptPath };
+      const run = () => event === 'SessionStart'
+        ? handleCompactionEvent({ ...input, hook_event_name: event, source: 'compact' })
+        : handleSessionContextGuard({ ...input, hook_event_name: event, prompt: '继续' });
+      const failedWriteOutput = run()?.hookSpecificOutput?.additionalContext ?? '';
+      assert.match(failedWriteOutput, /本会话放行单测/);
+      assert.match(failedWriteOutput, /本会话禁止修改配置/);
+      assert.doesNotMatch(failedWriteOutput, new RegExp(marker));
+      assert.deepEqual(readSessionState(sessionId), {});
+
+      rmSync(blockedTarget, { recursive: true, force: true });
+      const retryOutput = run()?.hookSpecificOutput?.additionalContext ?? '';
+      assert.match(retryOutput, /本会话放行单测/);
+      assert.doesNotMatch(retryOutput, new RegExp(marker));
+      assert.equal(readSessionState(sessionId).lastInjectedCompactionCount, 1);
+    }
+  });
+});
+
 test('buildCompactionReinjectMessage: state.userPrompts 为空时回退扫描 transcript，充足时跳过 transcript 且遵守字符上限', () => {
   withTempHookEnv(({ root }) => {
     const sessionId = 'sess-fallback-01';
     const transcriptPath = path.join(root, 'fallback.jsonl');
     const lines = [];
     for (let i = 1; i <= 12; i += 1) {
-      lines.push(makeCodexUserMessageLine([{ provenance: 'user', text: `回退轮次-${i}` }]));
+      const text = i <= 2 ? `回退轮次-${i}：本会话禁止修改文件` : `普通轮次-${i}`;
+      lines.push(makeCodexUserMessageLine([{ provenance: 'user', text }]));
     }
     lines.push(makeCompactedLine(1));
     writeFileSync(transcriptPath, `${lines.join('\n')}\n`, 'utf8');
@@ -600,12 +736,12 @@ test('buildCompactionReinjectMessage: state.userPrompts 为空时回退扫描 tr
     });
     assert.match(msg, /回退轮次-1/);
     assert.match(msg, /回退轮次-2/);
-    assert.doesNotMatch(msg, /回退轮次-12/);
+    assert.doesNotMatch(msg, /普通轮次-12/);
 
     // state.userPrompts 已有足够条目时直接使用状态缓存，不依赖 transcript 内容
     const state = {};
     for (let i = 1; i <= 12; i += 1) {
-      recordUserPrompt(state, `内存记录-${i}`, `t-${i}`);
+      recordUserPrompt(state, i === 1 ? `内存记录-${i}：本会话禁止修改文件` : `普通轮次-${i}`, `t-${i}`);
     }
     const fromState = buildCompactionReinjectMessage({
       sessionId: 'sess-memory-01',
@@ -616,7 +752,7 @@ test('buildCompactionReinjectMessage: state.userPrompts 为空时回退扫描 tr
     assert.match(fromState, /内存记录-1/);
     assert.doesNotMatch(fromState, /回退轮次-1/);
 
-    // 约束超 3000 字符与早期原话超 4000 字符均严格截断
+    // 约束正文和早期指令均遵守字符上限。
     const longSessionId = 'sess-trunc-01';
     const constraintsPath = getSessionConstraintsPath(longSessionId);
     mkdirSync(path.dirname(constraintsPath), { recursive: true });
@@ -624,7 +760,7 @@ test('buildCompactionReinjectMessage: state.userPrompts 为空时回退扫描 tr
 
     const longState = {};
     for (let i = 1; i <= 30; i += 1) {
-      recordUserPrompt(longState, `指令${i}_${'甲'.repeat(500)}`, `lt-${i}`);
+      recordUserPrompt(longState, `本会话禁止修改文件，指令${i}_${'甲'.repeat(500)}`, `lt-${i}`);
     }
     const truncatedMsg = buildCompactionReinjectMessage({
       sessionId: longSessionId,
@@ -638,8 +774,90 @@ test('buildCompactionReinjectMessage: state.userPrompts 为空时回退扫描 tr
     const earlyBody = earlyPart.split('\n').slice(1).join('\n');
     assert.ok(constraintsBody.length <= 3000, `约束正文超限：${constraintsBody.length}`);
     assert.match(constraintsBody, /已截断/);
-    assert.ok(earlyBody.length <= 4000, `早期原话超限：${earlyBody.length}`);
+    assert.ok(earlyBody.length <= 1400, `早期指令超限：${earlyBody.length}`);
     assert.match(earlyBody, /未展开/);
+  });
+});
+
+test('早期重注只保留边界并优先明确约束，旧状态和回退日志中的敏感内容不输出', () => {
+  withTempHookEnv(({ root }) => {
+    const transcriptPath = path.join(root, 'sensitive-fixture.jsonl');
+    const secret = 'EXAMPLE_SECRET_987654321';
+    const prompts = [
+      `本会话禁止修改代码，API_KEY=${secret}`,
+      '记住以后每次优先处理任务范围',
+      '本会话禁止修改文件',
+      ...Array.from({ length: 10 }, (_, i) => `普通请求 ${i}`),
+    ];
+    writeFileSync(transcriptPath, `${prompts.map((text) => makeCodexUserMessageLine([{ provenance: 'user', text }])).join('\n')}\n${makeCompactedLine()}\n`);
+    const extracted = extractFallbackUserPromptsFromTranscript(transcriptPath, { beforeLastCompaction: true });
+    assert.equal(extracted[0], '');
+    assert.equal(extracted.length, 13);
+    const fallback = buildCompactionReinjectMessage({ transcriptPath, maxEarlyChars: 100 });
+    assert.doesNotMatch(fallback, new RegExp(secret));
+    assert.match(fallback, /本会话禁止修改文件/);
+    assert.ok(fallback.indexOf('本会话禁止修改文件') < fallback.indexOf('记住以后每次优先处理任务范围'));
+    assert.doesNotMatch(fallback, /普通请求/);
+
+    const legacy = {
+      userPrompts: prompts.map((text, index) => ({ turnIndex: index + 1, text })),
+      lastUserInput: `password=${secret}`,
+    };
+    const fromLegacy = buildCompactionReinjectMessage({ state: legacy });
+    assert.doesNotMatch(fromLegacy, new RegExp(secret));
+    assert.match(fromLegacy, /本会话禁止修改文件/);
+    recordUserPrompt(legacy, `本会话禁止修改配置，password=${secret}`, 'new');
+    assert.doesNotMatch(JSON.stringify(legacy), new RegExp(secret));
+    assert.equal(legacy.lastUserInput, undefined);
+
+    const constraintsPath = getSessionConstraintsPath('sensitive-constraints');
+    mkdirSync(path.dirname(constraintsPath), { recursive: true });
+    writeFileSync(constraintsPath, `- 本会话禁止修改文件\n- api_key: ${secret}\n- password:\n  ${secret}\n`);
+    const fromConstraints = buildCompactionReinjectMessage({ sessionId: 'sensitive-constraints' });
+    assert.match(fromConstraints, /本会话禁止修改文件/);
+    assert.doesNotMatch(fromConstraints, new RegExp(secret));
+  });
+});
+
+test('带前缀的敏感字段和 Cookie 在状态、日志回退及 JSON 中均不保留', () => {
+  withTempHookEnv(({ root }) => {
+    for (const [index, label] of ['OPENAI_API_KEY', 'GITHUB_TOKEN', 'DATABASE_PASSWORD', 'Cookie'].entries()) {
+      for (const json of [false, true]) {
+        const marker = `SYNTHETIC_MARKER_${index}_${json ? 'JSON' : 'TEXT'}`;
+        const assignment = json ? JSON.stringify({ settings: { [label]: marker } }) : `${label}=${marker}`;
+        const prompt = `本会话禁止修改文件，${assignment}`;
+        const state = {};
+        recordUserPrompt(state, prompt, '1');
+        assert.doesNotMatch(JSON.stringify(state), new RegExp(marker), label);
+
+        const legacy = { userPrompts: [
+          { turnIndex: 1, text: prompt },
+          { turnIndex: 2, text: '本会话禁止修改配置' },
+          ...Array.from({ length: 10 }, (_, i) => ({ turnIndex: i + 3, text: `普通请求 ${i}` })),
+        ] };
+        const fromLegacy = buildCompactionReinjectMessage({ state: legacy });
+        assert.match(fromLegacy, /本会话禁止修改配置/);
+        assert.doesNotMatch(fromLegacy, new RegExp(marker), label);
+
+        const transcriptPath = path.join(root, `sensitive-${index}-${json}.jsonl`);
+        const lines = [prompt, '本会话禁止修改配置', ...Array.from({ length: 10 }, (_, i) => `普通请求 ${i}`)]
+          .map((text) => makeCodexUserMessageLine([{ provenance: 'user', text }]));
+        writeFileSync(transcriptPath, `${lines.join('\n')}\n${makeCompactedLine()}\n`);
+        const extracted = extractFallbackUserPromptsFromTranscript(transcriptPath, { beforeLastCompaction: true });
+        assert.equal(extracted[0], '', label);
+        const fallback = buildCompactionReinjectMessage({ transcriptPath });
+        assert.match(fallback, /本会话禁止修改配置/);
+        assert.doesNotMatch(fallback, new RegExp(marker), label);
+
+        const sessionId = `sensitive-${index}-${json}`;
+        const constraintsPath = getSessionConstraintsPath(sessionId);
+        mkdirSync(path.dirname(constraintsPath), { recursive: true });
+        writeFileSync(constraintsPath, `本会话禁止修改配置\n${assignment}\n`);
+        const fromConstraints = buildCompactionReinjectMessage({ sessionId });
+        assert.match(fromConstraints, /本会话禁止修改配置/);
+        assert.doesNotMatch(fromConstraints, new RegExp(marker), label);
+      }
+    }
   });
 });
 
@@ -758,10 +976,10 @@ test('无 transcript_path 时无 turn_id 场景 B 不重复注入，缺失 sourc
     for (let i = 1; i <= 75; i += 1) {
       recordUserPrompt(state, `第 ${i} 轮`, `t-${i}`);
     }
-    recordUserPrompt(state, '第 75 轮更新', 't-75');
+    recordUserPrompt(state, '第 75 轮更新：本会话禁止修改文件', 't-75');
     assert.equal(state.userPrompts.length, 60);
     assert.equal(state.userPrompts[0].turnIndex, 16);
-    assert.equal(state.userPrompts[59].text, '第 75 轮更新');
+    assert.equal(state.userPrompts[59].text, '第 75 轮更新：本会话禁止修改文件');
   });
 });
 
@@ -873,7 +1091,9 @@ test('长会话 >60 轮回退补齐开篇指令，且 compacted 之后的新消�
     const lines = [];
     const state = {};
     for (let i = 1; i <= 65; i += 1) {
-      const prompt = `第 ${i} 轮原始指令`;
+      const prompt = i === 1 || i === 6
+        ? `第 ${i} 轮原始指令：本会话禁止修改文件`
+        : `第 ${i} 轮普通请求`;
       recordUserPrompt(state, prompt, `turn-${i}`);
       lines.push(makeCodexUserMessageLine([{ provenance: 'user', text: prompt }]));
     }
@@ -887,8 +1107,8 @@ test('长会话 >60 轮回退补齐开篇指令，且 compacted 之后的新消�
       beforeLastCompaction: true,
     });
     assert.equal(beforeCompact.length, 65);
-    assert.equal(beforeCompact[0], '第 1 轮原始指令');
-    assert.equal(beforeCompact[64], '第 65 轮原始指令');
+    assert.equal(beforeCompact[0], '第 1 轮原始指令：本会话禁止修改文件');
+    assert.equal(beforeCompact[64], '第 65 轮普通请求');
 
     const allPrompts = extractFallbackUserPromptsFromTranscript(transcriptPath);
     assert.equal(allPrompts.length, 67);

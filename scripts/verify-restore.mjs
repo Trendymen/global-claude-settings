@@ -10,42 +10,31 @@ import { fileURLToPath } from 'node:url';
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
 const EXPECTED_CODEX_HOOK_FILES = [
-  'creatorframework-agents-reminder.mjs',
-  'creatorframework-post-tool-tracker.mjs',
-  'creatorframework-pre-tool-guard.mjs',
   'creatorframework-root.mjs',
-  'creatorframework-rule-sync-reminder.mjs',
-  'creatorframework-tscheck-reminder.mjs',
   'enforce-plain-comments.mjs',
   'no-chrome-bring-to-front.mjs',
-  'prefer-node-script.mjs',
+  'post-tool-tracker.mjs',
+  'pre-tool-guard.mjs',
   'safe-git-grep.mjs',
   'session-compaction-reinject.mjs',
   'session-context-guard.mjs',
   'stop-guard.mjs',
   'subagent-review-tracker.mjs',
   'superpowers-document-review-reminder.mjs',
-  'superpowers-reminder.mjs',
+  'user-prompt.mjs',
 ];
 
-const EXPECTED_CODEX_HOOK_LIBS = ['compaction-guard.mjs', 'hook-utils.mjs'];
+const EXPECTED_CODEX_HOOK_LIBS = ['compaction-guard.mjs', 'creatorframework-delegate.mjs', 'hook-utils.mjs'];
 
 const EXPECTED_CODEX_HOOK_BINDINGS = [
   ['SessionStart', 'session-compaction-reinject.mjs'],
   ['PostCompact', 'session-compaction-reinject.mjs'],
-  ['UserPromptSubmit', 'session-context-guard.mjs'],
-  ['UserPromptSubmit', 'superpowers-reminder.mjs'],
-  ['UserPromptSubmit', 'creatorframework-agents-reminder.mjs'],
-  ['PreToolUse', 'safe-git-grep.mjs'],
-  ['PreToolUse', 'creatorframework-pre-tool-guard.mjs'],
-  ['PreToolUse', 'enforce-plain-comments.mjs'],
+  ['UserPromptSubmit', 'user-prompt.mjs'],
+  ['PreToolUse', 'pre-tool-guard.mjs'],
   ['PreToolUse', 'no-chrome-bring-to-front.mjs'],
-  ['PreToolUse', 'prefer-node-script.mjs'],
-  ['PostToolUse', 'creatorframework-rule-sync-reminder.mjs'],
-  ['PostToolUse', 'creatorframework-tscheck-reminder.mjs'],
-  ['PostToolUse', 'superpowers-document-review-reminder.mjs'],
-  ['PostToolUse', 'creatorframework-post-tool-tracker.mjs'],
+  ['PostToolUse', 'post-tool-tracker.mjs'],
   ['SubagentStart', 'subagent-review-tracker.mjs'],
+  ['SubagentStop', 'subagent-review-tracker.mjs'],
   ['Stop', 'stop-guard.mjs'],
 ];
 
