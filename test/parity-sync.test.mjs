@@ -2138,6 +2138,57 @@ test('parseParityCliArgs 覆盖全部子命令、别名、--all 展开边界与�
       'hooks',
       '--dir',
       'a2c',
+      '--defer',
+      'HEAD',
+      '--note',
+      '- 合法短横线备注',
+    ]),
+    {
+      command: 'mark',
+      action: 'defer',
+      tracks: ['hooks'],
+      dir: 'antigravityToCodex',
+      defer: 'HEAD',
+      note: '- 合法短横线备注',
+      forceRewind: false,
+      requireClean: false,
+      dryRun: false,
+      json: false,
+    },
+  );
+
+  assert.deepEqual(
+    parseParityCliArgs([
+      'mark',
+      '--track',
+      'hooks',
+      '--dir',
+      'a2c',
+      '--defer',
+      'HEAD',
+      '--note=-h',
+    ]),
+    {
+      command: 'mark',
+      action: 'defer',
+      tracks: ['hooks'],
+      dir: 'antigravityToCodex',
+      defer: 'HEAD',
+      note: '-h',
+      forceRewind: false,
+      requireClean: false,
+      dryRun: false,
+      json: false,
+    },
+  );
+
+  assert.deepEqual(
+    parseParityCliArgs([
+      'mark',
+      '--track',
+      'hooks',
+      '--dir',
+      'a2c',
       '--resolve',
       'ABCDEF1',
       '--json',
@@ -2166,7 +2217,9 @@ test('parseParityCliArgs 覆盖全部子命令、别名、--all 展开边界与�
     ['--help', '--json'],
     ['help', 'unknown'],
     ['diff', '--help', '--json'],
+    ['diff', '--help=1'],
     ['mark', '--help', '--track', 'hooks'],
+    ['mark', '--track', 'hooks', '--dir', 'a2c', '--help'],
     ['check', '--help', '--json'],
     // diff 非法与重复
     ['diff', '--unknown'],
@@ -2175,6 +2228,7 @@ test('parseParityCliArgs 覆盖全部子命令、别名、--all 展开边界与�
     ['diff', '--json', '--json'],
     ['diff', '--track', 'hooks', '--track', 'rules'],
     ['diff', '--track'],
+    ['diff', '--track', '--dir=a2c'],
     ['diff', '--track', ''],
     ['diff', '--track', 'hooks,,rules'],
     ['diff', '--track', 'all,hooks'],
@@ -2195,6 +2249,8 @@ test('parseParityCliArgs 覆盖全部子命令、别名、--all 展开边界与�
     ['mark', '--track', 'hooks', '--dir', 'a2c', '--defer', 'HEAD'],
     ['mark', '--track', 'hooks', '--dir', 'a2c', '--defer', 'HEAD', '--note', '   '],
     ['mark', '--track', 'hooks', '--dir', 'a2c', '--defer', 'HEAD', '--note='],
+    ['mark', '--track', 'hooks', '--dir', 'a2c', '--defer', 'HEAD', '--note', '--dir=c2a'],
+    ['mark', '--track', 'hooks', '--dir', 'a2c', '--defer', 'HEAD', '--note', '-h'],
     // mark --force-rewind / --require-clean 与 defer / resolve 互斥
     ['mark', '--track', 'hooks', '--dir', 'a2c', '--defer', 'HEAD', '--note', '原因', '--force-rewind'],
     ['mark', '--track', 'hooks', '--dir', 'a2c', '--defer', 'HEAD', '--note', '原因', '--require-clean'],
@@ -2214,13 +2270,16 @@ test('parseParityCliArgs 覆盖全部子命令、别名、--all 展开边界与�
     ['mark', '--track', 'hooks', '--dir', 'a2c', '--resolve', 'abcdef'],
     ['mark', '--track', 'hooks', '--dir', 'a2c', '--resolve', '123456g'],
     ['mark', '--track', 'hooks', '--dir', 'a2c', '--resolve', 'a'.repeat(41)],
-    // mark 重复与未知 flag
+    // mark 重复与未知 flag 及非自由文本以 - 开头
     ['mark', '--track', 'hooks', '--track=rules', '--dir', 'a2c'],
     ['mark', '--track', 'hooks', '--dir', 'a2c', '--dry-run', '--dry-run'],
     ['mark', '--track', 'hooks', '--dir', 'a2c', '--unknown'],
     ['mark', '--track', 'hooks', '--dir', 'a2c', '--to'],
     ['mark', '--track', 'hooks', '--dir', 'a2c', '--to', ''],
+    ['mark', '--track', 'hooks', '--dir', 'a2c', '--to', '--dryrun'],
+    ['mark', '--track', 'hooks', '--dir', 'a2c', '--to=--dryrun'],
     ['mark', '--track', 'hooks', '--dir', 'a2c', '--defer', ''],
+    ['mark', '--track', 'hooks', '--dir', 'a2c', '--defer', '--bad-rev', '--note', '原因'],
     // check 非法与重复
     ['check', '--strict'],
     ['check', '--json', '--json'],
@@ -2442,13 +2501,30 @@ test('runParityCli 完整覆盖 diff / mark / check 的文本输出、--json 输
     }),
     0,
   );
-  const resolveJson = JSON.parse(resolveIo.logs.join('\n'));
+  const resolveRawJson = resolveIo.logs.join('\n');
+  const resolveJson = JSON.parse(resolveRawJson);
   assert.equal(resolveJson.ok, true);
   assert.equal(resolveJson.action, 'resolve');
   assert.equal(resolveJson.changed, true);
+  assert.equal(resolveJson.ledgerPath, PARITY_LEDGER_FILENAME);
+  assert.ok(!resolveRawJson.includes(repoDir), 'mark --json 不得回显本机 repoRoot 绝对路径');
   assert.match(formatParityMarkReport(resolveJson), /核销/);
 
-  // 10. mark 正常推进到 HEAD 退出 0，再次推进幂等无变更退出 0
+  // 10. mark 正常推进到 HEAD 退出 0，再次推进幂等无变更退出 0（含 --json 脱敏验证）
+  const advDryJsonIo = makeCaptureIo();
+  assert.equal(
+    runParityCli({
+      argv: ['mark', '--track', 'hooks', '--dir', 'a2c', '--dry-run', '--json'],
+      repoRoot: repoDir,
+      io: advDryJsonIo,
+    }),
+    0,
+  );
+  const advDryRawJson = advDryJsonIo.logs.join('\n');
+  const advDryJson = JSON.parse(advDryRawJson);
+  assert.equal(advDryJson.ledgerPath, PARITY_LEDGER_FILENAME);
+  assert.ok(!advDryRawJson.includes(repoDir), 'mark --dry-run --json 不得回显本机 repoRoot 绝对路径');
+
   const advIo = makeCaptureIo();
   assert.equal(
     runParityCli({ argv: ['mark', '--track', 'all', '--dir', 'all'], repoRoot: repoDir, io: advIo }),
@@ -2512,7 +2588,7 @@ test('runParityCli 完整覆盖 diff / mark / check 的文本输出、--json 输
   assert.match(syntheticShallowReport, /unknown \(shallow\)/);
   assert.match(syntheticShallowReport, /待核查共享改动/);
 
-  // 11. mark 非法参数退出 2；运行期错误（坏 SHA、未命中 resolve、冲突态账本）退出 1
+  // 11. mark 非法参数退出 2（含未知短横线选项 --dryrun）；运行期错误（坏 SHA、未命中 resolve、冲突态账本）退出 1
   const badArgIo = makeCaptureIo();
   assert.equal(
     runParityCli({
@@ -2523,6 +2599,17 @@ test('runParityCli 完整覆盖 diff / mark / check 的文本输出、--json 输
     2,
   );
   assert.match(badArgIo.errors.join('\n'), /参数错误/);
+
+  const badDashToIo = makeCaptureIo();
+  assert.equal(
+    runParityCli({
+      argv: ['mark', '--track', 'hooks', '--dir', 'a2c', '--to', '--dryrun'],
+      repoRoot: repoDir,
+      io: badDashToIo,
+    }),
+    2,
+  );
+  assert.match(badDashToIo.errors.join('\n'), /参数错误/);
 
   const badShaIo = makeCaptureIo();
   assert.equal(
@@ -2653,4 +2740,82 @@ test('runParityCli 完整覆盖 diff / mark / check 的文本输出、--json 输
   const noGitIo = makeCaptureIo();
   assert.equal(runParityCli({ argv: ['diff'], repoRoot: noGitDir, io: noGitIo }), 1);
   assert.match(noGitIo.errors.join('\n'), /执行失败/);
+
+  // 15. 符号链接直接运行 scripts/parity-sync.mjs（验证 isDirectEntry 兼容 symlink）
+  const symlinkDir = makeTempDir('parity-cli-symlink-');
+  t.after(() => fs.rmSync(symlinkDir, { recursive: true, force: true }));
+  const symlinkScript = path.join(symlinkDir, 'parity-sync-link.mjs');
+  let symlinkCreated = false;
+  try {
+    fs.symlinkSync(PARITY_CLI_SCRIPT, symlinkScript);
+    symlinkCreated = true;
+  } catch (err) {
+    if (err?.code !== 'EPERM' && err?.code !== 'EACCES') {
+      throw err;
+    }
+  }
+  if (symlinkCreated) {
+    const subSymlinkHelp = runParitySubprocess(repoDir, ['--help'], symlinkScript);
+    assert.equal(subSymlinkHelp.status, 0, `符号链接调用 --help 失败: ${subSymlinkHelp.stderr}`);
+    assert.match(subSymlinkHelp.stdout, /Usage:/);
+  }
+});
+
+test('runParityCli 在真实浅克隆仓库中覆盖水位线不可达退出 1 与更早 deferred 不可达退出 0 降级输出', (t) => {
+  const originDir = makeTempDir('parity-cli-shallow-origin-');
+  const shallowDir = makeTempDir('parity-cli-shallow-clone-');
+  t.after(() => fs.rmSync(originDir, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(shallowDir, { recursive: true, force: true }));
+  // 删除空目标目录，由 git clone 创建
+  fs.rmSync(shallowDir, { recursive: true, force: true });
+
+  const c1 = initMultiTrackGitRepo(originDir);
+  writeFileEnsure(path.join(originDir, 'ag', 'hooks', 'main.mjs'), 'export const a = 2;\n');
+  const c2 = gitCommitAll(originDir, 'feat(ag): 历史提交 c2');
+
+  // c3 将水位线指向 c2，并把更早的 c1 记入 deferred
+  const originLedger = makeMultiTrackLedger(c2);
+  originLedger.tracks[0].directions.antigravityToCodex.deferred = [
+    { sha: c1, note: '更早的历史暂缓项' },
+  ];
+  writeLedger(originDir, originLedger);
+  const c3 = gitCommitAll(originDir, 'chore: 写入浅克隆测试账本 c3');
+
+  // 使用 git clone --no-local --depth=1 构造真实浅克隆仓库（仅含 c3）
+  runGitChecked(path.dirname(shallowDir), ['clone', '--no-local', '--depth=1', originDir, shallowDir]);
+
+  // 场景 A：watermarkCommit (c2) 在浅克隆对象库中不可达 -> 退出码 1 且提示 git fetch --unshallow
+  const unreachableWmIo = makeCaptureIo();
+  assert.equal(
+    runParityCli({
+      argv: ['diff', '--track', 'hooks', '--dir', 'a2c'],
+      repoRoot: shallowDir,
+      io: unreachableWmIo,
+    }),
+    1,
+  );
+  assert.match(unreachableWmIo.errors.join('\n'), /git fetch --unshallow/);
+
+  // 场景 B：将水位线推进到浅克隆可达的 c3，并新增本地提交 c4，而更早 deferred (c1) 仍不可达 -> 退出码 0 且标注 [shallow-unavailable] 与 unknown (shallow)
+  const shallowLedger = makeMultiTrackLedger(c3);
+  shallowLedger.tracks[0].directions.antigravityToCodex.deferred = [
+    { sha: c1, note: '更早的历史暂缓项' },
+  ];
+  writeLedger(shallowDir, shallowLedger);
+  writeFileEnsure(path.join(shallowDir, 'ag', 'hooks', 'main.mjs'), 'export const a = 3;\n');
+  const c4 = gitCommitAll(shallowDir, 'feat(ag): 浅克隆上的新增量 c4');
+
+  const shallowDeferIo = makeCaptureIo();
+  assert.equal(
+    runParityCli({
+      argv: ['diff', '--track', 'hooks', '--dir', 'a2c'],
+      repoRoot: shallowDir,
+      io: shallowDeferIo,
+    }),
+    0,
+  );
+  const shallowDeferText = shallowDeferIo.logs.join('\n');
+  assert.match(shallowDeferText, /\[shallow-unavailable\]/);
+  assert.match(shallowDeferText, /unknown \(shallow\)/);
+  assert.ok(shallowDeferText.includes(c4.slice(0, 7)), '应同时列出浅克隆上的新待同步增量');
 });

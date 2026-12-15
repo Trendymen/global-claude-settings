@@ -32,6 +32,7 @@ const DIFF_BOOL_FLAGS = new Set([
 const DIFF_KNOWN_FLAGS = new Set([...DIFF_VALUE_FLAGS, ...DIFF_BOOL_FLAGS, '-p', '--help', '-h']);
 
 const MARK_VALUE_FLAGS = new Set(['--track', '--dir', '--to', '--defer', '--note', '--resolve']);
+const MARK_FREE_TEXT_FLAGS = new Set(['--note']);
 const MARK_BOOL_FLAGS = new Set(['--force-rewind', '--require-clean', '--dry-run', '--json']);
 const MARK_KNOWN_FLAGS = new Set([...MARK_VALUE_FLAGS, ...MARK_BOOL_FLAGS, '--help', '-h']);
 
@@ -83,8 +84,21 @@ function parseTrackList(rawTrack, singleOnly) {
   return [...new Set(cleaned)];
 }
 
-// 统一解析 --flag value 与 --flag=value 两种参数形式
-function parseOptionTokens(tokens, { valueFlags, boolFlags, knownFlags, aliases = {} }) {
+// 判断 token 是否命中当前子命令的已知选项（兼容 --flag=value 写法）
+function isKnownFlagToken(token, knownFlags) {
+  if (typeof token !== 'string' || !token.startsWith('-')) {
+    return false;
+  }
+  const eqIdx = token.indexOf('=');
+  const flagName = eqIdx === -1 ? token : token.slice(0, eqIdx);
+  return knownFlags.has(flagName);
+}
+
+// 统一解析 --flag value 与 --flag=value 两种参数形式，并按词法识别独立 --help/-h
+function parseOptionTokens(
+  tokens,
+  { valueFlags, freeTextValueFlags = new Set(), boolFlags, knownFlags, aliases = {} },
+) {
   const seen = new Set();
   const values = new Map();
   const booleans = new Set();
@@ -108,6 +122,16 @@ function parseOptionTokens(tokens, { valueFlags, boolFlags, knownFlags, aliases 
       }
     }
 
+    if (rawFlag === '--help' || rawFlag === '-h') {
+      if (hasInlineValue) {
+        throw new ParityUsageError(`开关参数 ${rawFlag} 不接受赋值写法`);
+      }
+      if (tokens.length !== 1) {
+        throw new ParityUsageError('--help / -h 不能与其他参数同时使用');
+      }
+      return { help: true, values, booleans };
+    }
+
     const canonical = Object.hasOwn(aliases, rawFlag) ? aliases[rawFlag] : rawFlag;
 
     if (boolFlags.has(canonical)) {
@@ -127,31 +151,42 @@ function parseOptionTokens(tokens, { valueFlags, boolFlags, knownFlags, aliases 
         throw new ParityUsageError(`参数重复指定: ${rawFlag}`);
       }
       seen.add(canonical);
+      const isFreeText = freeTextValueFlags.has(canonical);
       if (hasInlineValue) {
+        if (!isFreeText && inlineValue.trim().startsWith('-')) {
+          throw new ParityUsageError(`参数 ${rawFlag} 的取值不能以 - 开头: ${inlineValue}`);
+        }
         values.set(canonical, inlineValue);
         continue;
       }
-      if (i + 1 >= tokens.length || knownFlags.has(tokens[i + 1])) {
+      if (i + 1 >= tokens.length || isKnownFlagToken(tokens[i + 1], knownFlags)) {
         throw new ParityUsageError(`参数 ${rawFlag} 缺少取值`);
       }
+      const nextToken = tokens[i + 1];
+      if (!isFreeText && nextToken.trim().startsWith('-')) {
+        throw new ParityUsageError(`参数 ${rawFlag} 缺少取值或不能以 - 开头: ${nextToken}`);
+      }
       i += 1;
-      values.set(canonical, tokens[i]);
+      values.set(canonical, nextToken);
       continue;
     }
 
     throw new ParityUsageError(`未知参数: ${rawFlag}`);
   }
 
-  return { values, booleans };
+  return { help: false, values, booleans };
 }
 
 function parseDiffArgs(rest) {
-  const { values, booleans } = parseOptionTokens(rest, {
+  const { help, values, booleans } = parseOptionTokens(rest, {
     valueFlags: DIFF_VALUE_FLAGS,
     boolFlags: DIFF_BOOL_FLAGS,
     knownFlags: DIFF_KNOWN_FLAGS,
     aliases: { '-p': '--patch' },
   });
+  if (help) {
+    return { command: 'help', topic: 'diff' };
+  }
 
   const tracks = values.has('--track') ? parseTrackList(values.get('--track'), false) : ['all'];
   const dir = values.has('--dir') ? normalizeDirectionInput(values.get('--dir')) : 'all';
@@ -171,11 +206,15 @@ function parseDiffArgs(rest) {
 }
 
 function parseMarkArgs(rest) {
-  const { values, booleans } = parseOptionTokens(rest, {
+  const { help, values, booleans } = parseOptionTokens(rest, {
     valueFlags: MARK_VALUE_FLAGS,
+    freeTextValueFlags: MARK_FREE_TEXT_FLAGS,
     boolFlags: MARK_BOOL_FLAGS,
     knownFlags: MARK_KNOWN_FLAGS,
   });
+  if (help) {
+    return { command: 'help', topic: 'mark' };
+  }
 
   if (!values.has('--track')) {
     throw new ParityUsageError('mark 子命令必须提供 --track 参数');
@@ -274,11 +313,14 @@ function parseMarkArgs(rest) {
 }
 
 function parseCheckArgs(rest) {
-  const { booleans } = parseOptionTokens(rest, {
+  const { help, booleans } = parseOptionTokens(rest, {
     valueFlags: new Set(),
     boolFlags: CHECK_BOOL_FLAGS,
     knownFlags: CHECK_KNOWN_FLAGS,
   });
+  if (help) {
+    return { command: 'help', topic: 'check' };
+  }
 
   return {
     command: 'check',
@@ -327,13 +369,6 @@ export function parseParityCliArgs(argv) {
 
   if (!SUBCOMMANDS.has(first)) {
     throw new ParityUsageError(`未知子命令: ${first}（可选: diff, mark, check）`);
-  }
-
-  if (rest.includes('--help') || rest.includes('-h')) {
-    if (rest.length !== 1) {
-      throw new ParityUsageError('--help / -h 不能与其他参数同时使用');
-    }
-    return { command: 'help', topic: first };
   }
 
   if (first === 'diff') {
@@ -773,7 +808,10 @@ export function runParityCli({
 
     const result = applyParityMark(markOptions);
     if (typeof io?.log === 'function') {
-      io.log(parsed.json ? JSON.stringify(result, null, 2) : formatParityMarkReport(result));
+      const sanitizedResult = { ...result, ledgerPath: PARITY_LEDGER_FILENAME };
+      io.log(
+        parsed.json ? JSON.stringify(sanitizedResult, null, 2) : formatParityMarkReport(result),
+      );
     }
     return 0;
   } catch (err) {
@@ -793,10 +831,18 @@ export function runParityCli({
   }
 }
 
+function resolveRealOrAbsPath(targetPath) {
+  try {
+    return fs.realpathSync(targetPath);
+  } catch {
+    return path.resolve(targetPath);
+  }
+}
+
 function isDirectEntry(importMetaUrl, argv1 = process.argv[1]) {
   if (!argv1) return false;
-  const selfPath = path.resolve(fileURLToPath(importMetaUrl));
-  const entryPath = path.resolve(argv1);
+  const selfPath = resolveRealOrAbsPath(fileURLToPath(importMetaUrl));
+  const entryPath = resolveRealOrAbsPath(argv1);
   return process.platform === 'win32'
     ? selfPath.toLowerCase() === entryPath.toLowerCase()
     : selfPath === entryPath;
