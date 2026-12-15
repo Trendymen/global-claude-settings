@@ -4,7 +4,16 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 
+import {
+  formatParityCheckReport,
+  formatParityDiffReport,
+  formatParityMarkReport,
+  parseParityCliArgs,
+  printParityUsage,
+  runParityCli,
+} from '../scripts/parity-sync.mjs';
 import {
   DEFAULT_TRAILER_KEY,
   DIRECTION_KEYS,
@@ -1952,4 +1961,696 @@ test('applyParityMark 推进、--force-rewind 恢复坏水位线、多槽位原�
       }),
     (err) => err instanceof ParityRuntimeError && err.exitCode === 1 && /冲突/.test(err.message),
   );
+});
+
+const THIS_DIR = path.dirname(fileURLToPath(import.meta.url));
+const PARITY_REPO_ROOT = path.resolve(THIS_DIR, '..');
+const PARITY_CLI_SCRIPT = path.join(PARITY_REPO_ROOT, 'scripts', 'parity-sync.mjs');
+const PARITY_SRC_MODULE = path.join(PARITY_REPO_ROOT, 'src', 'parity-sync.mjs');
+
+function makeCaptureIo() {
+  const logs = [];
+  const errors = [];
+  return {
+    logs,
+    errors,
+    log: (...args) => logs.push(args.join(' ')),
+    error: (...args) => errors.push(args.join(' ')),
+  };
+}
+
+function runParitySubprocess(cwd, args, scriptPath = PARITY_CLI_SCRIPT) {
+  return spawnSync(process.execPath, [scriptPath, ...args], {
+    cwd,
+    encoding: 'utf8',
+    windowsHide: true,
+    env: cleanGitEnv(process.env),
+  });
+}
+
+test('parseParityCliArgs 覆盖全部子命令、别名、--all 展开边界与非法/互斥参数抛 ParityUsageError', () => {
+  // 1. 帮助命令与子命令帮助
+  assert.deepEqual(parseParityCliArgs(['--help']), { command: 'help', topic: null });
+  assert.deepEqual(parseParityCliArgs(['-h']), { command: 'help', topic: null });
+  assert.deepEqual(parseParityCliArgs(['help']), { command: 'help', topic: null });
+  assert.deepEqual(parseParityCliArgs(['help', 'diff']), { command: 'help', topic: 'diff' });
+  assert.deepEqual(parseParityCliArgs(['diff', '--help']), { command: 'help', topic: 'diff' });
+  assert.deepEqual(parseParityCliArgs(['mark', '-h']), { command: 'help', topic: 'mark' });
+  assert.deepEqual(parseParityCliArgs(['check', '--help']), { command: 'help', topic: 'check' });
+
+  // 2. diff 默认值、别名与 --all 展开边界
+  assert.deepEqual(parseParityCliArgs(['diff']), {
+    command: 'diff',
+    tracks: ['all'],
+    dir: 'all',
+    patch: false,
+    showBoth: false,
+    showEcho: false,
+    showPlatformOnly: false,
+    includeTests: false,
+    json: false,
+  });
+
+  const diffAll = parseParityCliArgs(['diff', '--all']);
+  assert.deepEqual(diffAll, {
+    command: 'diff',
+    tracks: ['all'],
+    dir: 'all',
+    patch: false,
+    showBoth: true,
+    showEcho: true,
+    showPlatformOnly: true,
+    includeTests: false,
+    json: false,
+  });
+
+  const diffShortPatch = parseParityCliArgs([
+    'diff',
+    '--track',
+    'rules,hooks',
+    '--dir',
+    'a2c',
+    '-p',
+    '--show-both',
+    '--include-tests',
+    '--json',
+  ]);
+  assert.deepEqual(diffShortPatch, {
+    command: 'diff',
+    tracks: ['rules', 'hooks'],
+    dir: 'antigravityToCodex',
+    patch: true,
+    showBoth: true,
+    showEcho: false,
+    showPlatformOnly: false,
+    includeTests: true,
+    json: true,
+  });
+
+  const diffEqStyle = parseParityCliArgs([
+    'diff',
+    '--track=hooks',
+    '--dir=codexToAntigravity',
+    '--patch',
+    '--show-echo',
+    '--show-platform-only',
+  ]);
+  assert.deepEqual(diffEqStyle, {
+    command: 'diff',
+    tracks: ['hooks'],
+    dir: 'codexToAntigravity',
+    patch: true,
+    showBoth: false,
+    showEcho: true,
+    showPlatformOnly: true,
+    includeTests: false,
+    json: false,
+  });
+
+  // 3. mark 全部合法动作
+  assert.deepEqual(parseParityCliArgs(['mark', '--track', 'all', '--dir', 'both']), {
+    command: 'mark',
+    action: 'advance',
+    tracks: ['all'],
+    dir: 'both',
+    to: 'HEAD',
+    forceRewind: false,
+    requireClean: false,
+    dryRun: false,
+    json: false,
+  });
+
+  assert.deepEqual(
+    parseParityCliArgs([
+      'mark',
+      '--track=rules,hooks',
+      '--dir=shared',
+      '--to=HEAD~1',
+      '--force-rewind',
+      '--require-clean',
+      '--dry-run',
+      '--json',
+    ]),
+    {
+      command: 'mark',
+      action: 'advance',
+      tracks: ['rules', 'hooks'],
+      dir: 'sharedWatch',
+      to: 'HEAD~1',
+      forceRewind: true,
+      requireClean: true,
+      dryRun: true,
+      json: true,
+    },
+  );
+
+  assert.deepEqual(
+    parseParityCliArgs([
+      'mark',
+      '--track',
+      'hooks',
+      '--dir',
+      'c2a',
+      '--defer',
+      'HEAD',
+      '--note',
+      '  等待能力对齐后再合入  ',
+      '--dry-run',
+    ]),
+    {
+      command: 'mark',
+      action: 'defer',
+      tracks: ['hooks'],
+      dir: 'codexToAntigravity',
+      defer: 'HEAD',
+      note: '等待能力对齐后再合入',
+      forceRewind: false,
+      requireClean: false,
+      dryRun: true,
+      json: false,
+    },
+  );
+
+  assert.deepEqual(
+    parseParityCliArgs([
+      'mark',
+      '--track',
+      'hooks',
+      '--dir',
+      'a2c',
+      '--resolve',
+      'ABCDEF1',
+      '--json',
+    ]),
+    {
+      command: 'mark',
+      action: 'resolve',
+      tracks: ['hooks'],
+      dir: 'antigravityToCodex',
+      resolve: 'abcdef1',
+      forceRewind: false,
+      requireClean: false,
+      dryRun: false,
+      json: true,
+    },
+  );
+
+  // 4. check 子命令
+  assert.deepEqual(parseParityCliArgs(['check']), { command: 'check', json: false });
+  assert.deepEqual(parseParityCliArgs(['check', '--json']), { command: 'check', json: true });
+
+  // 5. 全部非法与互斥组合必须抛 ParityUsageError (exitCode === 2)
+  const invalidArgvCases = [
+    [],
+    ['unknown-cmd'],
+    ['--help', '--json'],
+    ['help', 'unknown'],
+    ['diff', '--help', '--json'],
+    ['mark', '--help', '--track', 'hooks'],
+    ['check', '--help', '--json'],
+    // diff 非法与重复
+    ['diff', '--unknown'],
+    ['diff', 'extra-pos'],
+    ['diff', '-p', '--patch'],
+    ['diff', '--json', '--json'],
+    ['diff', '--track', 'hooks', '--track', 'rules'],
+    ['diff', '--track'],
+    ['diff', '--track', ''],
+    ['diff', '--track', 'hooks,,rules'],
+    ['diff', '--track', 'all,hooks'],
+    ['diff', '--dir', 'invalid-dir'],
+    ['diff', '--json=true'],
+    // mark 缺必填
+    ['mark'],
+    ['mark', '--track', 'hooks'],
+    ['mark', '--dir', 'a2c'],
+    // mark 动作互斥
+    ['mark', '--track', 'hooks', '--dir', 'a2c', '--to', 'HEAD', '--defer', 'HEAD', '--note', 'x'],
+    ['mark', '--track', 'hooks', '--dir', 'a2c', '--to', 'HEAD', '--resolve', 'abcdef1'],
+    ['mark', '--track', 'hooks', '--dir', 'a2c', '--defer', 'HEAD', '--note', 'x', '--resolve', 'abcdef1'],
+    // mark --note 约束
+    ['mark', '--track', 'hooks', '--dir', 'a2c', '--note', '无 defer 的备注'],
+    ['mark', '--track', 'hooks', '--dir', 'a2c', '--to', 'HEAD', '--note', '无 defer 的备注'],
+    ['mark', '--track', 'hooks', '--dir', 'a2c', '--resolve', 'abcdef1', '--note', '无 defer 的备注'],
+    ['mark', '--track', 'hooks', '--dir', 'a2c', '--defer', 'HEAD'],
+    ['mark', '--track', 'hooks', '--dir', 'a2c', '--defer', 'HEAD', '--note', '   '],
+    ['mark', '--track', 'hooks', '--dir', 'a2c', '--defer', 'HEAD', '--note='],
+    // mark --force-rewind / --require-clean 与 defer / resolve 互斥
+    ['mark', '--track', 'hooks', '--dir', 'a2c', '--defer', 'HEAD', '--note', '原因', '--force-rewind'],
+    ['mark', '--track', 'hooks', '--dir', 'a2c', '--defer', 'HEAD', '--note', '原因', '--require-clean'],
+    ['mark', '--track', 'hooks', '--dir', 'a2c', '--resolve', 'abcdef1', '--force-rewind'],
+    ['mark', '--track', 'hooks', '--dir', 'a2c', '--resolve', 'abcdef1', '--require-clean'],
+    // mark defer / resolve 禁止多轨、all、both
+    ['mark', '--track', 'all', '--dir', 'a2c', '--defer', 'HEAD', '--note', '原因'],
+    ['mark', '--track', 'rules,hooks', '--dir', 'a2c', '--defer', 'HEAD', '--note', '原因'],
+    ['mark', '--track', 'hooks,hooks', '--dir', 'a2c', '--defer', 'HEAD', '--note', '原因'],
+    ['mark', '--track', 'hooks', '--dir', 'both', '--defer', 'HEAD', '--note', '原因'],
+    ['mark', '--track', 'hooks', '--dir', 'all', '--defer', 'HEAD', '--note', '原因'],
+    ['mark', '--track', 'all', '--dir', 'a2c', '--resolve', 'abcdef1'],
+    ['mark', '--track', 'rules,hooks', '--dir', 'a2c', '--resolve', 'abcdef1'],
+    ['mark', '--track', 'hooks', '--dir', 'both', '--resolve', 'abcdef1'],
+    ['mark', '--track', 'hooks', '--dir', 'all', '--resolve', 'abcdef1'],
+    // mark --resolve 非法 SHA 前缀
+    ['mark', '--track', 'hooks', '--dir', 'a2c', '--resolve', 'abcdef'],
+    ['mark', '--track', 'hooks', '--dir', 'a2c', '--resolve', '123456g'],
+    ['mark', '--track', 'hooks', '--dir', 'a2c', '--resolve', 'a'.repeat(41)],
+    // mark 重复与未知 flag
+    ['mark', '--track', 'hooks', '--track=rules', '--dir', 'a2c'],
+    ['mark', '--track', 'hooks', '--dir', 'a2c', '--dry-run', '--dry-run'],
+    ['mark', '--track', 'hooks', '--dir', 'a2c', '--unknown'],
+    ['mark', '--track', 'hooks', '--dir', 'a2c', '--to'],
+    ['mark', '--track', 'hooks', '--dir', 'a2c', '--to', ''],
+    ['mark', '--track', 'hooks', '--dir', 'a2c', '--defer', ''],
+    // check 非法与重复
+    ['check', '--strict'],
+    ['check', '--json', '--json'],
+    ['check', 'extra'],
+  ];
+
+  for (const argv of invalidArgvCases) {
+    assert.throws(
+      () => parseParityCliArgs(argv),
+      (err) => err instanceof ParityUsageError && err.exitCode === 2,
+      `预期抛 ParityUsageError: ${JSON.stringify(argv)}`,
+    );
+  }
+});
+
+test('runParityCli 完整覆盖 diff / mark / check 的文本输出、--json 输出与 0/1/2 退出码及子进程冒烟', (t) => {
+  const repoDir = makeTempDir('parity-cli-e2e-');
+  t.after(() => fs.rmSync(repoDir, { recursive: true, force: true }));
+
+  const baseSha = initMultiTrackGitRepo(repoDir);
+  const baseLedger = makeMultiTrackLedger(baseSha);
+  writeLedger(repoDir, baseLedger);
+  const ledgerInitSha = gitCommitAll(repoDir, 'chore: 写入多轨同步基线账本');
+
+  // 将所有水位线推到 ledgerInitSha 作为干净起点
+  const startLedger = makeMultiTrackLedger(ledgerInitSha);
+  writeLedger(repoDir, startLedger);
+  gitCommitAll(repoDir, 'chore: 对齐初始水位线');
+
+  // 1. 构造丰富的提交历史以覆盖 diff 所有分类
+  // 1a. hooks a2c 待同步提交（混合普通文件 + platform-only 文件）
+  writeFileEnsure(path.join(repoDir, 'ag', 'hooks', 'main.mjs'), 'export const a = 2;\n');
+  writeFileEnsure(path.join(repoDir, 'ag', 'hooks', 'ag-only.mjs'), 'export const agOnly = 2;\n');
+  const pendingHookSha = gitCommitAll(repoDir, 'feat(ag): 更新主钩子与单端辅助');
+
+  // 1b. hooks a2c 纯单端特化提交
+  writeFileEnsure(path.join(repoDir, 'ag', 'hooks', 'ag-only.mjs'), 'export const agOnly = 3;\n');
+  const platformOnlySha = gitCommitAll(repoDir, 'chore(ag): 仅调整单端特化逻辑');
+
+  // 1c. hooks 同轨双端同改提交
+  writeFileEnsure(path.join(repoDir, 'ag', 'hooks', 'main.mjs'), 'export const a = 3;\n');
+  writeFileEnsure(path.join(repoDir, 'codex', 'hooks', 'main.mjs'), 'export const b = 2;\n');
+  const bothSidesSha = gitCommitAll(repoDir, 'feat: 双端同步更新主钩子');
+
+  // 1d. hooks c2a 回声提交（回应 pendingHookSha）
+  writeFileEnsure(path.join(repoDir, 'codex', 'hooks', 'main.mjs'), 'export const b = 3;\n');
+  const echoCodexSha = gitCommitAll(
+    repoDir,
+    `feat(codex): 对齐主钩子改动\n\nSync-From: antigravity@${pendingHookSha.slice(0, 7)} (hooks)`,
+  );
+
+  // 1e. hooks 仅测试文件提交（默认过滤，--include-tests 可见）
+  writeFileEnsure(path.join(repoDir, 'ag', 'hooks', 'extra.test.mjs'), 'export const t = 1;\n');
+  const testOnlySha = gitCommitAll(repoDir, 'test(ag): 补充钩子单测');
+
+  // 2. printParityUsage 与 --help
+  const helpIo = makeCaptureIo();
+  assert.equal(runParityCli({ argv: ['--help'], repoRoot: repoDir, io: helpIo }), 0);
+  const helpText = helpIo.logs.join('\n');
+  assert.match(helpText, /parity-sync\.mjs/);
+  assert.match(helpText, /\bdiff\b/);
+  assert.match(helpText, /\bmark\b/);
+  assert.match(helpText, /\bcheck\b/);
+
+  const usageIo = makeCaptureIo();
+  printParityUsage(usageIo);
+  assert.match(usageIo.logs.join('\n'), /--show-both/);
+
+  // 3. diff：默认折叠展示、建议 Sync-From、混合 [platform-only] 标注，且退出码仍为 0
+  const diffIo = makeCaptureIo();
+  assert.equal(
+    runParityCli({ argv: ['diff', '--track', 'hooks', '--dir', 'both'], repoRoot: repoDir, io: diffIo }),
+    0,
+  );
+  const diffText = diffIo.logs.join('\n');
+  assert.match(
+    diffText,
+    new RegExp(`Sync-From: antigravity@${pendingHookSha.slice(0, 7)} \\(hooks\\)`),
+    '默认 diff 应输出建议的 Sync-From 行',
+  );
+  assert.match(diffText, /\[platform-only\]/, '混合提交的单端特化文件应标注 [platform-only]');
+  assert.match(diffText, /--show-both/, '默认折叠 bothSides 应提示 --show-both');
+  assert.match(diffText, /--show-echo/, '默认折叠 echoSuppressed 应提示 --show-echo');
+  assert.match(diffText, /--show-platform-only/, '默认折叠 platformOnly 应提示 --show-platform-only');
+  assert.match(diffText, /--all/, '折叠提示应提及 --all');
+  // c2a 方向 pending === 0 且存在 bothSides + echoSuppressed，应输出顺推水位线提示
+  assert.match(
+    diffText,
+    /npm run parity:mark -- --track hooks --dir c2a --to HEAD/,
+    'pending === 0 且存在折叠项时应提示顺推水位线命令',
+  );
+  // 未传 --include-tests 时不应出现纯测试提交（注意 testOnlySha 恰为 HEAD，故断言提交标题与文件名）
+  assert.ok(!diffText.includes('补充钩子单测'), '默认 diff 应过滤纯测试文件提交');
+  assert.ok(!diffText.includes('extra.test.mjs'), '默认 diff 不应展示被过滤的测试文件路径');
+  // 未展开折叠项时不应展开单端特化提交标题
+  assert.ok(!diffText.includes('仅调整单端特化逻辑'), '默认应折叠 platformOnly 提交详情');
+
+  // 4. diff --all 展开 3 类折叠提交，但仍不包含测试文件与 patch
+  const diffAllIo = makeCaptureIo();
+  assert.equal(
+    runParityCli({
+      argv: ['diff', '--track', 'hooks', '--dir', 'both', '--all'],
+      repoRoot: repoDir,
+      io: diffAllIo,
+    }),
+    0,
+  );
+  const diffAllText = diffAllIo.logs.join('\n');
+  assert.ok(diffAllText.includes(bothSidesSha.slice(0, 7)), '--all 应展开 bothSides');
+  assert.ok(diffAllText.includes(echoCodexSha.slice(0, 7)), '--all 应展开 echoSuppressed');
+  assert.ok(diffAllText.includes(platformOnlySha.slice(0, 7)), '--all 应展开 platformOnly');
+  assert.ok(!diffAllText.includes('补充钩子单测'), '--all 不应隐式开启 --include-tests');
+  assert.ok(!diffAllText.includes('extra.test.mjs'), '--all 不应包含被过滤的测试文件');
+  assert.ok(!diffAllText.includes('diff --git'), '--all 不应隐式开启 --patch');
+
+  // 5. diff -p 与 --include-tests
+  const diffPatchIo = makeCaptureIo();
+  assert.equal(
+    runParityCli({
+      argv: ['diff', '--track', 'hooks', '--dir', 'a2c', '-p', '--include-tests'],
+      repoRoot: repoDir,
+      io: diffPatchIo,
+    }),
+    0,
+  );
+  const diffPatchText = diffPatchIo.logs.join('\n');
+  assert.ok(diffPatchText.includes('补充钩子单测'), '--include-tests 应包含测试提交');
+  assert.ok(diffPatchText.includes('extra.test.mjs'), '--include-tests 应包含测试文件路径');
+  assert.match(diffPatchText, /diff --git/, '-p 应输出补丁内容');
+
+  // 6. diff --json 可无损解析
+  const diffJsonIo = makeCaptureIo();
+  assert.equal(
+    runParityCli({
+      argv: ['diff', '--track', 'hooks', '--dir', 'a2c', '--json'],
+      repoRoot: repoDir,
+      io: diffJsonIo,
+    }),
+    0,
+  );
+  const parsedDiffJson = JSON.parse(diffJsonIo.logs.join('\n'));
+  assert.equal(parsedDiffJson.ok, true);
+  assert.equal(parsedDiffJson.entries.length, 1);
+  assert.equal(parsedDiffJson.entries[0].pending[0].sha, pendingHookSha);
+
+  // formatParityDiffReport 直接调用也应正常工作
+  const directFormatted = formatParityDiffReport(parsedDiffJson, { showPlatformOnly: true });
+  assert.ok(directFormatted.includes(platformOnlySha.slice(0, 7)));
+
+  // 7. 非对称轨道筛选：--track all --dir a2c 自动跳过无 a2c 轨；显式指定无 a2c 轨退出 2
+  const asymOkIo = makeCaptureIo();
+  assert.equal(runParityCli({ argv: ['diff', '--dir', 'a2c', '--json'], repoRoot: repoDir, io: asymOkIo }), 0);
+  const asymParsed = JSON.parse(asymOkIo.logs.join('\n'));
+  assert.deepEqual(
+    asymParsed.entries.map((e) => e.trackId),
+    ['hooks', 'rules'],
+  );
+
+  const asymErrIo = makeCaptureIo();
+  assert.equal(
+    runParityCli({ argv: ['diff', '--track', 'templates-skills', '--dir', 'a2c'], repoRoot: repoDir, io: asymErrIo }),
+    2,
+  );
+  assert.match(asymErrIo.errors.join('\n'), /可用方向/);
+
+  // 8. mark --dry-run 退出 0 且不改盘
+  const ledgerPath = path.join(repoDir, PARITY_LEDGER_FILENAME);
+  const beforeDryRun = fs.readFileSync(ledgerPath, 'utf8');
+  const dryRunIo = makeCaptureIo();
+  assert.equal(
+    runParityCli({
+      argv: ['mark', '--track', 'hooks', '--dir', 'a2c', '--dry-run'],
+      repoRoot: repoDir,
+      io: dryRunIo,
+    }),
+    0,
+  );
+  assert.equal(fs.readFileSync(ledgerPath, 'utf8'), beforeDryRun, '--dry-run 不应写入磁盘');
+  assert.match(dryRunIo.logs.join('\n'), /dry-run|预演/);
+
+  // 9. mark --defer 与 diff 暂缓项展示、再 mark --resolve 核销
+  const deferIo = makeCaptureIo();
+  assert.equal(
+    runParityCli({
+      argv: [
+        'mark',
+        '--track',
+        'hooks',
+        '--dir',
+        'a2c',
+        '--defer',
+        pendingHookSha.slice(0, 7),
+        '--note',
+        '待双端统一改造后再跟进',
+      ],
+      repoRoot: repoDir,
+      io: deferIo,
+    }),
+    0,
+  );
+  assert.match(deferIo.logs.join('\n'), /暂缓/);
+
+  const diffWithDeferIo = makeCaptureIo();
+  assert.equal(
+    runParityCli({ argv: ['diff', '--track', 'hooks', '--dir', 'a2c'], repoRoot: repoDir, io: diffWithDeferIo }),
+    0,
+  );
+  const diffWithDeferText = diffWithDeferIo.logs.join('\n');
+  assert.match(diffWithDeferText, /\[deferred\]/, 'pending 中的已暂缓提交应标注 [deferred]');
+  assert.match(diffWithDeferText, /after-watermark/, '暂缓区块应展示相对位置');
+  assert.match(diffWithDeferText, /待双端统一改造后再跟进/);
+
+  const resolveIo = makeCaptureIo();
+  assert.equal(
+    runParityCli({
+      argv: ['mark', '--track', 'hooks', '--dir', 'a2c', '--resolve', pendingHookSha.slice(0, 7), '--json'],
+      repoRoot: repoDir,
+      io: resolveIo,
+    }),
+    0,
+  );
+  const resolveJson = JSON.parse(resolveIo.logs.join('\n'));
+  assert.equal(resolveJson.ok, true);
+  assert.equal(resolveJson.action, 'resolve');
+  assert.equal(resolveJson.changed, true);
+  assert.match(formatParityMarkReport(resolveJson), /核销/);
+
+  // 10. mark 正常推进到 HEAD 退出 0，再次推进幂等无变更退出 0
+  const advIo = makeCaptureIo();
+  assert.equal(
+    runParityCli({ argv: ['mark', '--track', 'all', '--dir', 'all'], repoRoot: repoDir, io: advIo }),
+    0,
+  );
+  assert.match(advIo.logs.join('\n'), /水位线/);
+
+  const advIdemIo = makeCaptureIo();
+  assert.equal(
+    runParityCli({ argv: ['mark', '--track', 'hooks', '--dir', 'a2c'], repoRoot: repoDir, io: advIdemIo }),
+    0,
+  );
+  assert.match(advIdemIo.logs.join('\n'), /无变化|无实际变更/);
+
+  // 10b. formatParityDiffReport 浅克隆 [shallow-unavailable] 与 sharedWatch 展示验证
+  const syntheticShallowReport = formatParityDiffReport({
+    ok: true,
+    repoId: 'synthetic-repo',
+    trailerKey: DEFAULT_TRAILER_KEY,
+    headSha: VALID_SHA_B,
+    isShallow: true,
+    entries: [
+      {
+        trackId: 'templates-skills',
+        description: '共享观察轨道',
+        direction: 'sharedWatch',
+        sourceSide: 'shared',
+        targetSide: 'both',
+        watermarkCommit: VALID_SHA_A,
+        watermarkShortSha: VALID_SHA_A.slice(0, 7),
+        pending: [
+          {
+            sha: VALID_SHA_B,
+            shortSha: VALID_SHA_B.slice(0, 7),
+            parents: [VALID_SHA_A],
+            isMerge: false,
+            authorDate: '2026-12-15T10:00:00+08:00',
+            subject: 'feat: 调整共享技能文档',
+            files: [{ path: 'payload/skills/alpha/SKILL.md', added: 3, deleted: 1, binary: false, platformOnly: false }],
+            deferred: false,
+          },
+        ],
+        bothSides: [],
+        echoSuppressed: [],
+        platformOnly: [],
+        deferred: [
+          {
+            sha: VALID_SHA_A,
+            shortSha: VALID_SHA_A.slice(0, 7),
+            note: '更早的历史提交',
+            subject: null,
+            relativePosition: 'unknown (shallow)',
+            shallowUnavailable: true,
+          },
+        ],
+        warnings: ['浅克隆缺少历史对象'],
+      },
+    ],
+  });
+  assert.match(syntheticShallowReport, /\[shallow-unavailable\]/);
+  assert.match(syntheticShallowReport, /unknown \(shallow\)/);
+  assert.match(syntheticShallowReport, /待核查共享改动/);
+
+  // 11. mark 非法参数退出 2；运行期错误（坏 SHA、未命中 resolve、冲突态账本）退出 1
+  const badArgIo = makeCaptureIo();
+  assert.equal(
+    runParityCli({
+      argv: ['mark', '--track', 'hooks', '--dir', 'a2c', '--defer', 'HEAD'],
+      repoRoot: repoDir,
+      io: badArgIo,
+    }),
+    2,
+  );
+  assert.match(badArgIo.errors.join('\n'), /参数错误/);
+
+  const badShaIo = makeCaptureIo();
+  assert.equal(
+    runParityCli({
+      argv: ['mark', '--track', 'hooks', '--dir', 'a2c', '--to', 'deadbeefdeadbeefdeadbeefdeadbeefdeadbeef'],
+      repoRoot: repoDir,
+      io: badShaIo,
+    }),
+    1,
+  );
+  assert.match(badShaIo.errors.join('\n'), /执行失败/);
+
+  const missingResolveIo = makeCaptureIo();
+  assert.equal(
+    runParityCli({
+      argv: ['mark', '--track', 'hooks', '--dir', 'a2c', '--resolve', '1234567'],
+      repoRoot: repoDir,
+      io: missingResolveIo,
+    }),
+    1,
+  );
+
+  // 冲突态账本经 runParityCli 执行 mark 必须退出 1
+  const cliConflictRepo = makeTempDir('parity-cli-conflict-');
+  t.after(() => fs.rmSync(cliConflictRepo, { recursive: true, force: true }));
+  const cliConflictBase = initGitRepo(cliConflictRepo);
+  const cliConflictLedger = makeBaseLedger();
+  cliConflictLedger.tracks[0].directions.antigravityToCodex.watermarkCommit = cliConflictBase;
+  cliConflictLedger.tracks[0].directions.codexToAntigravity.watermarkCommit = cliConflictBase;
+  writeLedger(cliConflictRepo, cliConflictLedger);
+  gitCommitAll(cliConflictRepo, 'chore: CLI 冲突基线');
+
+  runGitChecked(cliConflictRepo, ['checkout', '-b', 'cli-conflict-side']);
+  const cliSideLedger = structuredClone(cliConflictLedger);
+  cliSideLedger.tracks[0].description = '分支 A 修改';
+  writeLedger(cliConflictRepo, cliSideLedger);
+  gitCommitAll(cliConflictRepo, 'chore: 分支 A 改账本');
+
+  runGitChecked(cliConflictRepo, ['checkout', '-']);
+  const cliMainLedger = structuredClone(cliConflictLedger);
+  cliMainLedger.tracks[0].description = '主分支修改';
+  writeLedger(cliConflictRepo, cliMainLedger);
+  gitCommitAll(cliConflictRepo, 'chore: 主分支改账本');
+
+  const cliMergeRes = defaultRunGit([
+    '-C',
+    cliConflictRepo,
+    '-c',
+    'user.name=Parity Test',
+    '-c',
+    'user.email=parity-test@example.com',
+    '-c',
+    'commit.gpgsign=false',
+    'merge',
+    'cli-conflict-side',
+  ]);
+  assert.notEqual(cliMergeRes.status, 0);
+  const conflictCliIo = makeCaptureIo();
+  assert.equal(
+    runParityCli({
+      argv: ['mark', '--track', 'hooks', '--dir', 'a2c'],
+      repoRoot: cliConflictRepo,
+      io: conflictCliIo,
+    }),
+    1,
+  );
+  assert.match(conflictCliIo.errors.join('\n'), /冲突/);
+
+  // 12. check：健康账本退出 0，损坏账本退出 1
+  const checkOkIo = makeCaptureIo();
+  assert.equal(runParityCli({ argv: ['check'], repoRoot: repoDir, io: checkOkIo }), 0);
+  assert.match(checkOkIo.logs.join('\n'), /PASS/);
+
+  const checkOkJsonIo = makeCaptureIo();
+  assert.equal(runParityCli({ argv: ['check', '--json'], repoRoot: repoDir, io: checkOkJsonIo }), 0);
+  const checkOkJson = JSON.parse(checkOkJsonIo.logs.join('\n'));
+  assert.equal(checkOkJson.ok, true);
+  assert.match(formatParityCheckReport(checkOkJson), /PASS/);
+
+  // 13. 子进程冒烟测试：通过 spawnSync(process.execPath, ...) 验证真实 CLI 进程行为与退出码
+  const subHelp = runParitySubprocess(repoDir, ['--help']);
+  assert.equal(subHelp.status, 0, `子进程 --help 失败: ${subHelp.stderr}`);
+  assert.match(subHelp.stdout, /Usage:/);
+
+  const subCheckOk = runParitySubprocess(repoDir, ['check', '--json']);
+  assert.equal(subCheckOk.status, 0, `子进程 check 失败: ${subCheckOk.stderr}`);
+  assert.equal(JSON.parse(subCheckOk.stdout).ok, true);
+
+  const subDiffJson = runParitySubprocess(repoDir, ['diff', '--json']);
+  assert.equal(subDiffJson.status, 0, `子进程 diff --json 失败: ${subDiffJson.stderr}`);
+  assert.equal(JSON.parse(subDiffJson.stdout).ok, true);
+
+  const subUsageErr = runParitySubprocess(repoDir, ['mark', '--track', 'all', '--dir', 'a2c', '--defer', 'HEAD', '--note', 'x']);
+  assert.equal(subUsageErr.status, 2);
+  assert.match(subUsageErr.stderr, /参数错误/);
+
+  const subRuntimeErr = runParitySubprocess(repoDir, ['mark', '--track', 'hooks', '--dir', 'a2c', '--to', 'nonexistent-ref']);
+  assert.equal(subRuntimeErr.status, 1);
+  assert.match(subRuntimeErr.stderr, /执行失败/);
+
+  // 14. 相对路径 scripts/parity-sync.mjs 子进程调用 + 损坏账本退出 1 验证
+  const relRepo = makeTempDir('parity-cli-rel-');
+  t.after(() => fs.rmSync(relRepo, { recursive: true, force: true }));
+  const relBaseSha = initMultiTrackGitRepo(relRepo);
+  writeLedger(relRepo, makeMultiTrackLedger(relBaseSha));
+  writeFileEnsure(path.join(relRepo, 'src', 'parity-sync.mjs'), fs.readFileSync(PARITY_SRC_MODULE, 'utf8'));
+  writeFileEnsure(path.join(relRepo, 'scripts', 'parity-sync.mjs'), fs.readFileSync(PARITY_CLI_SCRIPT, 'utf8'));
+
+  const relCheckOk = runParitySubprocess(relRepo, ['check'], 'scripts/parity-sync.mjs');
+  assert.equal(relCheckOk.status, 0, `相对路径调用 scripts/parity-sync.mjs 失败: ${relCheckOk.stderr}`);
+  assert.match(relCheckOk.stdout, /PASS/);
+
+  // 破坏账本后 check 退出 1（文本与 --json 均验证）
+  fs.writeFileSync(path.join(relRepo, PARITY_LEDGER_FILENAME), '{ broken json', 'utf8');
+  const brokenCheckIo = makeCaptureIo();
+  assert.equal(runParityCli({ argv: ['check'], repoRoot: relRepo, io: brokenCheckIo }), 1);
+  assert.match(brokenCheckIo.logs.join('\n'), /FAIL/);
+
+  const relCheckBroken = runParitySubprocess(relRepo, ['check', '--json'], 'scripts/parity-sync.mjs');
+  assert.equal(relCheckBroken.status, 1);
+  assert.equal(JSON.parse(relCheckBroken.stdout).ok, false);
+
+  // 非 Git 目录执行 diff 返回退出码 1
+  const noGitDir = makeTempDir('parity-cli-nogit-');
+  t.after(() => fs.rmSync(noGitDir, { recursive: true, force: true }));
+  populateBaseFiles(noGitDir);
+  writeLedger(noGitDir, makeBaseLedger());
+  const noGitIo = makeCaptureIo();
+  assert.equal(runParityCli({ argv: ['diff'], repoRoot: noGitDir, io: noGitIo }), 1);
+  assert.match(noGitIo.errors.join('\n'), /执行失败/);
 });
