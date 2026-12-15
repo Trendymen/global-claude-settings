@@ -2819,3 +2819,27 @@ test('runParityCli 在真实浅克隆仓库中覆盖水位线不可达退出 1 �
   assert.match(shallowDeferText, /unknown \(shallow\)/);
   assert.ok(shallowDeferText.includes(c4.slice(0, 7)), '应同时列出浅克隆上的新待同步增量');
 });
+
+test('真实 global-claude-settings 仓库通过 auditParityLedger 且 collectParityDiff 覆盖全部 3 轨 6 个方向槽', () => {
+  const auditRes = auditParityLedger({ repoRoot: PARITY_REPO_ROOT });
+  assert.equal(auditRes.ok, true, JSON.stringify(auditRes.errors, null, 2));
+  assert.deepEqual(auditRes.errors, []);
+  assert.deepEqual(auditRes.warnings, []);
+  assert.equal(auditRes.summary.tracks, 3);
+  assert.equal(auditRes.summary.directions, 6);
+
+  const diffRes = collectParityDiff({ repoRoot: PARITY_REPO_ROOT });
+  assert.equal(diffRes.ok, true);
+  assert.equal(diffRes.repoId, 'global-claude-settings');
+  assert.deepEqual(
+    diffRes.entries.map((entry) => `${entry.trackId}:${entry.direction}`),
+    [
+      'rules-agents:antigravityToCodex',
+      'rules-agents:codexToAntigravity',
+      'hooks:antigravityToCodex',
+      'hooks:codexToAntigravity',
+      'config-mcp:antigravityToCodex',
+      'config-mcp:codexToAntigravity',
+    ],
+  );
+});

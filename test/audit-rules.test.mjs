@@ -33,6 +33,7 @@ function makeRepoFixture() {
   for (const dir of ['shared', 'codex', 'antigravity']) {
     fs.cpSync(path.join(REPO_ROOT, dir), path.join(tmpRoot, dir), { recursive: true });
   }
+  fs.cpSync(path.join(REPO_ROOT, 'parity-sync.json'), path.join(tmpRoot, 'parity-sync.json'));
   return tmpRoot;
 }
 
@@ -65,6 +66,9 @@ test('auditRepositoryRules 在真实仓库上 0 error 通过并输出结构化�
   assert.ok(parityInfo, '应输出单端独占 Hook 信息');
   assert.match(parityInfo.message, /仅 Antigravity: \[enforce-chinese-ui\.mjs\]/);
   assert.match(parityInfo.message, /仅 Codex: \[subagent-review-tracker\.mjs\]/);
+
+  const ledgerInfo = report.findings.find((f) => f.severity === 'info' && f.ruleId === 'parity-ledger-info');
+  assert.ok(ledgerInfo, '应输出双端同步账本通过信息');
 
   // 确认 Antigravity 常驻合计纳入 GEMINI.md、agents-rules 与两个插件 always_on 规则，不含 codex/AGENTS.md
   const agAlwaysOnFiles = report.metrics.ruleFiles.filter((item) => item.alwaysOn).map((item) => item.file);
@@ -281,4 +285,88 @@ test('runAuditRulesCli 在真实仓库上 --strict 返回 0，--help 返回 0，
   const badIo = makeIo();
   assert.equal(runAuditRulesCli({ argv: ['--bad'], repoRoot: REPO_ROOT, io: badIo }), 2);
   assert.match(badIo.errors.join('\n'), /未知参数/);
+});
+
+test('auditRepositoryRules 拦截损坏的 parity-sync.json 账本，且非空 deferred 与真实仓未同步增量均不报 warn/error', () => {
+  const tmpRepo = makeRepoFixture();
+  try {
+    const ledgerPath = path.join(tmpRepo, 'parity-sync.json');
+    const originalLedger = JSON.parse(fs.readFileSync(ledgerPath, 'utf8'));
+
+    // 1. 写入非空 deferred，静态体检（无 .git）与传入健康 runGit 时均不报 error 或 warn
+    const withDeferred = structuredClone(originalLedger);
+    const hooksTrack = withDeferred.tracks.find((track) => track.id === 'hooks');
+    assert.ok(hooksTrack, '账本应包含 hooks 轨道');
+    hooksTrack.directions.antigravityToCodex.deferred = [
+      { sha: hooksTrack.directions.antigravityToCodex.watermarkCommit, note: '等待后续版本评估' },
+    ];
+    fs.writeFileSync(ledgerPath, `${JSON.stringify(withDeferred, null, 2)}\n`, 'utf8');
+
+    const noGitReport = auditRepositoryRules({ repoRoot: tmpRepo });
+    assert.equal(noGitReport.ok, true, JSON.stringify(noGitReport.findings, null, 2));
+    assert.equal(noGitReport.summary.error, 0);
+    assert.equal(noGitReport.summary.warn, 0);
+    assert.ok(
+      noGitReport.findings.some((f) => f.severity === 'info' && f.ruleId === 'parity-git-skipped-no-repo'),
+    );
+
+    const healthyRunGit = (args) => {
+      if (args.includes('--is-shallow-repository')) return { status: 0, stdout: 'false\n', stderr: '' };
+      if (args.includes('cat-file')) return { status: 0, stdout: '', stderr: '' };
+      if (args.includes('--is-ancestor')) return { status: 0, stdout: '', stderr: '' };
+      return { status: 0, stdout: '', stderr: '' };
+    };
+    const mockedGitReport = auditRepositoryRules({ repoRoot: tmpRepo, runGit: healthyRunGit });
+    assert.equal(mockedGitReport.ok, true, JSON.stringify(mockedGitReport.findings, null, 2));
+    assert.equal(mockedGitReport.summary.error, 0);
+    assert.equal(mockedGitReport.summary.warn, 0);
+    assert.ok(
+      mockedGitReport.findings.some((f) => f.severity === 'info' && f.ruleId === 'parity-ledger-info'),
+    );
+    assert.equal(
+      runAuditRulesCli({ argv: ['--strict'], repoRoot: tmpRepo, io: makeIo(), runGit: healthyRunGit }),
+      0,
+    );
+
+    // 注入非祖先提交的 runGit，验证 runAuditRulesCli 正确透传 runGit 并返回失败
+    const badAncestorRunGit = (args) => {
+      if (args.includes('--is-shallow-repository')) return { status: 0, stdout: 'false\n', stderr: '' };
+      if (args.includes('cat-file')) return { status: 0, stdout: '', stderr: '' };
+      if (args.includes('--is-ancestor')) return { status: 1, stdout: '', stderr: '' };
+      return { status: 0, stdout: '', stderr: '' };
+    };
+    const badAncestorReport = auditRepositoryRules({ repoRoot: tmpRepo, runGit: badAncestorRunGit });
+    assert.equal(badAncestorReport.ok, false);
+    assert.ok(
+      badAncestorReport.findings.some((f) => f.severity === 'error' && f.ruleId === 'parity-git-not-ancestor'),
+    );
+    assert.equal(
+      runAuditRulesCli({ argv: ['--strict'], repoRoot: tmpRepo, io: makeIo(), runGit: badAncestorRunGit }),
+      1,
+    );
+
+    // 2. 篡改账本加入未知键，必须报 parity-* 错误
+    const unknownKeyLedger = structuredClone(originalLedger);
+    unknownKeyLedger.unexpectedKey = true;
+    fs.writeFileSync(ledgerPath, `${JSON.stringify(unknownKeyLedger, null, 2)}\n`, 'utf8');
+    const unknownKeyReport = auditRepositoryRules({ repoRoot: tmpRepo });
+    assert.equal(unknownKeyReport.ok, false);
+    assert.ok(
+      unknownKeyReport.findings.some((f) => f.severity === 'error' && f.ruleId.startsWith('parity-')),
+      `应包含 parity-* 错误: ${JSON.stringify(unknownKeyReport.findings)}`,
+    );
+
+    // 3. 篡改账本写入非法路径，必须报 parity-* 错误
+    const badPathLedger = structuredClone(originalLedger);
+    badPathLedger.tracks[0].codexPaths.push('../outside-repo.mjs');
+    fs.writeFileSync(ledgerPath, `${JSON.stringify(badPathLedger, null, 2)}\n`, 'utf8');
+    const badPathReport = auditRepositoryRules({ repoRoot: tmpRepo });
+    assert.equal(badPathReport.ok, false);
+    assert.ok(
+      badPathReport.findings.some((f) => f.severity === 'error' && f.ruleId.startsWith('parity-')),
+      `应包含 parity-* 错误: ${JSON.stringify(badPathReport.findings)}`,
+    );
+  } finally {
+    fs.rmSync(tmpRepo, { recursive: true, force: true });
+  }
 });

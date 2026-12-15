@@ -120,6 +120,7 @@ test('包脚本提供稳定的检查、快捷同步与全部测试入口', () =>
     'test/doctor.test.mjs',
     'test/audit-rules.test.mjs',
     'test/shared-skills.test.mjs',
+    'test/parity-sync.test.mjs',
     'antigravity/claude-mem/scripts/antigravity-hook-wrapper.test.mjs',
     'antigravity/sidecars/claude-mem-personal-distill/scheduler.test.mjs',
     'codex/hooks/creatorframework-agents-reminder.test.mjs',
@@ -140,7 +141,7 @@ test('包脚本提供稳定的检查、快捷同步与全部测试入口', () =>
     'antigravity/plugins/codex-migrated/hooks/pre-invocation-reminders.test.mjs',
     'antigravity/plugins/codex-migrated/hooks/safe-git-grep.test.mjs',
   ];
-  assert.equal(expectedTests.length, 29);
+  assert.equal(expectedTests.length, 30);
   assert.equal(pkg.scripts.test, `node --test ${expectedTests.join(' ')}`);
 
   const expectedCheckScripts = [
@@ -153,12 +154,14 @@ test('包脚本提供稳定的检查、快捷同步与全部测试入口', () =>
     'src/json-merge.mjs',
     'src/toml-merge.mjs',
     'src/external-skills.mjs',
+    'src/parity-sync.mjs',
     'src/targets/shared.mjs',
     'src/targets/codex.mjs',
     'src/targets/antigravity.mjs',
     'scripts/verify-restore.mjs',
     'scripts/install-external-skills.mjs',
     'scripts/audit-rules.mjs',
+    'scripts/parity-sync.mjs',
     'shared/skills/cocos-editor-devtools/scripts/creator-debug.mjs',
     'shared/skills/cocos-editor-devtools/scripts/inspector-client.mjs',
     'shared/skills/cocos-editor-devtools/scripts/macos-creator.mjs',
@@ -197,7 +200,7 @@ test('包脚本提供稳定的检查、快捷同步与全部测试入口', () =>
     'antigravity/plugins/codex-migrated/hooks/safe-git-grep.mjs',
     'antigravity/plugins/codex-migrated/hooks/stop-guard.mjs',
   ];
-  assert.equal(expectedCheckScripts.length, 52);
+  assert.equal(expectedCheckScripts.length, 54);
   const actualCheckScripts = [...pkg.scripts.check.matchAll(/node --check ([^\s&]+)/g)].map((m) => m[1]);
   assert.deepEqual(actualCheckScripts, expectedCheckScripts);
 
@@ -211,6 +214,9 @@ test('包脚本提供稳定的检查、快捷同步与全部测试入口', () =>
   assert.equal(pkg.scripts.doctor, 'node install.mjs --doctor');
   assert.equal(pkg.scripts['skills:install'], 'node scripts/install-external-skills.mjs');
   assert.equal(pkg.scripts['audit:rules'], 'node scripts/audit-rules.mjs');
+  assert.equal(pkg.scripts['parity:diff'], 'node scripts/parity-sync.mjs diff');
+  assert.equal(pkg.scripts['parity:mark'], 'node scripts/parity-sync.mjs mark');
+  assert.equal(pkg.scripts['parity:check'], 'node scripts/parity-sync.mjs check');
   assert.match(pkg.scripts.check, /node scripts\/audit-rules\.mjs/);
   assert.match(pkg.scripts.check, /npm test/);
 });

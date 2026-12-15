@@ -49,6 +49,19 @@
 ### 4. `shared/external-skills.json`
 - 新增或移除第三方开源 skill 时更新该清单，保持与 `shared/skills/` 零交集，且所有 `source` 与 `name` 均满足 `^[A-Za-z0-9._/@-]+$` 白名单。
 
+## Antigravity ↔ Codex 双端增量同步规范
+
+本仓库用根目录 `parity-sync.json` 记录 `rules-agents`、`hooks`、`config-mcp` 三条轨道的双向同步水位线，配合 `scripts/parity-sync.mjs` 按需切片查看增量。
+
+1. **单端修改不越界**：平时只改 Antigravity 或 Codex 其中一端时，不顺手改另一端，也不运行 `parity:mark` 推进水位线。
+2. **明确同步时的标准 4 步流**：
+   1. 运行 `npm run parity:diff -- --track <id> --dir <a2c|c2a> --patch` 查看上次水位线以来的增量补丁和 `deferred` 队列（只读检查账本可用 `npm run parity:check`）；
+   2. 结合目标端平台能力完成语义迁移，并运行 `npm run check` 验证；
+   3. 目标端提交信息末尾附带 `Sync-From: <sourceSide>@<shortSha> (<trackId>)` trailer（一次消化多条源提交就写多行）；
+   4. 对本次暂缓、以后还要评估的提交运行 `npm run parity:mark -- --track <id> --dir <dir> --defer <sha> --note "<原因>"`，对已消化的旧暂缓项运行 `npm run parity:mark -- --track <id> --dir <dir> --resolve <shaPrefix>`，最后运行 `npm run parity:mark -- --track <id> --dir <dir> --to <sourceSha>` 推进水位线。
+3. **永久不同步项直接跳过**：确认某笔源端提交属于永久单端差异时，直接随水位线推进跳过，不写入 `deferred`。
+4. **不下发边界**：`parity-sync.json` 与 `scripts/parity-sync.mjs` 不纳入 `install.mjs` 下发，也不把同步流程说明写入 `antigravity/plugins/codex-migrated/rules/codex-core.md` 或 `codex/AGENTS.md`。
+
 ## 同步后的必做验证
 
 1. **格式解析检查**：确认改动过的 TOML（`codex/config.toml`）与全部 JSON 模板解析无误。

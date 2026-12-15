@@ -1,0 +1,101 @@
+{
+  "schemaVersion": 1,
+  "repoId": "global-claude-settings",
+  "trailerKey": "Sync-From",
+  "globalIgnorePaths": [
+    "**/*.test.mjs"
+  ],
+  "tracks": [
+    {
+      "id": "rules-agents",
+      "description": "全局规则与子代理角色定义（Codex AGENTS/agents 与 Antigravity codex-migrated rules/agents）",
+      "antigravityPaths": [
+        "antigravity/plugins/codex-migrated/rules/",
+        "antigravity/plugins/codex-migrated/agents/"
+      ],
+      "codexPaths": [
+        "codex/AGENTS.md",
+        "codex/agents/"
+      ],
+      "sharedWatchPaths": [],
+      "platformOnlyPaths": {
+        "antigravity": [],
+        "codex": []
+      },
+      "ignorePaths": [],
+      "directions": {
+        "antigravityToCodex": {
+          "watermarkCommit": "d8eda4a4c26a0ef25d897bf1dc18d28eb85468ba",
+          "deferred": []
+        },
+        "codexToAntigravity": {
+          "watermarkCommit": "d8eda4a4c26a0ef25d897bf1dc18d28eb85468ba",
+          "deferred": []
+        }
+      }
+    },
+    {
+      "id": "hooks",
+      "description": "双端 Hook 脚本与 Antigravity 插件 hooks.json 注册表",
+      "antigravityPaths": [
+        "antigravity/plugins/codex-migrated/hooks/",
+        "antigravity/plugins/codex-migrated/hooks.json"
+      ],
+      "codexPaths": [
+        "codex/hooks/"
+      ],
+      "sharedWatchPaths": [],
+      "platformOnlyPaths": {
+        "antigravity": [
+          "antigravity/plugins/codex-migrated/hooks/enforce-chinese-ui.mjs"
+        ],
+        "codex": [
+          "codex/hooks/subagent-review-tracker.mjs",
+          "codex/hooks/creatorframework-root.mjs",
+          "codex/hooks/lib/creatorframework-delegate.mjs"
+        ]
+      },
+      "ignorePaths": [],
+      "directions": {
+        "antigravityToCodex": {
+          "watermarkCommit": "91ba6cd863d916156ad636520d339d9e99531647",
+          "deferred": []
+        },
+        "codexToAntigravity": {
+          "watermarkCommit": "d8eda4a4c26a0ef25d897bf1dc18d28eb85468ba",
+          "deferred": []
+        }
+      }
+    },
+    {
+      "id": "config-mcp",
+      "description": "桌面配置、MCP 配置与插件元数据（codex/config.toml 与 Antigravity 对应模板）",
+      "antigravityPaths": [
+        "antigravity/config.template.json",
+        "antigravity/plugins/codex-migrated/mcp_config.json",
+        "antigravity/plugins/codex-migrated/plugin.json"
+      ],
+      "codexPaths": [
+        "codex/config.toml"
+      ],
+      "sharedWatchPaths": [],
+      "platformOnlyPaths": {
+        "antigravity": [
+          "antigravity/plugins/codex-migrated/plugin.json"
+        ],
+        "codex": []
+      },
+      "ignorePaths": [],
+      "directions": {
+        "antigravityToCodex": {
+          "watermarkCommit": "d8eda4a4c26a0ef25d897bf1dc18d28eb85468ba",
+          "deferred": []
+        },
+        "codexToAntigravity": {
+          "watermarkCommit": "d8eda4a4c26a0ef25d897bf1dc18d28eb85468ba",
+          "deferred": []
+        }
+      }
+    }
+  ]
+}

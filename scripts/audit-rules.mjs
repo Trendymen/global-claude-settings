@@ -6,6 +6,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { validateExternalSkillsManifest } from '../src/external-skills.mjs';
+import { auditParityLedger } from '../src/parity-sync.mjs';
 import {
   CLAUDE_MEM_MANAGED_KEYS,
   MANAGED_ANTIGRAVITY_CONFIG_PATHS,
@@ -313,6 +314,7 @@ export function auditRepositoryRules({
   fsImpl = fs,
   ruleFiles = MANAGED_RULE_FILES,
   sizeWarnings = DEFAULT_RULE_SIZE_WARNINGS,
+  runGit,
 } = {}) {
   const findings = [];
   const addFinding = (severity, ruleId, message, file = '') => {
@@ -772,6 +774,18 @@ export function auditRepositoryRules({
     );
   }
 
+  // 8. 双端增量同步账本静态结构、路径边界与 Git 提交引用校验
+  const parityAudit = auditParityLedger({ repoRoot, fsImpl, runGit });
+  for (const item of parityAudit.errors) {
+    addFinding('error', item.ruleId, item.message, item.file);
+  }
+  for (const item of parityAudit.warnings) {
+    addFinding('warn', item.ruleId, item.message, item.file);
+  }
+  for (const item of parityAudit.infos) {
+    addFinding('info', item.ruleId, item.message, item.file);
+  }
+
   const summary = {
     error: findings.filter((f) => f.severity === 'error').length,
     warn: findings.filter((f) => f.severity === 'warn').length,
@@ -834,6 +848,7 @@ export function runAuditRulesCli({
   io = console,
   ruleFiles = MANAGED_RULE_FILES,
   sizeWarnings = DEFAULT_RULE_SIZE_WARNINGS,
+  runGit,
 } = {}) {
   let args;
   try {
@@ -851,7 +866,7 @@ export function runAuditRulesCli({
     return 0;
   }
 
-  const report = auditRepositoryRules({ repoRoot, fsImpl, ruleFiles, sizeWarnings });
+  const report = auditRepositoryRules({ repoRoot, fsImpl, ruleFiles, sizeWarnings, runGit });
   const failed = report.summary.error > 0 || (args.strict && report.summary.warn > 0);
   if (args.json) {
     if (typeof io?.log === 'function') io.log(JSON.stringify({ ...report, ok: !failed }, null, 2));
