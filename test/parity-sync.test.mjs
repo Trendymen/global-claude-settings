@@ -235,6 +235,20 @@ test('validatePathPattern 与 matchPathPattern 覆盖精确文件、目录前缀
   assert.equal(matchPathPattern('codex/hooks/sub/a.mjs', 'codex/hooks/'), true);
   assert.equal(matchPathPattern('codex/hooks-extra/a.mjs', 'codex/hooks/'), false);
   assert.equal(matchPathPattern('codex/hooks/', 'codex/hooks/'), false);
+  assert.equal(matchPathPattern('codex/hooks/sub/', 'codex/hooks/'), false);
+
+  // 含盘符或 .. 穿越的待测路径统一拒绝
+  const winDriveTestFile = ['C:', 'foo', 'a.test.mjs'].join('\\');
+  assert.equal(matchPathPattern(winDriveTestFile, '**/*.test.mjs'), false);
+  assert.equal(matchPathPattern('../outside/a.test.mjs', '**/*.test.mjs'), false);
+  assert.equal(matchPathPattern('codex/hooks/../a.mjs', 'codex/hooks/'), false);
+
+  // 目录前缀 glob 正反例
+  assert.equal(matchPathPattern('codex/sub/a.mjs', 'codex/*/'), true);
+  assert.equal(matchPathPattern('codex/sub/nested/a.mjs', 'codex/*/'), true);
+  assert.equal(matchPathPattern('codex/sub', 'codex/*/'), false);
+  assert.equal(matchPathPattern('codex/sub/', 'codex/*/'), false);
+  assert.equal(matchPathPattern('codex/a.mjs', 'codex/*/'), false);
 
   assert.equal(matchPathPattern('codex/AGENTS.md', 'codex/AGENTS.md'), true);
   assert.equal(matchPathPattern('codex\\AGENTS.md', 'codex/AGENTS.md'), true);
@@ -401,20 +415,29 @@ test('validateLedgerSchema 强制严格白名单拒绝未知键、校验方向�
   const mixedPlaceholderAndReal = `先用 /${'Users'}/<name>/ok 再带 /${'Users'}/${'mallory'}/leak`;
   const winMixedPlaceholderAndReal =
     `${['C:', 'Users', '<name>', 'ok'].join('\\')} 以及 ${['D:', 'users', 'eve', 'leak'].join('\\')}`;
+  const placeholderSuffixReal = `不要写 /${'Users'}/<name>${'alice'}/bad`;
+  const placeholderPrefixReal = `不要写 /${'Users'}/${'alice'}<name>/bad`;
 
-  for (const leaked of [
-    posixReal,
-    linuxReal,
-    winSlashReal,
-    winBackslashLowerReal,
-    mixedPlaceholderAndReal,
-    winMixedPlaceholderAndReal,
-  ]) {
+  const leakCases = [
+    { text: posixReal, secretToken: 'alice' },
+    { text: linuxReal, secretToken: 'bob' },
+    { text: winSlashReal, secretToken: 'carol' },
+    { text: winBackslashLowerReal, secretToken: 'dave' },
+    { text: mixedPlaceholderAndReal, secretToken: 'mallory' },
+    { text: winMixedPlaceholderAndReal, secretToken: 'eve' },
+    { text: placeholderSuffixReal, secretToken: 'alice' },
+    { text: placeholderPrefixReal, secretToken: 'alice' },
+  ];
+
+  for (const { text: leaked, secretToken } of leakCases) {
     const leakDesc = makeBaseLedger();
     leakDesc.tracks[0].description = `备注包含 ${leaked}`;
     const descRes = validateLedgerSchema(leakDesc);
     assert.equal(descRes.ok, false, `description 中真实路径应被拦截: ${leaked}`);
-    assert.ok(descRes.errors.some((e) => e.ruleId === 'parity-personal-path'));
+    const descErr = descRes.errors.find((e) => e.ruleId === 'parity-personal-path');
+    assert.ok(descErr);
+    assert.equal(descErr.message.includes(secretToken), false, 'description 报错禁止回显真实用户名');
+    assert.equal(descErr.message.includes(leaked), false, 'description 报错禁止回显原路径');
 
     const leakNote = makeBaseLedger();
     leakNote.tracks[0].directions.antigravityToCodex.deferred = [
@@ -422,24 +445,32 @@ test('validateLedgerSchema 强制严格白名单拒绝未知键、校验方向�
     ];
     const noteRes = validateLedgerSchema(leakNote);
     assert.equal(noteRes.ok, false, `note 中真实路径应被拦截: ${leaked}`);
-    assert.ok(noteRes.errors.some((e) => e.ruleId === 'parity-personal-path'));
+    const noteErr = noteRes.errors.find((e) => e.ruleId === 'parity-personal-path');
+    assert.ok(noteErr);
+    assert.equal(noteErr.message.includes(secretToken), false, 'note 报错禁止回显真实用户名');
+    assert.equal(noteErr.message.includes(leaked), false, 'note 报错禁止回显原路径');
   }
 
-  // 路径字段中包含真实个人路径也必须拦截
+  // 路径字段中包含真实个人路径必须拦截，且错误消息不得回显真实用户名或原路径
+  const leakedPathItem = `prefix/${'Users'}/${'alice'}/secret.md`;
   const leakInPath = makeBaseLedger();
-  leakInPath.tracks[0].ignorePaths = [`prefix/${'Users'}/${'alice'}/secret.md`];
+  leakInPath.tracks[0].ignorePaths = [leakedPathItem];
   const pathLeakRes = validateLedgerSchema(leakInPath);
   assert.equal(pathLeakRes.ok, false);
-  assert.ok(pathLeakRes.errors.some((e) => e.ruleId === 'parity-personal-path'));
+  const pathLeakErr = pathLeakRes.errors.find((e) => e.ruleId === 'parity-personal-path');
+  assert.ok(pathLeakErr);
+  assert.equal(pathLeakErr.message.includes('alice'), false, '路径字段报错禁止回显真实用户名');
+  assert.equal(pathLeakErr.message.includes(leakedPathItem), false, '路径字段报错禁止回显原路径');
 
-  // 合法占位符（<name> 与 {{HOME}}）全部放行
+  // 合法占位符（含紧跟中文标点、括号、分号及英文句末标点）全部放行
   const safePlaceholderLedger = makeBaseLedger();
+  const winPlaceholderWithCnPeriod = `${['C:', 'Users', '<name>'].join('\\')}。说明`;
   safePlaceholderLedger.tracks[0].description =
-    `示例路径 /${'Users'}/<name>/work、/${'home'}/{{USER}}/cfg、${['C:', 'Users', '<name>', 'app'].join('\\')} 与 {{HOME}}/.codex`;
+    `参考 (/${'Users'}/<name>) 的路径；不要写死 /${'Users'}/<name>，改用占位；${winPlaceholderWithCnPeriod}；示例 /${'home'}/{{USER}}; 完毕，见 /${'Users'}/<name>.`;
   safePlaceholderLedger.tracks[0].directions.antigravityToCodex.deferred = [
     {
       sha: VALID_SHA_B,
-      note: `仅含占位 /${'Users'}/{{HOME}}/x 与 ${['D:', 'users', '{{USER}}', 'y'].join('/')}`,
+      note: `仅含占位 /${'Users'}/{{HOME}}/x、(${['D:', 'users', '{{USER}}'].join('/')}) 与 【/${'home'}/<name>】`,
     },
   ];
   const safeRes = validateLedgerSchema(safePlaceholderLedger);
@@ -616,6 +647,95 @@ test('auditParityLedger 在无 .git 夹具上执行静态 1–5 项校验并降�
   assert.ok(mockGitRes.infos.some((i) => i.ruleId === 'parity-ledger-info'));
   assert.ok(calledArgs.some((args) => args.includes('cat-file')));
   assert.ok(calledArgs.some((args) => args.includes('merge-base')));
+
+  // 10. rev-parse 失败（退出码非 0 或 spawn error）时直接记录 parity-git-check-failed 并中止 SHA 循环
+  const failedCalls = [];
+  const brokenGitRes = auditParityLedger({
+    repoRoot: tmpDir,
+    runGit: (args) => {
+      failedCalls.push(args);
+      return { status: 128, stdout: '', stderr: 'fatal: not a git repository', error: null };
+    },
+  });
+  assert.equal(brokenGitRes.ok, false);
+  assert.equal(brokenGitRes.errors.length, 1);
+  assert.equal(brokenGitRes.errors[0].ruleId, 'parity-git-check-failed');
+  assert.match(brokenGitRes.errors[0].message, /not a git repository/);
+  assert.equal(failedCalls.length, 1, 'rev-parse 失败后应直接中止，不再循环调用 cat-file');
+
+  const spawnErrCalls = [];
+  const spawnErrGitRes = auditParityLedger({
+    repoRoot: tmpDir,
+    runGit: (args) => {
+      spawnErrCalls.push(args);
+      return { status: 1, stdout: '', stderr: '', error: new Error('spawn git ENOENT') };
+    },
+  });
+  assert.equal(spawnErrGitRes.ok, false);
+  assert.equal(spawnErrGitRes.errors.length, 1);
+  assert.equal(spawnErrGitRes.errors[0].ruleId, 'parity-git-check-failed');
+  assert.match(spawnErrGitRes.errors[0].message, /spawn git ENOENT/);
+  assert.equal(spawnErrCalls.length, 1);
+
+  // 11. merge-base 返回异常退出码（如 unborn HEAD 返回 128）或 error 时附带简短错误原因
+  const unbornHeadRes = auditParityLedger({
+    repoRoot: tmpDir,
+    runGit: (args) => {
+      if (args.includes('rev-parse')) return { status: 0, stdout: 'false\n', stderr: '', error: null };
+      if (args.includes('cat-file')) return { status: 0, stdout: '', stderr: '', error: null };
+      if (args.includes('merge-base')) {
+        return { status: 128, stdout: '', stderr: 'fatal: Not a valid object name HEAD', error: null };
+      }
+      return { status: 0, stdout: '', stderr: '', error: null };
+    },
+  });
+  assert.equal(unbornHeadRes.ok, false);
+  const ancErr = unbornHeadRes.errors.find((e) => e.ruleId === 'parity-git-not-ancestor');
+  assert.ok(ancErr);
+  assert.match(ancErr.message, /Not a valid object name HEAD/);
+
+  // 12. 文件系统权限异常（EACCES）由 auditParityLedger 转为结构化错误且 readParityLedger 统一抛 ParityRuntimeError
+  const makeEacces = () => Object.assign(new Error('EACCES: permission denied'), { code: 'EACCES' });
+
+  const eaccesLedgerFs = {
+    ...fs,
+    lstatSync: (target) => {
+      if (path.basename(target) === PARITY_LEDGER_FILENAME) throw makeEacces();
+      return fs.lstatSync(target);
+    },
+  };
+  const eaccesAuditLedger = auditParityLedger({ repoRoot: tmpDir, fsImpl: eaccesLedgerFs });
+  assert.equal(eaccesAuditLedger.ok, false);
+  assert.ok(eaccesAuditLedger.errors.some((e) => e.ruleId === 'parity-fs-error'));
+  assert.throws(
+    () => readParityLedger({ repoRoot: tmpDir, fsImpl: eaccesLedgerFs }),
+    (err) => err instanceof ParityRuntimeError && err.exitCode === 1,
+  );
+
+  const eaccesWalkFs = {
+    ...fs,
+    readdirSync: () => {
+      throw makeEacces();
+    },
+  };
+  const eaccesAuditWalk = auditParityLedger({ repoRoot: tmpDir, fsImpl: eaccesWalkFs });
+  assert.equal(eaccesAuditWalk.ok, false);
+  assert.ok(eaccesAuditWalk.errors.some((e) => e.ruleId === 'parity-fs-error'));
+  assert.throws(
+    () => readParityLedger({ repoRoot: tmpDir, fsImpl: eaccesWalkFs }),
+    (err) => err instanceof ParityRuntimeError && err.exitCode === 1,
+  );
+
+  const eaccesGitDotFs = {
+    ...fs,
+    lstatSync: (target) => {
+      if (path.basename(target) === '.git') throw makeEacces();
+      return fs.lstatSync(target);
+    },
+  };
+  const eaccesAuditGitDot = auditParityLedger({ repoRoot: tmpDir, fsImpl: eaccesGitDotFs });
+  assert.equal(eaccesAuditGitDot.ok, false);
+  assert.ok(eaccesAuditGitDot.errors.some((e) => e.ruleId === 'parity-fs-error'));
 });
 
 test('auditParityLedger 在真实 Git 仓库与 git worktree 上校验对象存在性与 HEAD 祖先关系', (t) => {

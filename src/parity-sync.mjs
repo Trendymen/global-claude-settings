@@ -50,9 +50,9 @@ const DRIVE_PREFIX_RE = /^[A-Za-z]:/;
 const UNSUPPORTED_GLOB_RE = /[?[\]{}]/;
 const CONTROL_CHAR_RE = /[\0\r\n]/;
 
-const POSIX_PERSONAL_PATH_RE = /\/(?:Users|home)\/([^/\s"'`]+)/g;
-const WIN_PERSONAL_PATH_RE = /[A-Za-z]:[\\/]+Users[\\/]+([^\\/\s"'`]+)/gi;
-const SAFE_PLACEHOLDER_SEGMENT_RE = /^(?:<[^<>]+>|\{\{[^{}]+\}\})$/;
+const POSIX_PERSONAL_PATH_RE = /\/(?:Users|home)\/([^/\s"'`()[\],;:、，。；：！？（）【】《》]+)/g;
+const WIN_PERSONAL_PATH_RE = /[A-Za-z]:[\\/]+Users[\\/]+([^\\/\s"'`()[\],;:、，。；：！？（）【】《》]+)/gi;
+const SAFE_PLACEHOLDER_SEGMENT_RE = /^(?:<[^<>]+>|\{\{[^{}]+\}\})[.!?]*$/;
 
 const IGNORED_TREE_DIRS = new Set(['.git', 'node_modules']);
 const IGNORED_JUNK_FILES = new Set(['.DS_Store', 'Thumbs.db', 'desktop.ini']);
@@ -92,6 +92,17 @@ function safeLstat(fsImpl, targetPath) {
     }
     throw err;
   }
+}
+
+function formatGitFailure(res) {
+  if (!res) return 'git 调用未返回结果';
+  if (res.error) return res.error.message || String(res.error);
+  const raw = String(res.stderr || res.stdout || '').trim();
+  if (raw) {
+    const firstLine = raw.split(/\r?\n/)[0].trim();
+    return firstLine.length > 160 ? `${firstLine.slice(0, 160)}...` : firstLine;
+  }
+  return `exit=${res.status}`;
 }
 
 function containsPersonalPath(text) {
@@ -310,7 +321,19 @@ export function matchPathPattern(relPath, pattern) {
   if (!info.ok) return false;
 
   const normalized = normalizeRelPath(relPath);
-  if (!normalized || normalized.startsWith('/')) return false;
+  if (
+    !normalized ||
+    normalized.startsWith('/') ||
+    normalized.endsWith('/') ||
+    DRIVE_PREFIX_RE.test(normalized)
+  ) {
+    return false;
+  }
+
+  const pathSegs = normalized.split('/');
+  if (pathSegs.some((seg) => seg === '' || seg === '.' || seg === '..')) {
+    return false;
+  }
 
   if (!info.isGlob && info.isDirPrefix) {
     return normalized.startsWith(pattern) && normalized.length > pattern.length;
@@ -318,11 +341,7 @@ export function matchPathPattern(relPath, pattern) {
   if (!info.isGlob) {
     return normalized === pattern;
   }
-  if (normalized.endsWith('/')) {
-    return false;
-  }
 
-  const pathSegs = normalized.split('/');
   const rawPat = info.isDirPrefix ? pattern.slice(0, -1) : pattern;
   const patSegs = rawPat.split('/');
   if (info.isDirPrefix) {
@@ -383,7 +402,7 @@ function validatePathArray(value, location, errors) {
     }
     if (containsPersonalPath(item)) {
       errors.push(
-        makeFinding('parity-personal-path', `${location}[${i}] 包含真实用户目录路径: ${item}`),
+        makeFinding('parity-personal-path', `${location}[${i}] 包含真实用户目录路径`),
       );
       continue;
     }
@@ -647,7 +666,15 @@ function validateLedgerStaticOnDisk({ repoRoot, fsImpl = fs }) {
   }
 
   const ledgerPath = path.join(repoRoot, PARITY_LEDGER_FILENAME);
-  const ledgerStat = safeLstat(fsImpl, ledgerPath);
+  let ledgerStat = null;
+  try {
+    ledgerStat = safeLstat(fsImpl, ledgerPath);
+  } catch (err) {
+    errors.push(
+      makeFinding('parity-fs-error', `访问 ${PARITY_LEDGER_FILENAME} 失败: ${err.message}`),
+    );
+    return { ok: false, errors, ledger: null, ledgerPath, rawText: null };
+  }
   if (!ledgerStat || !ledgerStat.isFile()) {
     errors.push(
       makeFinding('parity-ledger-missing', `缺少双端同步账本文件: ${PARITY_LEDGER_FILENAME}`),
@@ -680,7 +707,25 @@ function validateLedgerStaticOnDisk({ repoRoot, fsImpl = fs }) {
     return { ok: false, errors: schemaRes.errors, ledger: null, ledgerPath, rawText };
   }
 
-  const repoFiles = listRepoFiles(repoRoot, fsImpl);
+  let repoFiles = [];
+  try {
+    repoFiles = listRepoFiles(repoRoot, fsImpl);
+  } catch (err) {
+    errors.push(makeFinding('parity-fs-error', `遍历仓库文件树失败: ${err.message}`));
+    return { ok: false, errors, ledger, ledgerPath, rawText };
+  }
+
+  const tryLstat = (targetPath, slotLabel, pattern, failedPatterns) => {
+    try {
+      return { ok: true, stat: safeLstat(fsImpl, targetPath) };
+    } catch (err) {
+      errors.push(
+        makeFinding('parity-fs-error', `${slotLabel} 访问路径失败 (${pattern}): ${err.message}`),
+      );
+      failedPatterns.add(pattern);
+      return { ok: false, stat: null };
+    }
+  };
 
   const checkPositivePatterns = (patterns, slotLabel) => {
     const failedPatterns = new Set();
@@ -688,7 +733,8 @@ function validateLedgerStaticOnDisk({ repoRoot, fsImpl = fs }) {
       const info = validatePathPattern(pattern);
       if (!info.isGlob && info.isDirPrefix) {
         const absDir = path.join(repoRoot, ...info.staticPrefix.split('/'));
-        const stat = safeLstat(fsImpl, absDir);
+        const { ok, stat } = tryLstat(absDir, slotLabel, pattern, failedPatterns);
+        if (!ok) continue;
         if (!stat) {
           errors.push(
             makeFinding('parity-path-missing', `${slotLabel} 指定的目录不存在: ${pattern}`),
@@ -705,7 +751,8 @@ function validateLedgerStaticOnDisk({ repoRoot, fsImpl = fs }) {
         }
       } else if (!info.isGlob) {
         const absFile = path.join(repoRoot, ...pattern.split('/'));
-        const stat = safeLstat(fsImpl, absFile);
+        const { ok, stat } = tryLstat(absFile, slotLabel, pattern, failedPatterns);
+        if (!ok) continue;
         if (!stat) {
           errors.push(
             makeFinding('parity-path-missing', `${slotLabel} 指定的文件不存在: ${pattern}`),
@@ -724,8 +771,10 @@ function validateLedgerStaticOnDisk({ repoRoot, fsImpl = fs }) {
         let prefixOk = true;
         if (info.staticPrefix.length > 0) {
           const absPrefix = path.join(repoRoot, ...info.staticPrefix.split('/'));
-          const stat = safeLstat(fsImpl, absPrefix);
-          if (!stat) {
+          const { ok, stat } = tryLstat(absPrefix, slotLabel, pattern, failedPatterns);
+          if (!ok) {
+            prefixOk = false;
+          } else if (!stat) {
             errors.push(
               makeFinding(
                 'parity-glob-prefix-missing',
@@ -879,7 +928,19 @@ export function auditParityLedger({ repoRoot = process.cwd(), fsImpl = fs, runGi
   }
 
   const hasCustomRunGit = typeof runGit === 'function';
-  const hasGitEntry = safeLstat(fsImpl, path.join(repoRoot, '.git')) !== null;
+  let hasGitEntry = false;
+  try {
+    hasGitEntry = safeLstat(fsImpl, path.join(repoRoot, '.git')) !== null;
+  } catch (err) {
+    return {
+      ok: false,
+      errors: [makeFinding('parity-fs-error', `访问 .git 条目失败: ${err.message}`)],
+      warnings,
+      infos,
+      ledger: staticRes.ledger,
+      summary,
+    };
+  }
   if (!hasGitEntry && !hasCustomRunGit) {
     infos.push(
       makeFinding(
@@ -899,12 +960,22 @@ export function auditParityLedger({ repoRoot = process.cwd(), fsImpl = fs, runGi
 
   const gitRunner = hasCustomRunGit ? runGit : defaultRunGit;
   const shallowRes = gitRunner(['-C', repoRoot, 'rev-parse', '--is-shallow-repository']);
-  const isShallow = Boolean(
-    shallowRes &&
-      !shallowRes.error &&
-      shallowRes.status === 0 &&
-      String(shallowRes.stdout ?? '').trim() === 'true',
-  );
+  if (!shallowRes || shallowRes.error || shallowRes.status !== 0) {
+    return {
+      ok: false,
+      errors: [
+        makeFinding(
+          'parity-git-check-failed',
+          `Git 仓库状态检查失败，无法校验账本提交引用: ${formatGitFailure(shallowRes)}`,
+        ),
+      ],
+      warnings,
+      infos,
+      ledger: staticRes.ledger,
+      summary,
+    };
+  }
+  const isShallow = String(shallowRes.stdout ?? '').trim() === 'true';
 
   // 去重收集账本中全部提交引用，保留位置便于报错定位
   const shaRefs = new Map();
@@ -934,15 +1005,23 @@ export function auditParityLedger({ repoRoot = process.cwd(), fsImpl = fs, runGi
     const commitExists = Boolean(existsRes && !existsRes.error && existsRes.status === 0);
 
     if (!commitExists) {
+      if (!existsRes || existsRes.error) {
+        errors.push(
+          makeFinding(
+            'parity-git-check-failed',
+            `校验提交对象失败: ${sha}（引用: ${refs.join(', ')}；原因: ${formatGitFailure(existsRes)}）`,
+          ),
+        );
+        continue;
+      }
       if (isShallow) {
         shallowMissing.push(sha);
         continue;
       }
-      const errDetail = existsRes?.error ? ` (${existsRes.error.message})` : '';
       errors.push(
         makeFinding(
           'parity-git-commit-missing',
-          `提交对象在仓库中不存在: ${sha}（引用: ${refs.join(', ')}）${errDetail}`,
+          `提交对象在仓库中不存在: ${sha}（引用: ${refs.join(', ')}）`,
         ),
       );
       continue;
@@ -951,10 +1030,13 @@ export function auditParityLedger({ repoRoot = process.cwd(), fsImpl = fs, runGi
     const ancRes = gitRunner(['-C', repoRoot, 'merge-base', '--is-ancestor', sha, 'HEAD']);
     const isAncestor = Boolean(ancRes && !ancRes.error && ancRes.status === 0);
     if (!isAncestor) {
+      const abnormalAnc =
+        !ancRes || Boolean(ancRes.error) || (typeof ancRes.status === 'number' && ancRes.status > 1);
+      const reasonSuffix = abnormalAnc ? `；原因: ${formatGitFailure(ancRes)}` : '';
       errors.push(
         makeFinding(
           'parity-git-not-ancestor',
-          `提交不是当前 HEAD 的祖先: ${sha}（引用: ${refs.join(', ')}）`,
+          `提交不是当前 HEAD 的祖先: ${sha}（引用: ${refs.join(', ')}${reasonSuffix}）`,
         ),
       );
     }
