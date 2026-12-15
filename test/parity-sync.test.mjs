@@ -12,12 +12,18 @@ import {
   PARITY_SCHEMA_VERSION,
   ParityRuntimeError,
   ParityUsageError,
+  applyParityMark,
   auditParityLedger,
   cleanGitEnv,
+  collectParityDiff,
   defaultRunGit,
   matchPathPattern,
+  normalizeDirectionInput,
   normalizeRelPath,
+  parseGitNumstatLog,
+  parseSyncFromTrailers,
   readParityLedger,
+  resolveTrackDirectionTargets,
   validateLedgerSchema,
   validatePathPattern,
 } from '../src/parity-sync.mjs';
@@ -855,4 +861,1095 @@ test('auditParityLedger 在真实浅克隆仓库中对缺失旧对象降级 info
   const shallowFailRes = auditParityLedger({ repoRoot: shallowRepo });
   assert.equal(shallowFailRes.ok, false);
   assert.ok(shallowFailRes.errors.some((e) => e.ruleId === 'parity-git-not-ancestor'));
+});
+
+function gitCommitAllowEmpty(repoRoot, message) {
+  runGitChecked(repoRoot, [
+    '-c',
+    'user.name=Parity Test',
+    '-c',
+    'user.email=parity-test@example.com',
+    '-c',
+    'commit.gpgsign=false',
+    'commit',
+    '--allow-empty',
+    '-m',
+    message,
+  ]);
+  return runGitChecked(repoRoot, ['rev-parse', 'HEAD']);
+}
+
+function makeMultiTrackLedger(watermarkSha) {
+  return {
+    schemaVersion: PARITY_SCHEMA_VERSION,
+    repoId: 'test-multi-track',
+    trailerKey: DEFAULT_TRAILER_KEY,
+    globalIgnorePaths: ['**/*.test.mjs'],
+    tracks: [
+      {
+        id: 'hooks',
+        description: '双端钩子同步轨道',
+        antigravityPaths: ['ag/hooks/'],
+        codexPaths: ['codex/hooks/'],
+        sharedWatchPaths: [],
+        platformOnlyPaths: {
+          antigravity: ['ag/hooks/ag-only.mjs'],
+          codex: [],
+        },
+        ignorePaths: [],
+        directions: {
+          antigravityToCodex: { watermarkCommit: watermarkSha, deferred: [] },
+          codexToAntigravity: { watermarkCommit: watermarkSha, deferred: [] },
+        },
+      },
+      {
+        id: 'rules',
+        description: '双端规则同步轨道',
+        antigravityPaths: ['ag/rules/'],
+        codexPaths: ['codex/AGENTS.md'],
+        sharedWatchPaths: [],
+        platformOnlyPaths: { antigravity: [], codex: [] },
+        ignorePaths: [],
+        directions: {
+          antigravityToCodex: { watermarkCommit: watermarkSha, deferred: [] },
+          codexToAntigravity: { watermarkCommit: watermarkSha, deferred: [] },
+        },
+      },
+      {
+        id: 'templates-skills',
+        description: '仅 Codex 侧与共享观察的非对称轨道',
+        antigravityPaths: [],
+        codexPaths: ['payload/skills/*/agents/openai.yaml'],
+        sharedWatchPaths: ['payload/skills/*/SKILL.md'],
+        platformOnlyPaths: { antigravity: [], codex: [] },
+        ignorePaths: [],
+        directions: {
+          codexToAntigravity: { watermarkCommit: watermarkSha, deferred: [] },
+          sharedWatch: { watermarkCommit: watermarkSha, deferred: [] },
+        },
+      },
+    ],
+  };
+}
+
+function initMultiTrackGitRepo(repoRoot) {
+  runGitChecked(repoRoot, ['init']);
+  populateBaseFiles(repoRoot);
+  writeFileEnsure(path.join(repoRoot, 'ag', 'rules', 'core.md'), '# AG Rules\n');
+  return gitCommitAll(repoRoot, 'chore: 初始化多轨测试仓库');
+}
+
+function findEntry(diffRes, trackId, direction) {
+  const found = diffRes.entries.find((e) => e.trackId === trackId && e.direction === direction);
+  assert.ok(found, `未找到目标槽位: ${trackId}.${direction}`);
+  return found;
+}
+
+test('parseGitNumstatLog 解析常规提交、多提交、空提交、中文与含空格路径、二进制文件 (-\\t-\\t) 及合并提交标记', (t) => {
+  const repoDir = makeTempDir('parity-numstat-');
+  t.after(() => fs.rmSync(repoDir, { recursive: true, force: true }));
+
+  const baseSha = initGitRepo(repoDir);
+
+  // 1. 常规提交：含前导空格与中文的路径、二进制文件
+  const spacedCnName = ' 前导空格 中文 文件.txt';
+  writeFileEnsure(path.join(repoDir, 'ag', 'hooks', spacedCnName), '第一行\n第二行\n');
+  fs.writeFileSync(path.join(repoDir, 'ag', 'hooks', 'blob.bin'), Buffer.from([0x00, 0x01, 0x02, 0xff]));
+  const c1 = gitCommitAll(repoDir, 'feat: 中文与二进制提交\n\n详细说明段落');
+
+  // 2. 空提交
+  const c2 = gitCommitAllowEmpty(repoDir, 'chore: 空提交验证');
+
+  // 3. 合并提交（--no-ff）
+  runGitChecked(repoDir, ['checkout', '-b', 'merge-src']);
+  writeFileEnsure(path.join(repoDir, 'codex', 'hooks', 'merged.mjs'), 'export const m = 1;\n');
+  gitCommitAll(repoDir, 'feat: 旁路分支改动');
+  runGitChecked(repoDir, ['checkout', '-']);
+  runGitChecked(repoDir, [
+    '-c',
+    'user.name=Parity Test',
+    '-c',
+    'user.email=parity-test@example.com',
+    '-c',
+    'commit.gpgsign=false',
+    'merge',
+    '--no-ff',
+    'merge-src',
+    '-m',
+    'merge: 合入旁路分支',
+  ]);
+  const c3 = runGitChecked(repoDir, ['rev-parse', 'HEAD']);
+
+  const logRes = defaultRunGit([
+    '-C',
+    repoDir,
+    '-c',
+    'core.quotepath=false',
+    'log',
+    '--format=%x1e%H%x1f%P%x1f%aI%x1f%s%x1f%B%x1d',
+    '-m',
+    '--first-parent',
+    '--numstat',
+    '--no-renames',
+    '-z',
+    '--reverse',
+    `${baseSha}..HEAD`,
+  ]);
+  assert.equal(logRes.status, 0, logRes.stderr);
+
+  const parsed = parseGitNumstatLog(logRes.stdout);
+  assert.equal(parsed.length, 3);
+
+  // 第 1 笔：中文与前导空格路径未被 trim，二进制为 null/null/true
+  assert.equal(parsed[0].sha, c1);
+  assert.equal(parsed[0].isMerge, false);
+  assert.equal(parsed[0].parents.length, 1);
+  assert.equal(parsed[0].subject, 'feat: 中文与二进制提交');
+  assert.match(parsed[0].body, /详细说明段落/);
+  const cnFile = parsed[0].files.find((f) => f.path === `ag/hooks/${spacedCnName}`);
+  assert.ok(cnFile, `应保留前导空格和中文路径，实际: ${JSON.stringify(parsed[0].files)}`);
+  assert.equal(cnFile.added, 2);
+  assert.equal(cnFile.deleted, 0);
+  assert.equal(cnFile.binary, false);
+
+  const binFile = parsed[0].files.find((f) => f.path === 'ag/hooks/blob.bin');
+  assert.ok(binFile);
+  assert.equal(binFile.added, null);
+  assert.equal(binFile.deleted, null);
+  assert.equal(binFile.binary, true);
+
+  // 第 2 笔：空提交
+  assert.equal(parsed[1].sha, c2);
+  assert.equal(parsed[1].isMerge, false);
+  assert.deepEqual(parsed[1].files, []);
+
+  // 第 3 笔：合并提交
+  assert.equal(parsed[2].sha, c3);
+  assert.equal(parsed[2].isMerge, true);
+  assert.equal(parsed[2].parents.length, 2);
+  assert.equal(parsed[2].files.length, 1);
+  assert.equal(parsed[2].files[0].path, 'codex/hooks/merged.mjs');
+
+  // 合成原始 -z --numstat 串验证顶级文件前导空格与边界输入
+  const synthetic = [
+    `\u001e${VALID_SHA_A}\u001f${VALID_SHA_B}\u001f2026-12-15T10:00:00+08:00\u001f标题\u001f标题\n\u001d\u0000\n`,
+    `3\t1\t  leading-space.txt\u0000`,
+    `-\t-\tdir/名称 含空格.png\u0000`,
+  ].join('');
+  const synParsed = parseGitNumstatLog(synthetic);
+  assert.equal(synParsed.length, 1);
+  assert.equal(synParsed[0].files[0].path, '  leading-space.txt');
+  assert.equal(synParsed[0].files[0].added, 3);
+  assert.equal(synParsed[0].files[0].deleted, 1);
+  assert.equal(synParsed[0].files[1].path, 'dir/名称 含空格.png');
+  assert.equal(synParsed[0].files[1].binary, true);
+  assert.equal(synParsed[0].files[1].added, null);
+  assert.equal(synParsed[0].files[1].deleted, null);
+  assert.deepEqual(parseGitNumstatLog(''), []);
+});
+
+test('parseSyncFromTrailers 严格校验末尾空行分段、拒绝单段无空行与正文混排段落、支持标准带轨与简写多行格式', () => {
+  // 1. 标准带轨 + 简写多行 + 混合其他 Git trailer + 大小写归一化 + CRLF
+  const multiBody = [
+    'feat(codex): 同步两笔 Antigravity 钩子改动',
+    '',
+    '正文中提到 Sync-From: antigravity@1111111 (hooks) 不应被解析。',
+    '',
+    'Signed-off-by: Test User <test@example.com>',
+    'Sync-From: Antigravity@ABCDEF1 (hooks)',
+    'sync-from: codex@0123456789abcdef',
+    '',
+  ].join('\r\n');
+  const parsedMulti = parseSyncFromTrailers(multiBody);
+  assert.equal(parsedMulti.length, 2);
+  assert.equal(parsedMulti[0].valid, true);
+  assert.equal(parsedMulti[0].sourceSide, 'antigravity');
+  assert.equal(parsedMulti[0].sha, 'abcdef1');
+  assert.equal(parsedMulti[0].trackId, 'hooks');
+  assert.equal(parsedMulti[1].valid, true);
+  assert.equal(parsedMulti[1].sourceSide, 'codex');
+  assert.equal(parsedMulti[1].sha, '0123456789abcdef');
+  assert.equal(parsedMulti[1].trackId, undefined);
+
+  // 2. 缺失空行的单段提交：严格返回 []
+  const singleParagraph = 'feat: 无空行单段提交\nSync-From: antigravity@abcdef1 (hooks)\n';
+  assert.deepEqual(parseSyncFromTrailers(singleParagraph), []);
+
+  // 3. 末尾段落混入普通正文行：整段非严格 trailer 块，返回 []
+  const mixedTailParagraph = [
+    'feat: 正文与 trailer 混排',
+    '',
+    '这里是一行普通说明文字',
+    'Sync-From: antigravity@abcdef1 (hooks)',
+  ].join('\n');
+  assert.deepEqual(parseSyncFromTrailers(mixedTailParagraph), []);
+
+  // 4. 末尾纯 trailer 段落中包含损坏语法的 Sync-From 行：返回 valid: false
+  const malformedTail = [
+    'feat: 损坏格式测试',
+    '',
+    'Sync-From: antigravity@abcdef1 (hooks)',
+    'Sync-From: unknown@abcdef1 (hooks)',
+    'Sync-From: antigravity@12345',
+    'Sync-From: antigravity@abcdef1 (bad_track)',
+  ].join('\n');
+  const parsedBad = parseSyncFromTrailers(malformedTail);
+  assert.equal(parsedBad.length, 4);
+  assert.equal(parsedBad[0].valid, true);
+  assert.equal(parsedBad[1].valid, false);
+  assert.ok(parsedBad[1].reason);
+  assert.equal(parsedBad[2].valid, false);
+  assert.equal(parsedBad[3].valid, false);
+
+  // 5. 自定义 trailerKey
+  const customBody = 'feat: 自定义键\n\nParity-Source: antigravity@abcdef1 (rules)\n';
+  assert.deepEqual(parseSyncFromTrailers(customBody), []);
+  const customParsed = parseSyncFromTrailers(customBody, 'Parity-Source');
+  assert.equal(customParsed.length, 1);
+  assert.equal(customParsed[0].valid, true);
+  assert.equal(customParsed[0].trackId, 'rules');
+});
+
+test('collectParityDiff 单端增量切片、globalIgnorePaths 默认过滤与 --include-tests 展开、platformOnlyPaths 折叠与混合提交保留标注', (t) => {
+  const repoDir = makeTempDir('parity-diff-basic-');
+  t.after(() => fs.rmSync(repoDir, { recursive: true, force: true }));
+
+  const baseSha = initGitRepo(repoDir);
+  const ledger = makeBaseLedger();
+  ledger.tracks[0].directions.antigravityToCodex.watermarkCommit = baseSha;
+  ledger.tracks[0].directions.codexToAntigravity.watermarkCommit = baseSha;
+  writeLedger(repoDir, ledger);
+  gitCommitAll(repoDir, 'chore: 写入账本基线');
+
+  // 提交 1：仅改 .test.mjs
+  writeFileEnsure(path.join(repoDir, 'ag', 'hooks', 'main.test.mjs'), 'export const t = 1;\n');
+  const testOnlySha = gitCommitAll(repoDir, 'test(ag): 仅新增钩子测试');
+
+  // 提交 2：仅改 platformOnlyPaths 文件
+  writeFileEnsure(path.join(repoDir, 'ag', 'hooks', 'ag-only.mjs'), 'export const agOnly = 2;\n');
+  const platformOnlySha = gitCommitAll(repoDir, 'fix(ag): 仅调整平台特化脚本');
+
+  // 提交 3：同时改 platformOnlyPaths 与普通跨端文件（混合提交）
+  writeFileEnsure(path.join(repoDir, 'ag', 'hooks', 'ag-only.mjs'), 'export const agOnly = 3;\n');
+  writeFileEnsure(path.join(repoDir, 'ag', 'hooks', 'main.mjs'), 'export const a = 2;\nexport const extra = true;\n');
+  writeFileEnsure(path.join(repoDir, 'unrelated.txt'), 'not tracked in hooks\n');
+  const mixedSha = gitCommitAll(repoDir, 'feat(ag): 同时改普通脚本与特化脚本');
+
+  // 默认 includeTests: false
+  const diffDefault = collectParityDiff({ repoRoot: repoDir, tracks: ['hooks'], dir: 'a2c', patch: true });
+  assert.equal(diffDefault.ok, true);
+  assert.equal(diffDefault.repoId, 'test-parity-repo');
+  assert.equal(diffDefault.isShallow, false);
+
+  const a2c = findEntry(diffDefault, 'hooks', 'antigravityToCodex');
+  assert.deepEqual(
+    a2c.pending.map((c) => c.sha),
+    [mixedSha],
+    '默认应过滤纯测试提交，且仅保留混合提交在 pending',
+  );
+  assert.deepEqual(
+    a2c.platformOnly.map((c) => c.sha),
+    [platformOnlySha],
+    '纯特化提交应归入 platformOnly',
+  );
+  assert.equal(a2c.bothSides.length, 0);
+  assert.equal(a2c.echoSuppressed.length, 0);
+
+  // 混合提交内文件标注与精准 patch 切片（不含 unrelated.txt）
+  const mixedEntry = a2c.pending[0];
+  const mainFile = mixedEntry.files.find((f) => f.path === 'ag/hooks/main.mjs');
+  const agOnlyFile = mixedEntry.files.find((f) => f.path === 'ag/hooks/ag-only.mjs');
+  assert.ok(mainFile && mainFile.platformOnly === false);
+  assert.ok(agOnlyFile && agOnlyFile.platformOnly === true);
+  assert.equal(typeof mixedEntry.patch, 'string');
+  assert.match(mixedEntry.patch, /ag\/hooks\/main\.mjs/);
+  assert.doesNotMatch(mixedEntry.patch, /unrelated\.txt/);
+
+  // includeTests: true 后纯测试提交进入 pending
+  const diffWithTests = collectParityDiff({
+    repoRoot: repoDir,
+    tracks: ['hooks'],
+    dir: 'a2c',
+    includeTests: true,
+  });
+  const a2cWithTests = findEntry(diffWithTests, 'hooks', 'antigravityToCodex');
+  assert.deepEqual(
+    a2cWithTests.pending.map((c) => c.sha),
+    [testOnlySha, mixedSha],
+  );
+});
+
+test('collectParityDiff 双端同改折叠、跨轨双端互不干扰、sharedWatch 隔离与非对称轨道筛选', (t) => {
+  const repoDir = makeTempDir('parity-diff-multi-');
+  t.after(() => fs.rmSync(repoDir, { recursive: true, force: true }));
+
+  const baseSha = initMultiTrackGitRepo(repoDir);
+  const ledger = makeMultiTrackLedger(baseSha);
+  writeLedger(repoDir, ledger);
+  gitCommitAll(repoDir, 'chore: 写入多轨账本');
+
+  // normalizeDirectionInput 与 resolveTrackDirectionTargets 基础断言
+  assert.equal(normalizeDirectionInput('a2c'), 'antigravityToCodex');
+  assert.equal(normalizeDirectionInput('antigravityToCodex'), 'antigravityToCodex');
+  assert.equal(normalizeDirectionInput('c2a'), 'codexToAntigravity');
+  assert.equal(normalizeDirectionInput('shared'), 'sharedWatch');
+  assert.equal(normalizeDirectionInput('both'), 'both');
+  assert.equal(normalizeDirectionInput('all'), 'all');
+  assert.throws(() => normalizeDirectionInput('invalid'), (err) => err instanceof ParityUsageError && err.exitCode === 2);
+
+  // 1. 同轨双端同改（hooks: ag + codex）
+  writeFileEnsure(path.join(repoDir, 'ag', 'hooks', 'main.mjs'), 'export const a = 10;\n');
+  writeFileEnsure(path.join(repoDir, 'codex', 'hooks', 'main.mjs'), 'export const b = 10;\n');
+  const sameTrackBothSha = gitCommitAll(repoDir, 'feat: hooks 同轨双端同改');
+
+  // 2. 跨轨双端改动（hooks 的 AG + rules 的 Codex）
+  writeFileEnsure(path.join(repoDir, 'ag', 'hooks', 'main.mjs'), 'export const a = 11;\n');
+  writeFileEnsure(path.join(repoDir, 'codex', 'AGENTS.md'), '# Codex Rules v2\n');
+  const crossTrackSha = gitCommitAll(repoDir, 'feat: 跨轨双端改动');
+
+  // 3. 仅改 sharedWatchPaths
+  writeFileEnsure(path.join(repoDir, 'payload', 'skills', 'alpha', 'SKILL.md'), '# Alpha v2\n');
+  const sharedOnlySha = gitCommitAll(repoDir, 'docs: 更新共享 skill 文档');
+
+  const fullDiff = collectParityDiff({ repoRoot: repoDir });
+  assert.equal(fullDiff.entries.length, 6, '3 轨共启用 6 个方向槽（templates-skills 无 a2c）');
+
+  const hooksA2c = findEntry(fullDiff, 'hooks', 'antigravityToCodex');
+  const hooksC2a = findEntry(fullDiff, 'hooks', 'codexToAntigravity');
+  const rulesA2c = findEntry(fullDiff, 'rules', 'antigravityToCodex');
+  const rulesC2a = findEntry(fullDiff, 'rules', 'codexToAntigravity');
+  const tplC2a = findEntry(fullDiff, 'templates-skills', 'codexToAntigravity');
+  const tplShared = findEntry(fullDiff, 'templates-skills', 'sharedWatch');
+
+  assert.deepEqual(hooksA2c.bothSides.map((c) => c.sha), [sameTrackBothSha]);
+  assert.deepEqual(hooksC2a.bothSides.map((c) => c.sha), [sameTrackBothSha]);
+  assert.deepEqual(hooksA2c.pending.map((c) => c.sha), [crossTrackSha]);
+  assert.deepEqual(hooksC2a.pending.map((c) => c.sha), []);
+
+  assert.deepEqual(rulesA2c.pending.map((c) => c.sha), []);
+  assert.deepEqual(rulesC2a.pending.map((c) => c.sha), [crossTrackSha]);
+  assert.equal(rulesC2a.bothSides.length, 0);
+
+  assert.deepEqual(tplC2a.pending.map((c) => c.sha), []);
+  assert.deepEqual(tplC2a.bothSides.map((c) => c.sha), []);
+  assert.deepEqual(tplShared.pending.map((c) => c.sha), [sharedOnlySha]);
+  assert.equal(tplShared.bothSides.length, 0);
+
+  // 非对称轨道筛选：tracks: ['all'], dir: 'a2c' 自动跳过无 a2c 的 templates-skills
+  const a2cAll = collectParityDiff({ repoRoot: repoDir, tracks: ['all'], dir: 'a2c' });
+  assert.deepEqual(
+    a2cAll.entries.map((e) => `${e.trackId}.${e.direction}`),
+    ['hooks.antigravityToCodex', 'rules.antigravityToCodex'],
+  );
+
+  // 显式指定未启用 a2c 的 templates-skills 抛出 ParityUsageError(exitCode=2)
+  assert.throws(
+    () => collectParityDiff({ repoRoot: repoDir, tracks: ['templates-skills'], dir: 'a2c' }),
+    (err) => err instanceof ParityUsageError && err.exitCode === 2,
+  );
+
+  // 全仓无轨道支持所选方向抛出 ParityUsageError(exitCode=2)
+  const noSharedLedger = makeBaseLedger();
+  noSharedLedger.tracks[0].directions.antigravityToCodex.watermarkCommit = baseSha;
+  noSharedLedger.tracks[0].directions.codexToAntigravity.watermarkCommit = baseSha;
+  assert.throws(
+    () => resolveTrackDirectionTargets(noSharedLedger, { tracks: ['all'], dir: 'shared' }),
+    (err) => err instanceof ParityUsageError && err.exitCode === 2,
+  );
+  assert.throws(
+    () => resolveTrackDirectionTargets(ledger, { tracks: ['hooks'], dir: 'both', singleOnly: true }),
+    (err) => err instanceof ParityUsageError && err.exitCode === 2,
+  );
+  assert.throws(
+    () => resolveTrackDirectionTargets(ledger, { tracks: ['all'], dir: 'a2c', singleOnly: true }),
+    (err) => err instanceof ParityUsageError && err.exitCode === 2,
+  );
+});
+
+test('collectParityDiff 合并提交 (-m --first-parent) 与重命名 (--no-renames) 切片完整性', (t) => {
+  const repoDir = makeTempDir('parity-diff-merge-rename-');
+  t.after(() => fs.rmSync(repoDir, { recursive: true, force: true }));
+
+  const baseSha = initGitRepo(repoDir);
+  writeFileEnsure(path.join(repoDir, 'outside.mjs'), 'export const outside = 1;\n');
+  const prepSha = gitCommitAll(repoDir, 'chore: 准备目录外文件');
+
+  const ledger = makeBaseLedger();
+  ledger.tracks[0].directions.antigravityToCodex.watermarkCommit = prepSha;
+  ledger.tracks[0].directions.codexToAntigravity.watermarkCommit = prepSha;
+  writeLedger(repoDir, ledger);
+  gitCommitAll(repoDir, 'chore: 写入账本');
+
+  // 1. 临时分支修改源端文件后 --no-ff 合并回主分支
+  runGitChecked(repoDir, ['checkout', '-b', 'feat-ag-branch']);
+  writeFileEnsure(path.join(repoDir, 'ag', 'hooks', 'main.mjs'), 'export const a = 99;\n');
+  gitCommitAll(repoDir, 'feat(ag): 分支内修改钩子');
+  runGitChecked(repoDir, ['checkout', '-']);
+  runGitChecked(repoDir, [
+    '-c',
+    'user.name=Parity Test',
+    '-c',
+    'user.email=parity-test@example.com',
+    '-c',
+    'commit.gpgsign=false',
+    'merge',
+    '--no-ff',
+    'feat-ag-branch',
+    '-m',
+    'merge: 合入 AG 钩子特性分支',
+  ]);
+  const mergeSha = runGitChecked(repoDir, ['rev-parse', 'HEAD']);
+
+  // 2. git mv 移入受管目录
+  runGitChecked(repoDir, ['mv', 'outside.mjs', 'ag/hooks/moved-in.mjs']);
+  const moveInSha = gitCommitAll(repoDir, 'refactor: 将文件移入受管目录');
+
+  // 3. git mv 移出受管目录
+  runGitChecked(repoDir, ['mv', 'ag/hooks/moved-in.mjs', 'moved-out.mjs']);
+  const moveOutSha = gitCommitAll(repoDir, 'refactor: 将文件移出受管目录');
+
+  const diffRes = collectParityDiff({ repoRoot: repoDir, tracks: ['hooks'], dir: 'a2c', patch: true });
+  const a2c = findEntry(diffRes, 'hooks', 'antigravityToCodex');
+  assert.deepEqual(
+    a2c.pending.map((c) => c.sha),
+    [mergeSha, moveInSha, moveOutSha],
+    '合并提交应只计 1 笔且移入/移出均应命中',
+  );
+
+  // 合并提交：isMerge 为 true 且 patch 非空包含真实改动
+  assert.equal(a2c.pending[0].isMerge, true);
+  assert.equal(typeof a2c.pending[0].patch, 'string');
+  assert.ok(a2c.pending[0].patch.length > 0);
+  assert.match(a2c.pending[0].patch, /\+export const a = 99;/);
+
+  // 移入与移出均在 --no-renames 下拆出对应受管路径
+  assert.ok(a2c.pending[1].files.some((f) => f.path === 'ag/hooks/moved-in.mjs'));
+  assert.ok(a2c.pending[2].files.some((f) => f.path === 'ag/hooks/moved-in.mjs'));
+  assert.ok(baseSha.length === 40);
+});
+
+test('collectParityDiff Sync-From 回声抑制与多 trailer 异常防误吞', (t) => {
+  const repoDir = makeTempDir('parity-diff-echo-');
+  t.after(() => fs.rmSync(repoDir, { recursive: true, force: true }));
+
+  const baseSha = initMultiTrackGitRepo(repoDir);
+
+  // 源端常规提交（hooks）
+  writeFileEnsure(path.join(repoDir, 'ag', 'hooks', 'main.mjs'), 'export const a = 2;\n');
+  const agHookSha = gitCommitAll(repoDir, 'feat(ag): hooks 改动');
+
+  // 源端合并提交（hooks，验证省略 trackId 反查源提交携带 -m --first-parent）
+  runGitChecked(repoDir, ['checkout', '-b', 'ag-merge-src']);
+  writeFileEnsure(path.join(repoDir, 'ag', 'hooks', 'main.mjs'), 'export const a = 3;\n');
+  gitCommitAll(repoDir, 'feat(ag): 分支内修改 hooks');
+  runGitChecked(repoDir, ['checkout', '-']);
+  runGitChecked(repoDir, [
+    '-c',
+    'user.name=Parity Test',
+    '-c',
+    'user.email=parity-test@example.com',
+    '-c',
+    'commit.gpgsign=false',
+    'merge',
+    '--no-ff',
+    'ag-merge-src',
+    '-m',
+    'merge(ag): 合入 hooks 改动',
+  ]);
+  const agHookMergeSha = runGitChecked(repoDir, ['rev-parse', 'HEAD']);
+
+  // 源端另一轨道提交（rules）
+  writeFileEnsure(path.join(repoDir, 'ag', 'rules', 'core.md'), '# AG Rules v2\n');
+  const agRulesSha = gitCommitAll(repoDir, 'docs(ag): rules 改动');
+
+  // 将水位线锚定在此时刻，随后产生各类 Codex 侧提交
+  const wmSha = agRulesSha;
+  const ledger = makeMultiTrackLedger(wmSha);
+  writeLedger(repoDir, ledger);
+  gitCommitAll(repoDir, 'chore: 写入回声测试账本');
+
+  // 1. 标准带轨格式 -> 应抑制
+  writeFileEnsure(path.join(repoDir, 'codex', 'hooks', 'main.mjs'), 'export const b = 2;\n');
+  const echoExplicitSha = gitCommitAll(
+    repoDir,
+    `feat(codex): 同步 hooks 改动\n\nSync-From: antigravity@${agHookSha.slice(0, 7)} (hooks)`,
+  );
+
+  // 2. 省略 trackId 指向同轨 merge commit -> 应通过 -m --first-parent 反查并抑制
+  writeFileEnsure(path.join(repoDir, 'codex', 'hooks', 'main.mjs'), 'export const b = 3;\n');
+  const echoMergeInferredSha = gitCommitAll(
+    repoDir,
+    `feat(codex): 同步 hooks 合并提交\n\nSync-From: antigravity@${agHookMergeSha.slice(0, 7)}`,
+  );
+
+  // 3. 省略 trackId 但源提交仅改了 rules 轨 -> hooks 轨不得抑制，保留在 pending
+  writeFileEnsure(path.join(repoDir, 'codex', 'hooks', 'main.mjs'), 'export const b = 4;\n');
+  const otherTrackSha = gitCommitAll(
+    repoDir,
+    `feat(codex): 误引另一轨道源提交\n\nSync-From: antigravity@${agRulesSha.slice(0, 7)}`,
+  );
+
+  // 4. 同提交带 1 条有效 + 1 条不存在 SHA -> 拒绝抑制，保留在 pending 且 warnings 非空
+  writeFileEnsure(path.join(repoDir, 'codex', 'hooks', 'main.mjs'), 'export const b = 5;\n');
+  const badShaMixed = gitCommitAll(
+    repoDir,
+    `feat(codex): 含缺失 SHA 的多 trailer\n\nSync-From: antigravity@${agHookSha.slice(0, 7)} (hooks)\nSync-From: antigravity@deadbee (hooks)`,
+  );
+
+  // 5. 同提交带 1 条有效 + 1 条未知 trackId -> 拒绝抑制
+  writeFileEnsure(path.join(repoDir, 'codex', 'hooks', 'main.mjs'), 'export const b = 6;\n');
+  const unknownTrackMixed = gitCommitAll(
+    repoDir,
+    `feat(codex): 含未知轨道的多 trailer\n\nSync-From: antigravity@${agHookSha.slice(0, 7)} (hooks)\nSync-From: antigravity@${agHookSha.slice(0, 7)} (ghost-track)`,
+  );
+
+  // 6. 同提交带 1 条有效 + 1 条语法损坏行 -> 拒绝抑制
+  writeFileEnsure(path.join(repoDir, 'codex', 'hooks', 'main.mjs'), 'export const b = 7;\n');
+  const malformedMixed = gitCommitAll(
+    repoDir,
+    `feat(codex): 含损坏格式的多 trailer\n\nSync-From: antigravity@${agHookSha.slice(0, 7)} (hooks)\nSync-From: broken-trailer-value`,
+  );
+
+  // 7. 同轨双端同改提交即使带合法 Sync-From 仍归 bothSides 不归 echoSuppressed
+  writeFileEnsure(path.join(repoDir, 'ag', 'hooks', 'main.mjs'), 'export const a = 8;\n');
+  writeFileEnsure(path.join(repoDir, 'codex', 'hooks', 'main.mjs'), 'export const b = 8;\n');
+  const bothWithTrailerSha = gitCommitAll(
+    repoDir,
+    `feat: 双端同改却带 Sync-From\n\nSync-From: antigravity@${agHookSha.slice(0, 7)} (hooks)`,
+  );
+
+  const diffRes = collectParityDiff({ repoRoot: repoDir, tracks: ['hooks'], dir: 'c2a' });
+  const c2a = findEntry(diffRes, 'hooks', 'codexToAntigravity');
+
+  assert.deepEqual(
+    c2a.echoSuppressed.map((c) => c.sha),
+    [echoExplicitSha, echoMergeInferredSha],
+  );
+  assert.deepEqual(
+    c2a.bothSides.map((c) => c.sha),
+    [bothWithTrailerSha],
+  );
+  assert.deepEqual(
+    c2a.pending.map((c) => c.sha),
+    [otherTrackSha, badShaMixed, unknownTrackMixed, malformedMixed],
+  );
+  assert.ok(c2a.warnings.length >= 3, '异常 trailer 必须产出告警');
+
+  // 8. 歧义短 SHA 模拟（包装真实 defaultRunGit，仅拦截目标短 SHA 的 rev-parse）
+  writeFileEnsure(path.join(repoDir, 'codex', 'hooks', 'main.mjs'), 'export const b = 9;\n');
+  const ambiguousShaCommit = gitCommitAll(
+    repoDir,
+    `feat(codex): 含歧义前缀 SHA\n\nSync-From: antigravity@${agHookSha.slice(0, 7)} (hooks)\nSync-From: antigravity@1234567 (hooks)`,
+  );
+  const ambigDiff = collectParityDiff({
+    repoRoot: repoDir,
+    tracks: ['hooks'],
+    dir: 'c2a',
+    runGit: (args, opts) => {
+      if (args.includes('rev-parse') && args.includes('1234567^{commit}')) {
+        return {
+          status: 128,
+          stdout: '',
+          stderr: 'error: short SHA1 1234567 is ambiguous\n',
+          error: null,
+        };
+      }
+      return defaultRunGit(args, opts);
+    },
+  });
+  const ambigC2a = findEntry(ambigDiff, 'hooks', 'codexToAntigravity');
+  assert.ok(
+    ambigC2a.pending.some((c) => c.sha === ambiguousShaCommit),
+    '歧义短 SHA 必须拒绝抑制并保留在 pending',
+  );
+  assert.ok(ambigC2a.warnings.some((w) => /1234567|ambiguous|歧义/i.test(w)));
+  assert.ok(baseSha.length === 40);
+});
+
+test('collectParityDiff deferred 跨水位线相对位置查询与异常仓库退出码边界', (t) => {
+  // 1. 正常完整仓库：before-watermark / at-watermark / after-watermark 与 pending.deferred 标记
+  const repoDir = makeTempDir('parity-diff-deferred-');
+  const noGitDir = makeTempDir('parity-diff-nogit-');
+  const shallowParent = makeTempDir('parity-diff-shallow-');
+  const shallowRepo = path.join(shallowParent, 'repo');
+  t.after(() => {
+    fs.rmSync(repoDir, { recursive: true, force: true });
+    fs.rmSync(noGitDir, { recursive: true, force: true });
+    fs.rmSync(shallowParent, { recursive: true, force: true });
+  });
+
+  const c1 = initGitRepo(repoDir);
+  writeFileEnsure(path.join(repoDir, 'ag', 'hooks', 'main.mjs'), 'export const a = 2;\n');
+  const c2 = gitCommitAll(repoDir, 'feat(ag): 第二笔位于水位线');
+  writeFileEnsure(path.join(repoDir, 'ag', 'hooks', 'main.mjs'), 'export const a = 3;\n');
+  const c3 = gitCommitAll(repoDir, 'feat(ag): 第三笔在水位线之后');
+
+  const ledger = makeBaseLedger();
+  ledger.tracks[0].directions.antigravityToCodex.watermarkCommit = c2;
+  ledger.tracks[0].directions.antigravityToCodex.deferred = [
+    { sha: c1, note: '水位线前暂缓' },
+    { sha: c2, note: '水位线处暂缓' },
+    { sha: c3, note: '水位线后暂缓' },
+  ];
+  ledger.tracks[0].directions.codexToAntigravity.watermarkCommit = c3;
+  writeLedger(repoDir, ledger);
+  gitCommitAll(repoDir, 'chore: 写入 deferred 账本');
+
+  const diffRes = collectParityDiff({ repoRoot: repoDir, tracks: ['hooks'], dir: 'a2c' });
+  const a2c = findEntry(diffRes, 'hooks', 'antigravityToCodex');
+  assert.equal(a2c.deferred.length, 3);
+  assert.equal(a2c.deferred[0].sha, c1);
+  assert.equal(a2c.deferred[0].relativePosition, 'before-watermark');
+  assert.equal(a2c.deferred[0].subject, 'chore: 初始基线提交');
+  assert.equal(a2c.deferred[0].shallowUnavailable, false);
+
+  assert.equal(a2c.deferred[1].sha, c2);
+  assert.equal(a2c.deferred[1].relativePosition, 'at-watermark');
+  assert.equal(a2c.deferred[1].subject, 'feat(ag): 第二笔位于水位线');
+
+  assert.equal(a2c.deferred[2].sha, c3);
+  assert.equal(a2c.deferred[2].relativePosition, 'after-watermark');
+  assert.equal(a2c.deferred[2].subject, 'feat(ag): 第三笔在水位线之后');
+
+  assert.equal(a2c.pending.length, 1);
+  assert.equal(a2c.pending[0].sha, c3);
+  assert.equal(a2c.pending[0].deferred, true);
+
+  // 2. 无 .git 目录执行 collectParityDiff 抛出 ParityRuntimeError(exitCode=1)
+  populateBaseFiles(noGitDir);
+  writeLedger(noGitDir, makeBaseLedger());
+  assert.throws(
+    () => collectParityDiff({ repoRoot: noGitDir }),
+    (err) => err instanceof ParityRuntimeError && err.exitCode === 1,
+  );
+
+  // 3. 完整仓库下 HEAD 早于 watermarkCommit（或分叉非祖先）抛出 ParityRuntimeError
+  const headBeforeWmRepo = makeTempDir('parity-diff-head-behind-');
+  t.after(() => fs.rmSync(headBeforeWmRepo, { recursive: true, force: true }));
+  const h1 = initGitRepo(headBeforeWmRepo);
+  writeFileEnsure(path.join(headBeforeWmRepo, 'ag', 'hooks', 'main.mjs'), 'export const a = 2;\n');
+  const h2 = gitCommitAll(headBeforeWmRepo, 'feat: 较新提交');
+  runGitChecked(headBeforeWmRepo, ['checkout', '-b', 'older-head', h1]);
+  const aheadWmLedger = makeBaseLedger();
+  aheadWmLedger.tracks[0].directions.antigravityToCodex.watermarkCommit = h2;
+  aheadWmLedger.tracks[0].directions.codexToAntigravity.watermarkCommit = h1;
+  writeLedger(headBeforeWmRepo, aheadWmLedger);
+  assert.throws(
+    () => collectParityDiff({ repoRoot: headBeforeWmRepo }),
+    (err) => err instanceof ParityRuntimeError && err.exitCode === 1,
+  );
+
+  // 4. 真实浅克隆（--no-local --depth=1）边界验证
+  runGitChecked(shallowParent, ['clone', '--no-local', '--depth=1', repoDir, shallowRepo]);
+  assert.equal(runGitChecked(shallowRepo, ['rev-parse', '--is-shallow-repository']), 'true');
+  const shallowHead = runGitChecked(shallowRepo, ['rev-parse', 'HEAD']);
+
+  // 4a. watermarkCommit 不可达 -> 抛 ParityRuntimeError 且含 git fetch --unshallow 提示
+  const shallowMissingWm = makeBaseLedger();
+  shallowMissingWm.tracks[0].directions.antigravityToCodex.watermarkCommit = c1;
+  shallowMissingWm.tracks[0].directions.codexToAntigravity.watermarkCommit = shallowHead;
+  writeLedger(shallowRepo, shallowMissingWm);
+  assert.throws(
+    () => collectParityDiff({ repoRoot: shallowRepo }),
+    (err) => err instanceof ParityRuntimeError && err.exitCode === 1 && /git fetch --unshallow/.test(err.message),
+  );
+
+  // 4b. watermarkCommit 可达但更早 deferred[].sha 不可达 -> 不抛错，标 shallowUnavailable 与 unknown (shallow)
+  const shallowMissingDeferred = makeBaseLedger();
+  shallowMissingDeferred.tracks[0].directions.antigravityToCodex.watermarkCommit = shallowHead;
+  shallowMissingDeferred.tracks[0].directions.antigravityToCodex.deferred = [
+    { sha: c1, note: '浅克隆中已截断的历史暂缓项' },
+  ];
+  shallowMissingDeferred.tracks[0].directions.codexToAntigravity.watermarkCommit = shallowHead;
+  writeLedger(shallowRepo, shallowMissingDeferred);
+
+  const shallowDiffOk = collectParityDiff({ repoRoot: shallowRepo, tracks: ['hooks'], dir: 'a2c' });
+  assert.equal(shallowDiffOk.ok, true);
+  assert.equal(shallowDiffOk.isShallow, true);
+  const shallowA2c = findEntry(shallowDiffOk, 'hooks', 'antigravityToCodex');
+  assert.equal(shallowA2c.deferred.length, 1);
+  assert.equal(shallowA2c.deferred[0].sha, c1);
+  assert.equal(shallowA2c.deferred[0].shallowUnavailable, true);
+  assert.equal(shallowA2c.deferred[0].relativePosition, 'unknown (shallow)');
+});
+
+test('applyParityMark 推进、--force-rewind 恢复坏水位线、多槽位原子预检、deferred 保留与脏区/冲突护栏', (t) => {
+  const repoDir = makeTempDir('parity-mark-');
+  t.after(() => fs.rmSync(repoDir, { recursive: true, force: true }));
+
+  const c1 = initMultiTrackGitRepo(repoDir);
+  writeFileEnsure(path.join(repoDir, 'ag', 'hooks', 'main.mjs'), 'export const a = 2;\n');
+  const c2 = gitCommitAll(repoDir, 'feat(ag): 第二笔提交');
+  writeFileEnsure(path.join(repoDir, 'ag', 'rules', 'core.md'), '# AG Rules v2\n');
+  const c3 = gitCommitAll(repoDir, 'docs(ag): 第三笔提交');
+
+  // 创建旁路分支非祖先提交
+  runGitChecked(repoDir, ['checkout', '-b', 'side-fork', c1]);
+  writeFileEnsure(path.join(repoDir, 'side-only.txt'), 'side\n');
+  const sideSha = gitCommitAll(repoDir, 'feat: 分叉旁路提交');
+  runGitChecked(repoDir, ['checkout', '-']);
+
+  const ledgerPath = path.join(repoDir, PARITY_LEDGER_FILENAME);
+  const ledger = makeMultiTrackLedger(c1);
+  ledger.tracks[0].directions.antigravityToCodex.deferred = [{ sha: c1, note: '既有暂缓项必须保留' }];
+  writeLedger(repoDir, ledger);
+  gitCommitAll(repoDir, 'chore: 写入初始账本');
+
+  // 1. dryRun: true 零落盘
+  const beforeDryText = fs.readFileSync(ledgerPath, 'utf8');
+  const dryRes = applyParityMark({
+    repoRoot: repoDir,
+    action: 'advance',
+    tracks: ['hooks'],
+    dir: 'a2c',
+    to: c2,
+    dryRun: true,
+  });
+  assert.equal(dryRes.ok, true);
+  assert.equal(dryRes.dryRun, true);
+  assert.equal(dryRes.changed, true);
+  assert.equal(fs.readFileSync(ledgerPath, 'utf8'), beforeDryText, 'dryRun 不得修改磁盘文件');
+
+  // 2. 正常推进：写回 40 位小写 SHA、2 空格 JSON + LF 尾换行，且保留既有 deferred
+  const advRes = applyParityMark({
+    repoRoot: repoDir,
+    action: 'advance',
+    tracks: ['hooks'],
+    dir: 'a2c',
+    to: c2.slice(0, 7),
+  });
+  assert.equal(advRes.ok, true);
+  assert.equal(advRes.changed, true);
+  const writtenRaw = fs.readFileSync(ledgerPath, 'utf8');
+  assert.equal(writtenRaw.includes('\r\n'), false, '必须使用纯 LF 换行');
+  assert.equal(writtenRaw.endsWith('\n'), true, '必须带 LF 尾换行');
+  const writtenObj = JSON.parse(writtenRaw);
+  assert.equal(writtenRaw, `${JSON.stringify(writtenObj, null, 2)}\n`, '必须是 2 空格缩进 JSON');
+  assert.equal(writtenObj.tracks[0].directions.antigravityToCodex.watermarkCommit, c2);
+  assert.deepEqual(writtenObj.tracks[0].directions.antigravityToCodex.deferred, [
+    { sha: c1, note: '既有暂缓项必须保留' },
+  ]);
+
+  // 3. 幂等推进：changed === false
+  const idempotentRes = applyParityMark({
+    repoRoot: repoDir,
+    action: 'advance',
+    tracks: ['hooks'],
+    dir: 'a2c',
+    to: c2,
+  });
+  assert.equal(idempotentRes.ok, true);
+  assert.equal(idempotentRes.changed, false);
+
+  // 4. 回退或非祖先旧水位线默认抛 ParityRuntimeError，传 forceRewind: true 成功恢复
+  assert.throws(
+    () =>
+      applyParityMark({
+        repoRoot: repoDir,
+        action: 'advance',
+        tracks: ['hooks'],
+        dir: 'a2c',
+        to: c1,
+      }),
+    (err) => err instanceof ParityRuntimeError && err.exitCode === 1,
+  );
+
+  // 构造损坏旧水位线（非祖先 SHA 与完全不存在 SHA），验证 readParityLedger 跳过第 6 项允许 --force-rewind 恢复
+  const brokenWmLedger = JSON.parse(fs.readFileSync(ledgerPath, 'utf8'));
+  brokenWmLedger.tracks[0].directions.antigravityToCodex.watermarkCommit = sideSha;
+  brokenWmLedger.tracks[1].directions.antigravityToCodex.watermarkCommit = VALID_SHA_A;
+  writeLedger(repoDir, brokenWmLedger);
+
+  assert.throws(
+    () =>
+      applyParityMark({
+        repoRoot: repoDir,
+        action: 'advance',
+        tracks: ['hooks'],
+        dir: 'a2c',
+        to: c3,
+      }),
+    (err) => err instanceof ParityRuntimeError && err.exitCode === 1,
+  );
+
+  const rewindRes = applyParityMark({
+    repoRoot: repoDir,
+    action: 'advance',
+    tracks: ['hooks', 'rules'],
+    dir: 'a2c',
+    to: c3,
+    forceRewind: true,
+  });
+  assert.equal(rewindRes.ok, true);
+  assert.equal(rewindRes.changed, true);
+  const afterRewind = JSON.parse(fs.readFileSync(ledgerPath, 'utf8'));
+  assert.equal(afterRewind.tracks[0].directions.antigravityToCodex.watermarkCommit, c3);
+  assert.equal(afterRewind.tracks[1].directions.antigravityToCodex.watermarkCommit, c3);
+
+  // 5. 多槽位原子预检：第 1 槽位可前进，第 2 槽位回退失败 -> 第 1 槽位亦零写入
+  const atomicSetup = JSON.parse(fs.readFileSync(ledgerPath, 'utf8'));
+  atomicSetup.tracks[0].directions.antigravityToCodex.watermarkCommit = c1; // 可前进到 c2
+  atomicSetup.tracks[1].directions.antigravityToCodex.watermarkCommit = c3; // 推进到 c2 属回退，将失败
+  writeLedger(repoDir, atomicSetup);
+  const beforeAtomicText = fs.readFileSync(ledgerPath, 'utf8');
+
+  assert.throws(
+    () =>
+      applyParityMark({
+        repoRoot: repoDir,
+        action: 'advance',
+        tracks: ['hooks', 'rules'],
+        dir: 'a2c',
+        to: c2,
+      }),
+    (err) => err instanceof ParityRuntimeError && err.exitCode === 1,
+  );
+  assert.equal(fs.readFileSync(ledgerPath, 'utf8'), beforeAtomicText, '第 2 槽位失败时第 1 槽位必须零写入');
+
+  // 6. --defer 幂等 upsert（含防个人路径泄漏）、--resolve 唯一前缀匹配成功、歧义/缺失抛 ParityRuntimeError
+  const leakedNote = `暂缓于 /${'Users'}/${'alice'}/work`;
+  assert.throws(
+    () =>
+      applyParityMark({
+        repoRoot: repoDir,
+        action: 'defer',
+        tracks: ['hooks'],
+        dir: 'a2c',
+        defer: c2,
+        note: leakedNote,
+      }),
+    (err) => err instanceof ParityRuntimeError && !err.message.includes('alice') && !err.message.includes(leakedNote),
+  );
+
+  const deferAdd = applyParityMark({
+    repoRoot: repoDir,
+    action: 'defer',
+    tracks: ['hooks'],
+    dir: 'a2c',
+    defer: c2.slice(0, 7),
+    note: '初次暂缓原因',
+  });
+  assert.equal(deferAdd.ok, true);
+  assert.equal(deferAdd.changed, true);
+
+  // 重复同 note 幂等
+  const deferSame = applyParityMark({
+    repoRoot: repoDir,
+    action: 'defer',
+    tracks: ['hooks'],
+    dir: 'a2c',
+    defer: c2,
+    note: '初次暂缓原因',
+  });
+  assert.equal(deferSame.ok, true);
+  assert.equal(deferSame.changed, false);
+
+  // 更新 note upsert
+  const deferUpdate = applyParityMark({
+    repoRoot: repoDir,
+    action: 'defer',
+    tracks: ['hooks'],
+    dir: 'a2c',
+    defer: c2,
+    note: '更新后的暂缓原因',
+  });
+  assert.equal(deferUpdate.ok, true);
+  assert.equal(deferUpdate.changed, true);
+  const afterDefer = JSON.parse(fs.readFileSync(ledgerPath, 'utf8'));
+  const deferredList = afterDefer.tracks[0].directions.antigravityToCodex.deferred;
+  assert.equal(deferredList.find((d) => d.sha === c2)?.note, '更新后的暂缓原因');
+
+  // --resolve 唯一前缀核销成功
+  const resolveOk = applyParityMark({
+    repoRoot: repoDir,
+    action: 'resolve',
+    tracks: ['hooks'],
+    dir: 'a2c',
+    resolve: c2.slice(0, 8),
+  });
+  assert.equal(resolveOk.ok, true);
+  assert.equal(resolveOk.changed, true);
+
+  // --resolve 缺失抛 ParityRuntimeError
+  assert.throws(
+    () =>
+      applyParityMark({
+        repoRoot: repoDir,
+        action: 'resolve',
+        tracks: ['hooks'],
+        dir: 'a2c',
+        resolve: 'deadbeef',
+      }),
+    (err) => err instanceof ParityRuntimeError && err.exitCode === 1,
+  );
+
+  // --resolve 前缀歧义抛 ParityRuntimeError（写入两条同前缀 40 位 SHA 后验证）
+  const ambigLedger = JSON.parse(fs.readFileSync(ledgerPath, 'utf8'));
+  const ambigA = '1234567800000000000000000000000000000001';
+  const ambigB = '1234567800000000000000000000000000000002';
+  ambigLedger.tracks[0].directions.antigravityToCodex.deferred = [
+    { sha: ambigA, note: 'A' },
+    { sha: ambigB, note: 'B' },
+  ];
+  writeLedger(repoDir, ambigLedger);
+  assert.throws(
+    () =>
+      applyParityMark({
+        repoRoot: repoDir,
+        action: 'resolve',
+        tracks: ['hooks'],
+        dir: 'a2c',
+        resolve: '12345678',
+      }),
+    (err) => err instanceof ParityRuntimeError && err.exitCode === 1,
+  );
+
+  // 非法参数组合统一抛 ParityUsageError(exitCode=2)
+  assert.throws(
+    () =>
+      applyParityMark({
+        repoRoot: repoDir,
+        action: 'resolve',
+        tracks: ['hooks'],
+        dir: 'a2c',
+        resolve: '12345',
+      }),
+    (err) => err instanceof ParityUsageError && err.exitCode === 2,
+  );
+  assert.throws(
+    () =>
+      applyParityMark({
+        repoRoot: repoDir,
+        action: 'defer',
+        tracks: ['hooks'],
+        dir: 'a2c',
+        defer: c2,
+        note: '   ',
+      }),
+    (err) => err instanceof ParityUsageError && err.exitCode === 2,
+  );
+  assert.throws(
+    () =>
+      applyParityMark({
+        repoRoot: repoDir,
+        action: 'defer',
+        tracks: ['hooks'],
+        dir: 'a2c',
+        defer: c2,
+        note: 'ok',
+        forceRewind: true,
+      }),
+    (err) => err instanceof ParityUsageError && err.exitCode === 2,
+  );
+  assert.throws(
+    () =>
+      applyParityMark({
+        repoRoot: repoDir,
+        action: 'advance',
+        tracks: ['hooks'],
+        dir: 'a2c',
+        to: '--all',
+      }),
+    (err) => err instanceof ParityRuntimeError && err.exitCode === 1,
+  );
+
+  // 7. 源端新子目录内未追踪文件护栏（git status --porcelain -z -uall）与 .test.mjs 忽略
+  // 先重置干净基线
+  const cleanSetup = makeMultiTrackLedger(c1);
+  writeLedger(repoDir, cleanSetup);
+  gitCommitAll(repoDir, 'chore: 重置干净工作区用于脏区测试');
+
+  // 7a. 仅新增未追踪的 .test.mjs：受 globalIgnorePaths 过滤，推进到 HEAD 无告警，requireClean 也通过
+  const untrackedTestFile = path.join(repoDir, 'ag', 'hooks', 'new-subdir', 'only.test.mjs');
+  writeFileEnsure(untrackedTestFile, 'export const t = 1;\n');
+  const cleanWithTestRes = applyParityMark({
+    repoRoot: repoDir,
+    action: 'advance',
+    tracks: ['hooks'],
+    dir: 'a2c',
+    to: 'HEAD',
+    requireClean: true,
+    dryRun: true,
+  });
+  assert.equal(cleanWithTestRes.ok, true);
+  assert.deepEqual(cleanWithTestRes.warnings, []);
+  fs.rmSync(path.join(repoDir, 'ag', 'hooks', 'new-subdir'), { recursive: true, force: true });
+
+  // 7b. 源端新子目录内未追踪普通源码文件：推进到 HEAD 产生 warnings，传 requireClean: true 抛 ParityRuntimeError
+  const untrackedSrcFile = path.join(repoDir, 'ag', 'hooks', 'new-subdir', 'fresh.mjs');
+  writeFileEnsure(untrackedSrcFile, 'export const fresh = 1;\n');
+  const warnDirtyRes = applyParityMark({
+    repoRoot: repoDir,
+    action: 'advance',
+    tracks: ['hooks'],
+    dir: 'a2c',
+    to: 'HEAD',
+    dryRun: true,
+  });
+  assert.equal(warnDirtyRes.ok, true);
+  assert.ok(warnDirtyRes.warnings.length > 0, '推进到 HEAD 且源端有未追踪文件应产生警告');
+  assert.ok(warnDirtyRes.warnings.some((w) => w.includes('ag/hooks/new-subdir/fresh.mjs')));
+
+  assert.throws(
+    () =>
+      applyParityMark({
+        repoRoot: repoDir,
+        action: 'advance',
+        tracks: ['hooks'],
+        dir: 'a2c',
+        to: 'HEAD',
+        requireClean: true,
+      }),
+    (err) => err instanceof ParityRuntimeError && err.exitCode === 1,
+  );
+  fs.rmSync(path.join(repoDir, 'ag', 'hooks', 'new-subdir'), { recursive: true, force: true });
+
+  // 8. 冲突态 parity-sync.json 拒写抛 ParityRuntimeError（构造真实 Git UU 冲突索引）
+  const conflictRepo = makeTempDir('parity-mark-conflict-');
+  t.after(() => fs.rmSync(conflictRepo, { recursive: true, force: true }));
+  const baseConflictSha = initGitRepo(conflictRepo);
+  const conflictLedgerA = makeBaseLedger();
+  conflictLedgerA.tracks[0].directions.antigravityToCodex.watermarkCommit = baseConflictSha;
+  conflictLedgerA.tracks[0].directions.codexToAntigravity.watermarkCommit = baseConflictSha;
+  writeLedger(conflictRepo, conflictLedgerA);
+  gitCommitAll(conflictRepo, 'chore: 冲突测试基线');
+
+  runGitChecked(conflictRepo, ['checkout', '-b', 'conflict-side']);
+  const conflictSide = structuredClone(conflictLedgerA);
+  conflictSide.tracks[0].description = '旁路分支修改的轨道说明';
+  writeLedger(conflictRepo, conflictSide);
+  gitCommitAll(conflictRepo, 'chore: 旁路改账本');
+
+  runGitChecked(conflictRepo, ['checkout', '-']);
+  const conflictMain = structuredClone(conflictLedgerA);
+  conflictMain.tracks[0].description = '主分支修改的轨道说明';
+  writeLedger(conflictRepo, conflictMain);
+  const conflictHead = gitCommitAll(conflictRepo, 'chore: 主分支改账本');
+
+  const mergeRes = defaultRunGit([
+    '-C',
+    conflictRepo,
+    '-c',
+    'user.name=Parity Test',
+    '-c',
+    'user.email=parity-test@example.com',
+    '-c',
+    'commit.gpgsign=false',
+    'merge',
+    'conflict-side',
+  ]);
+  assert.notEqual(mergeRes.status, 0, '预期触发真实合并冲突');
+  // 即使将工作区文本恢复为合法 JSON 但尚未 git add 解决冲突索引，仍必须按冲突态拒写
+  writeLedger(conflictRepo, conflictMain);
+  assert.throws(
+    () =>
+      applyParityMark({
+        repoRoot: conflictRepo,
+        action: 'advance',
+        tracks: ['hooks'],
+        dir: 'a2c',
+        to: conflictHead,
+      }),
+    (err) => err instanceof ParityRuntimeError && err.exitCode === 1 && /冲突/.test(err.message),
+  );
 });

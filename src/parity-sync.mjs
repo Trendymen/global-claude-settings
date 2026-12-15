@@ -1,6 +1,7 @@
-// 双端增量同步核心引擎：负责账本校验、POSIX/Glob 路径匹配与审计体检。
+// 双端增量同步核心引擎：负责账本校验、路径匹配、增量采集与原子标记。
 
 import { spawnSync } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -46,9 +47,25 @@ const REPO_ID_RE = /^[A-Za-z0-9._-]+$/;
 const TRAILER_KEY_RE = /^[A-Za-z0-9-]+$/;
 const TRACK_ID_RE = /^[a-z0-9][a-z0-9-]*$/;
 const FULL_SHA_RE = /^[0-9a-f]{40}$/;
+const SHA_PREFIX_RE = /^[0-9a-fA-F]{7,40}$/;
 const DRIVE_PREFIX_RE = /^[A-Za-z]:/;
 const UNSUPPORTED_GLOB_RE = /[?[\]{}]/;
 const CONTROL_CHAR_RE = /[\0\r\n]/;
+
+const DIRECTION_ALIAS_MAP = Object.freeze({
+  a2c: 'antigravityToCodex',
+  antigravitytocodex: 'antigravityToCodex',
+  c2a: 'codexToAntigravity',
+  codextoantigravity: 'codexToAntigravity',
+  shared: 'sharedWatch',
+  sharedwatch: 'sharedWatch',
+  both: 'both',
+  all: 'all',
+});
+
+const TRAILER_LINE_RE = /^([A-Za-z][A-Za-z0-9-]*):\s*(\S.*)$/;
+const SYNC_FROM_VALUE_RE = /^(antigravity|codex)@([0-9a-fA-F]{7,40})(?:\s+\(([a-z0-9][a-z0-9-]*)\))?$/i;
+const DEFAULT_TEST_IGNORE_PATTERN = '**/*.test.mjs';
 
 const POSIX_PERSONAL_PATH_RE = /\/(?:Users|home)\/([^/\s"'`()[\],;:、，。；：！？（）【】《》]+)/g;
 const WIN_PERSONAL_PATH_RE = /[A-Za-z]:[\\/]+Users[\\/]+([^\\/\s"'`()[\],;:、，。；：！？（）【】《》]+)/gi;
@@ -1068,5 +1085,1331 @@ export function auditParityLedger({ repoRoot = process.cwd(), fsImpl = fs, runGi
     infos,
     ledger: staticRes.ledger,
     summary,
+  };
+}
+
+/**
+ * 将方向参数或简写别名归一化为标准方向名。
+ *
+ * @param {string} input 用户传入的方向字符串
+ * @returns {'antigravityToCodex' | 'codexToAntigravity' | 'sharedWatch' | 'both' | 'all'} 归一化后的方向值
+ */
+export function normalizeDirectionInput(input) {
+  if (typeof input !== 'string') {
+    throw new ParityUsageError('方向参数 --dir 必须是字符串（可选: a2c, c2a, shared, both, all）');
+  }
+  const key = input.trim().toLowerCase();
+  if (!key || !Object.hasOwn(DIRECTION_ALIAS_MAP, key)) {
+    throw new ParityUsageError(
+      `不支持的方向参数: ${input}（可选: a2c, antigravityToCodex, c2a, codexToAntigravity, shared, sharedWatch, both, all）`,
+    );
+  }
+  return DIRECTION_ALIAS_MAP[key];
+}
+
+// 拆解并校验轨道参数列表，保证不出现空项或 all 与具体轨道混用
+function normalizeTrackListInput(tracks, singleOnly) {
+  let rawList;
+  if (typeof tracks === 'string') {
+    rawList = tracks.split(',');
+  } else if (Array.isArray(tracks)) {
+    rawList = [...tracks];
+  } else {
+    throw new ParityUsageError('轨道参数 --track 必须是字符串或字符串数组');
+  }
+
+  if (rawList.length === 0) {
+    throw new ParityUsageError('轨道参数 --track 不能为空');
+  }
+
+  const trimmed = [];
+  for (const item of rawList) {
+    if (typeof item !== 'string') {
+      throw new ParityUsageError('轨道参数 --track 中的每项都必须是字符串');
+    }
+    const clean = item.trim();
+    if (!clean) {
+      throw new ParityUsageError('轨道参数 --track 包含空项，请检查逗号分隔格式');
+    }
+    trimmed.push(clean);
+  }
+
+  const hasAll = trimmed.includes('all');
+  if (hasAll && trimmed.length > 1) {
+    throw new ParityUsageError('--track 不能将 all 与具体轨道 ID 混用');
+  }
+
+  if (singleOnly) {
+    if (trimmed.length !== 1 || hasAll) {
+      throw new ParityUsageError('当前动作仅支持指定单个精确轨道 ID，不能使用 all 或逗号多轨');
+    }
+    return trimmed;
+  }
+
+  if (hasAll) {
+    return ['all'];
+  }
+
+  // 去重并保持传入顺序，避免同一轨道重复处理
+  return [...new Set(trimmed)];
+}
+
+function getEnabledDirections(track) {
+  return DIRECTION_KEYS.filter((dirKey) => Object.hasOwn(track.directions ?? {}, dirKey));
+}
+
+/**
+ * 按账本轨道与非对称方向规则解析目标槽位列表。
+ *
+ * @param {object} ledger 校验通过的账本对象
+ * @param {{ tracks?: string | string[], dir?: string, singleOnly?: boolean }} [options={}] 筛选选项
+ * @returns {Array<{ track: object, direction: 'antigravityToCodex' | 'codexToAntigravity' | 'sharedWatch' }>} 目标轨道与方向对
+ */
+export function resolveTrackDirectionTargets(
+  ledger,
+  { tracks = ['all'], dir = 'all', singleOnly = false } = {},
+) {
+  if (!ledger || !Array.isArray(ledger.tracks) || ledger.tracks.length === 0) {
+    throw new ParityRuntimeError('账本缺少有效的 tracks 列表');
+  }
+
+  const normalizedDir = normalizeDirectionInput(dir);
+  if (singleOnly && (normalizedDir === 'all' || normalizedDir === 'both')) {
+    throw new ParityUsageError('当前动作仅支持单个明确方向（a2c、c2a 或 shared），不能使用 both 或 all');
+  }
+
+  const trackIds = normalizeTrackListInput(tracks, singleOnly);
+  const requestedDirs =
+    normalizedDir === 'all'
+      ? [...DIRECTION_KEYS]
+      : normalizedDir === 'both'
+        ? ['antigravityToCodex', 'codexToAntigravity']
+        : [normalizedDir];
+
+  const trackMap = new Map(ledger.tracks.map((track) => [track.id, track]));
+  const targets = [];
+
+  if (trackIds.length === 1 && trackIds[0] === 'all') {
+    for (const track of ledger.tracks) {
+      for (const dirKey of requestedDirs) {
+        if (Object.hasOwn(track.directions, dirKey)) {
+          targets.push({ track, direction: dirKey });
+        }
+      }
+    }
+    if (targets.length === 0) {
+      const summary = ledger.tracks
+        .map((t) => `${t.id}: [${getEnabledDirections(t).join(', ')}]`)
+        .join('；');
+      throw new ParityUsageError(`当前仓库没有任何轨道启用所选方向 (${normalizedDir})；各轨可用方向: ${summary}`);
+    }
+    return targets;
+  }
+
+  const availableIds = ledger.tracks.map((t) => t.id).join(', ');
+  for (const id of trackIds) {
+    if (!trackMap.has(id)) {
+      throw new ParityUsageError(`未知的轨道 ID: ${id}（可用轨道: ${availableIds}）`);
+    }
+  }
+
+  for (const id of trackIds) {
+    const track = trackMap.get(id);
+    const matchedDirs = requestedDirs.filter((dirKey) => Object.hasOwn(track.directions, dirKey));
+    if (matchedDirs.length === 0) {
+      const enabled = getEnabledDirections(track).join(', ');
+      throw new ParityUsageError(
+        `轨道 ${track.id} 未启用所选方向 (${normalizedDir})；该轨可用方向: [${enabled}]`,
+      );
+    }
+    for (const dirKey of matchedDirs) {
+      targets.push({ track, direction: dirKey });
+    }
+  }
+
+  return targets;
+}
+
+/**
+ * 解析 git log 的 -z --numstat 原始输出。
+ * 保留中文与空格路径原貌，并识别二进制文件与合并提交。
+ *
+ * @param {string} stdout git log 标准输出文本
+ * @returns {Array<{
+ *   sha: string,
+ *   parents: string[],
+ *   isMerge: boolean,
+ *   authorDate: string,
+ *   subject: string,
+ *   body: string,
+ *   files: Array<{ path: string, added: number | null, deleted: number | null, binary: boolean }>
+ * }>} 提交记录列表
+ */
+export function parseGitNumstatLog(stdout) {
+  if (typeof stdout !== 'string' || stdout.length === 0) {
+    return [];
+  }
+
+  const commits = [];
+  const rawRecords = stdout.split('\u001e');
+
+  for (const record of rawRecords) {
+    if (!record) continue;
+
+    const sepIdx = record.indexOf('\u001d');
+    const metaPart = sepIdx === -1 ? record : record.slice(0, sepIdx);
+    const filePart = sepIdx === -1 ? '' : record.slice(sepIdx + 1);
+
+    // 仅按前 4 个 \u001f 切分，避免正文异常含控制符时截断 body
+    const f1 = metaPart.indexOf('\u001f');
+    const f2 = f1 === -1 ? -1 : metaPart.indexOf('\u001f', f1 + 1);
+    const f3 = f2 === -1 ? -1 : metaPart.indexOf('\u001f', f2 + 1);
+    const f4 = f3 === -1 ? -1 : metaPart.indexOf('\u001f', f3 + 1);
+    if (f4 === -1) continue;
+
+    const sha = metaPart.slice(0, f1).trim();
+    if (!sha) continue;
+    const parentsRaw = metaPart.slice(f1 + 1, f2).trim();
+    const authorDate = metaPart.slice(f2 + 1, f3).trim();
+    const subject = metaPart.slice(f3 + 1, f4);
+    const body = metaPart.slice(f4 + 1);
+    const parents = parentsRaw ? parentsRaw.split(/\s+/).filter(Boolean) : [];
+
+    // 剥离 %x1d 后的单个前导 \0 与单个换行，避免误改首条文件名
+    let fileBlock = filePart;
+    if (fileBlock.startsWith('\0')) {
+      fileBlock = fileBlock.slice(1);
+    }
+    if (fileBlock.startsWith('\r\n')) {
+      fileBlock = fileBlock.slice(2);
+    } else if (fileBlock.startsWith('\n')) {
+      fileBlock = fileBlock.slice(1);
+    }
+
+    const files = [];
+    if (fileBlock.length > 0) {
+      for (const entry of fileBlock.split('\0')) {
+        if (entry.length === 0) continue;
+        const tab1 = entry.indexOf('\t');
+        if (tab1 === -1) continue;
+        const tab2 = entry.indexOf('\t', tab1 + 1);
+        if (tab2 === -1) continue;
+
+        const addedStr = entry.slice(0, tab1);
+        const deletedStr = entry.slice(tab1 + 1, tab2);
+        const rawFilePath = entry.slice(tab2 + 1);
+        if (rawFilePath.length === 0) continue;
+
+        const binary = addedStr === '-' && deletedStr === '-';
+        const addedNum = binary ? null : Number.parseInt(addedStr, 10);
+        const deletedNum = binary ? null : Number.parseInt(deletedStr, 10);
+
+        files.push({
+          path: normalizeRelPath(rawFilePath),
+          added: binary || Number.isNaN(addedNum) ? null : addedNum,
+          deleted: binary || Number.isNaN(deletedNum) ? null : deletedNum,
+          binary,
+        });
+      }
+    }
+
+    commits.push({
+      sha,
+      parents,
+      isMerge: parents.length > 1,
+      authorDate,
+      subject,
+      body,
+      files,
+    });
+  }
+
+  return commits;
+}
+
+/**
+ * 从提交信息末尾严格提取 Sync-From 段落记录。
+ * 拒绝无空行单段提交以及混入普通正文的末尾段落。
+ *
+ * @param {string} body 完整提交信息正文 (%B)
+ * @param {string} [trailerKey=DEFAULT_TRAILER_KEY] 目标 trailer 键名
+ * @returns {Array<{
+ *   raw: string,
+ *   valid: boolean,
+ *   sourceSide?: 'antigravity' | 'codex',
+ *   sha?: string,
+ *   trackId?: string,
+ *   reason?: string
+ * }>} 解析出的 Sync-From 记录列表
+ */
+export function parseSyncFromTrailers(body, trailerKey = DEFAULT_TRAILER_KEY) {
+  if (typeof body !== 'string' || body.length === 0) {
+    return [];
+  }
+
+  const normalized = body.replace(/\r\n/g, '\n').replace(/(?:\n[ \t]*)+$/, '');
+  if (!normalized.trim()) {
+    return [];
+  }
+
+  const paragraphs = normalized.split(/\n(?:[ \t]*\n)+/).filter((para) => para.trim().length > 0);
+  if (paragraphs.length < 2) {
+    return [];
+  }
+
+  const lastParagraph = paragraphs[paragraphs.length - 1];
+  const lines = lastParagraph.split('\n').filter((ln) => ln.trim().length > 0);
+  if (lines.length === 0) {
+    return [];
+  }
+
+  const parsedLines = [];
+  for (const line of lines) {
+    const match = TRAILER_LINE_RE.exec(line);
+    if (!match) {
+      return [];
+    }
+    parsedLines.push({ raw: line, key: match[1], value: match[2].trim() });
+  }
+
+  const expectedKey = String(trailerKey || DEFAULT_TRAILER_KEY).toLowerCase();
+  const results = [];
+
+  for (const item of parsedLines) {
+    if (item.key.toLowerCase() !== expectedKey) continue;
+    const valMatch = SYNC_FROM_VALUE_RE.exec(item.value);
+    if (!valMatch) {
+      results.push({
+        raw: item.raw,
+        valid: false,
+        reason: `${trailerKey} 格式非法，应为 <antigravity|codex>@<7-40位hex> [(<trackId>)]`,
+      });
+      continue;
+    }
+
+    const entry = {
+      raw: item.raw,
+      valid: true,
+      sourceSide: valMatch[1].toLowerCase(),
+      sha: valMatch[2].toLowerCase(),
+    };
+    if (valMatch[3]) {
+      entry.trackId = valMatch[3].toLowerCase();
+    }
+    results.push(entry);
+  }
+
+  return results;
+}
+
+// 检查仓库根目录是否存在 .git 条目（无自定义 runGit 时必须存在）
+function ensureGitRepoPresent(repoRoot, fsImpl, hasCustomRunGit) {
+  if (typeof repoRoot !== 'string' || repoRoot.length === 0) {
+    throw new ParityRuntimeError('缺少有效的仓库根目录路径');
+  }
+  let gitStat = null;
+  try {
+    gitStat = safeLstat(fsImpl, path.join(repoRoot, '.git'));
+  } catch (err) {
+    throw new ParityRuntimeError(`访问 .git 条目失败: ${err.message}`);
+  }
+  if (!gitStat && !hasCustomRunGit) {
+    throw new ParityRuntimeError('当前目录不是 Git 仓库（缺少 .git 条目），无法执行该命令');
+  }
+}
+
+function getEffectiveGlobalIgnores(ledger, includeTests) {
+  const base = Array.isArray(ledger.globalIgnorePaths) ? ledger.globalIgnorePaths : [];
+  if (!includeTests) return base;
+  return base.filter((pat) => pat !== DEFAULT_TEST_IGNORE_PATTERN);
+}
+
+function matchesAnyPattern(relPath, patterns) {
+  if (!Array.isArray(patterns) || patterns.length === 0) return false;
+  return patterns.some((pat) => matchPathPattern(relPath, pat));
+}
+
+// 按优先级将提交文件归类到轨道各槽位：ignore > ag/codex > sharedWatch
+function classifyCommitFilesForTrack(files, track, effectiveGlobalIgnores) {
+  const ignorePatterns = [...effectiveGlobalIgnores, ...(track.ignorePaths ?? [])];
+  const agPatterns = track.antigravityPaths ?? [];
+  const codexPatterns = track.codexPaths ?? [];
+  const sharedPatterns = track.sharedWatchPaths ?? [];
+  const agPlatformOnly = track.platformOnlyPaths?.antigravity ?? [];
+  const codexPlatformOnly = track.platformOnlyPaths?.codex ?? [];
+
+  const agFiles = [];
+  const codexFiles = [];
+  const sharedFiles = [];
+
+  for (const file of files) {
+    if (matchesAnyPattern(file.path, ignorePatterns)) continue;
+
+    const inAg = matchesAnyPattern(file.path, agPatterns);
+    const inCodex = matchesAnyPattern(file.path, codexPatterns);
+
+    if (inAg) {
+      agFiles.push({
+        ...file,
+        platformOnly: matchesAnyPattern(file.path, agPlatformOnly),
+      });
+    }
+    if (inCodex) {
+      codexFiles.push({
+        ...file,
+        platformOnly: matchesAnyPattern(file.path, codexPlatformOnly),
+      });
+    }
+    if (!inAg && !inCodex && matchesAnyPattern(file.path, sharedPatterns)) {
+      sharedFiles.push({
+        ...file,
+        platformOnly: false,
+      });
+    }
+  }
+
+  return { agFiles, codexFiles, sharedFiles };
+}
+
+// 解析 git status --porcelain -z 的记录列表，完整保留重命名原路径
+function parseGitPorcelainZ(stdout) {
+  if (typeof stdout !== 'string' || stdout.length === 0) {
+    return [];
+  }
+  const tokens = stdout.split('\0');
+  const entries = [];
+  for (let i = 0; i < tokens.length; i += 1) {
+    const token = tokens[i];
+    if (!token || token.length < 4) continue;
+    const xy = token.slice(0, 2);
+    const filePath = normalizeRelPath(token.slice(3));
+    const item = { xy, path: filePath, origPath: null };
+    if (xy[0] === 'R' || xy[0] === 'C' || xy[1] === 'R' || xy[1] === 'C') {
+      const nextToken = tokens[i + 1];
+      if (typeof nextToken === 'string' && nextToken.length > 0) {
+        item.origPath = normalizeRelPath(nextToken);
+        i += 1;
+      }
+    }
+    entries.push(item);
+  }
+  return entries;
+}
+
+function isMergeConflictStatus(xy) {
+  return xy.includes('U') || xy === 'AA' || xy === 'DD';
+}
+
+function getDirectionSides(direction) {
+  if (direction === 'antigravityToCodex') {
+    return { sourceSide: 'antigravity', targetSide: 'codex' };
+  }
+  if (direction === 'codexToAntigravity') {
+    return { sourceSide: 'codex', targetSide: 'antigravity' };
+  }
+  return { sourceSide: 'shared', targetSide: 'both' };
+}
+
+function resolveCommitOnRepo(gitRunner, repoRoot, rev) {
+  if (typeof rev !== 'string' || rev.length === 0 || rev.startsWith('-')) {
+    return { ok: false, reason: '提交引用不能为空或以 - 开头' };
+  }
+  const res = gitRunner(['-C', repoRoot, 'rev-parse', '--verify', `${rev}^{commit}`]);
+  if (!res || res.error || res.status !== 0) {
+    return { ok: false, reason: formatGitFailure(res) };
+  }
+  const sha = String(res.stdout ?? '').trim().toLowerCase();
+  if (!FULL_SHA_RE.test(sha)) {
+    return { ok: false, reason: `解析结果不是合法 40 位提交 SHA: ${sha}` };
+  }
+  return { ok: true, sha };
+}
+
+function isCommitAncestor(gitRunner, repoRoot, ancestorSha, descendantRef) {
+  const res = gitRunner(['-C', repoRoot, 'merge-base', '--is-ancestor', ancestorSha, descendantRef]);
+  if (!res || res.error) {
+    return { ok: false, abnormal: true, reason: formatGitFailure(res) };
+  }
+  if (res.status === 0) {
+    return { ok: true, abnormal: false, reason: '' };
+  }
+  return {
+    ok: false,
+    abnormal: res.status > 1,
+    reason: res.status > 1 ? formatGitFailure(res) : '',
+  };
+}
+
+/**
+ * 采集并分类指定轨道与方向的双端增量提交。
+ * 自动处理合并提交、重命名拆分、回声抑制、双端同改与暂缓队列位置查询。
+ *
+ * @param {{
+ *   repoRoot?: string,
+ *   tracks?: string | string[],
+ *   dir?: string,
+ *   patch?: boolean,
+ *   includeTests?: boolean,
+ *   fsImpl?: typeof fs,
+ *   runGit?: typeof defaultRunGit
+ * }} [options={}] 采集选项
+ * @returns {{ ok: true, repoId: string, trailerKey: string, headSha: string, isShallow: boolean, entries: object[] }} 增量切片结果
+ */
+export function collectParityDiff({
+  repoRoot = process.cwd(),
+  tracks = ['all'],
+  dir = 'all',
+  patch = false,
+  includeTests = false,
+  fsImpl = fs,
+  runGit,
+} = {}) {
+  const hasCustomRunGit = typeof runGit === 'function';
+  ensureGitRepoPresent(repoRoot, fsImpl, hasCustomRunGit);
+
+  const { ledger } = readParityLedger({ repoRoot, fsImpl });
+  const targets = resolveTrackDirectionTargets(ledger, { tracks, dir, singleOnly: false });
+  const gitRunner = hasCustomRunGit ? runGit : defaultRunGit;
+
+  const headRes = resolveCommitOnRepo(gitRunner, repoRoot, 'HEAD');
+  if (!headRes.ok) {
+    throw new ParityRuntimeError(`无法解析当前 HEAD 提交: ${headRes.reason}`);
+  }
+  const headSha = headRes.sha;
+
+  const shallowRes = gitRunner(['-C', repoRoot, 'rev-parse', '--is-shallow-repository']);
+  if (!shallowRes || shallowRes.error || shallowRes.status !== 0) {
+    throw new ParityRuntimeError(`无法检测 Git 浅克隆状态: ${formatGitFailure(shallowRes)}`);
+  }
+  const isShallow = String(shallowRes.stdout ?? '').trim() === 'true';
+
+  // 去重校验全部目标槽位的水位线提交对象及 HEAD 祖先关系
+  const wmRefs = new Map();
+  for (const { track, direction } of targets) {
+    const wm = track.directions[direction].watermarkCommit;
+    const label = `${track.id}.${direction}`;
+    const list = wmRefs.get(wm);
+    if (list) list.push(label);
+    else wmRefs.set(wm, [label]);
+  }
+
+  const commitsByWatermark = new Map();
+  for (const [wm, refs] of wmRefs.entries()) {
+    const existsRes = gitRunner(['-C', repoRoot, 'cat-file', '-e', `${wm}^{commit}`]);
+    if (!existsRes || existsRes.error || existsRes.status !== 0) {
+      const hint = isShallow
+        ? '；当前为浅克隆仓库，请先执行 git fetch --unshallow 拉取完整历史后重试'
+        : '；请检查分支历史或使用 parity:mark --force-rewind 重设水位线';
+      throw new ParityRuntimeError(
+        `水位线提交不存在或不可达: ${wm}（引用: ${refs.join(', ')}）${hint}`,
+      );
+    }
+
+    const ancRes = isCommitAncestor(gitRunner, repoRoot, wm, 'HEAD');
+    if (!ancRes.ok) {
+      const hint = isShallow
+        ? '；若因浅克隆导致历史截断请执行 git fetch --unshallow，否则请检查分支或使用 parity:mark --force-rewind 校正'
+        : '；当前 HEAD 早于水位线或已分叉，请检查分支或使用 parity:mark --force-rewind 校正';
+      const detail = ancRes.reason ? `（原因: ${ancRes.reason}）` : '';
+      throw new ParityRuntimeError(
+        `水位线提交不是当前 HEAD 的祖先: ${wm}（引用: ${refs.join(', ')}）${detail}${hint}`,
+      );
+    }
+
+    if (wm === headSha) {
+      commitsByWatermark.set(wm, []);
+      continue;
+    }
+
+    const logRes = gitRunner([
+      '-C',
+      repoRoot,
+      '-c',
+      'core.quotepath=false',
+      'log',
+      '--format=%x1e%H%x1f%P%x1f%aI%x1f%s%x1f%B%x1d',
+      '-m',
+      '--first-parent',
+      '--numstat',
+      '--no-renames',
+      '-z',
+      '--reverse',
+      `${wm}..HEAD`,
+    ]);
+    if (!logRes || logRes.error || logRes.status !== 0) {
+      throw new ParityRuntimeError(`采集提交历史失败 (${wm}..HEAD): ${formatGitFailure(logRes)}`);
+    }
+    commitsByWatermark.set(wm, parseGitNumstatLog(logRes.stdout));
+  }
+
+  const effectiveGlobalIgnores = getEffectiveGlobalIgnores(ledger, includeTests);
+  const allTrackIds = new Set(ledger.tracks.map((t) => t.id));
+  const resolvedShaCache = new Map();
+  const commitFilesCache = new Map();
+  const commitSubjectCache = new Map();
+
+  const getCachedResolvedSha = (rawSha) => {
+    const key = rawSha.toLowerCase();
+    if (!resolvedShaCache.has(key)) {
+      resolvedShaCache.set(key, resolveCommitOnRepo(gitRunner, repoRoot, key));
+    }
+    return resolvedShaCache.get(key);
+  };
+
+  const getCachedCommitFiles = (fullSha) => {
+    if (!commitFilesCache.has(fullSha)) {
+      const showRes = gitRunner([
+        '-C',
+        repoRoot,
+        '-c',
+        'core.quotepath=false',
+        'show',
+        '-m',
+        '--first-parent',
+        '--name-only',
+        '--no-renames',
+        '--format=',
+        '-z',
+        fullSha,
+      ]);
+      if (!showRes || showRes.error || showRes.status !== 0) {
+        commitFilesCache.set(fullSha, { ok: false, files: [], reason: formatGitFailure(showRes) });
+      } else {
+        const files = String(showRes.stdout ?? '')
+          .split('\0')
+          .filter((item) => item.length > 0)
+          .map((item) => normalizeRelPath(item));
+        commitFilesCache.set(fullSha, { ok: true, files, reason: '' });
+      }
+    }
+    return commitFilesCache.get(fullSha);
+  };
+
+  const getCommitPatch = (sha, matchedFiles) => {
+    const filePaths = matchedFiles.map((f) => f.path);
+    if (filePaths.length === 0) return '';
+    const patchRes = gitRunner([
+      '-C',
+      repoRoot,
+      '-c',
+      'core.quotepath=false',
+      'show',
+      '-m',
+      '--first-parent',
+      '--patch',
+      '--stat',
+      '--no-renames',
+      sha,
+      '--',
+      ...filePaths,
+    ]);
+    if (!patchRes || patchRes.error || patchRes.status !== 0) {
+      throw new ParityRuntimeError(`提取提交补丁失败 (${sha.slice(0, 7)}): ${formatGitFailure(patchRes)}`);
+    }
+    return String(patchRes.stdout ?? '');
+  };
+
+  const getCommitSubject = (sha) => {
+    if (!commitSubjectCache.has(sha)) {
+      const res = gitRunner(['-C', repoRoot, 'show', '-s', '--format=%s', sha]);
+      if (!res || res.error || res.status !== 0) {
+        commitSubjectCache.set(sha, null);
+      } else {
+        commitSubjectCache.set(sha, String(res.stdout ?? '').replace(/\r?\n$/, ''));
+      }
+    }
+    return commitSubjectCache.get(sha);
+  };
+
+  const evaluateEchoTrailers = (commit, track, targetSide) => {
+    const trailers = parseSyncFromTrailers(commit.body, ledger.trailerKey);
+    if (trailers.length === 0) {
+      return { suppressed: false, matches: [], anomalies: [] };
+    }
+
+    const anomalies = [];
+    const validMatches = [];
+    const dstPatterns = targetSide === 'antigravity' ? track.antigravityPaths : track.codexPaths;
+    const dstIgnorePatterns = [...effectiveGlobalIgnores, ...(track.ignorePaths ?? [])];
+
+    for (const tr of trailers) {
+      if (!tr.valid) {
+        anomalies.push(`提交 ${commit.sha.slice(0, 7)} 包含非法 ${ledger.trailerKey} 行 (${tr.raw}): ${tr.reason}`);
+        continue;
+      }
+      if (tr.trackId && !allTrackIds.has(tr.trackId)) {
+        anomalies.push(`提交 ${commit.sha.slice(0, 7)} 的 ${ledger.trailerKey} 引用了未知轨道: ${tr.trackId}`);
+        continue;
+      }
+
+      const belongsToSlot = tr.sourceSide === targetSide && (!tr.trackId || tr.trackId === track.id);
+      if (!belongsToSlot) continue;
+
+      const resolved = getCachedResolvedSha(tr.sha);
+      if (!resolved.ok) {
+        anomalies.push(
+          `提交 ${commit.sha.slice(0, 7)} 的 ${ledger.trailerKey} 引用了无效或歧义提交 ${tr.sha}: ${resolved.reason}`,
+        );
+        continue;
+      }
+
+      if (!tr.trackId) {
+        const srcFilesRes = getCachedCommitFiles(resolved.sha);
+        if (!srcFilesRes.ok) {
+          anomalies.push(
+            `提交 ${commit.sha.slice(0, 7)} 无法反查源提交 ${tr.sha} 改动路径: ${srcFilesRes.reason}`,
+          );
+          continue;
+        }
+        const hitDstTrack = srcFilesRes.files.some(
+          (relPath) => !matchesAnyPattern(relPath, dstIgnorePatterns) && matchesAnyPattern(relPath, dstPatterns),
+        );
+        if (!hitDstTrack) {
+          continue;
+        }
+      }
+
+      validMatches.push({
+        raw: tr.raw,
+        sourceSide: tr.sourceSide,
+        sha: resolved.sha,
+        shortSha: resolved.sha.slice(0, 7),
+        trackId: track.id,
+        inferredTrack: !tr.trackId,
+      });
+    }
+
+    return {
+      suppressed: validMatches.length > 0 && anomalies.length === 0,
+      matches: validMatches,
+      anomalies,
+    };
+  };
+
+  const entries = [];
+
+  for (const { track, direction } of targets) {
+    const dirConfig = track.directions[direction];
+    const watermarkCommit = dirConfig.watermarkCommit;
+    const { sourceSide, targetSide } = getDirectionSides(direction);
+    const commits = commitsByWatermark.get(watermarkCommit) ?? [];
+    const commitsBySha = new Map(commits.map((c) => [c.sha, c]));
+    const deferredShaSet = new Set(dirConfig.deferred.map((d) => d.sha));
+
+    const pending = [];
+    const bothSides = [];
+    const echoSuppressed = [];
+    const platformOnly = [];
+    const entryWarnings = [];
+
+    for (const commit of commits) {
+      const { agFiles, codexFiles, sharedFiles } = classifyCommitFilesForTrack(
+        commit.files,
+        track,
+        effectiveGlobalIgnores,
+      );
+
+      if (direction === 'sharedWatch') {
+        if (sharedFiles.length === 0) continue;
+        const item = {
+          sha: commit.sha,
+          shortSha: commit.sha.slice(0, 7),
+          parents: commit.parents,
+          isMerge: commit.isMerge,
+          authorDate: commit.authorDate,
+          subject: commit.subject,
+          files: sharedFiles,
+          deferred: deferredShaSet.has(commit.sha),
+        };
+        if (patch) {
+          item.patch = getCommitPatch(commit.sha, sharedFiles);
+        }
+        pending.push(item);
+        continue;
+      }
+
+      const srcFiles = direction === 'antigravityToCodex' ? agFiles : codexFiles;
+      const dstFiles = direction === 'antigravityToCodex' ? codexFiles : agFiles;
+      if (srcFiles.length === 0) continue;
+
+      const buildCommitItem = (extra = {}) => {
+        const item = {
+          sha: commit.sha,
+          shortSha: commit.sha.slice(0, 7),
+          parents: commit.parents,
+          isMerge: commit.isMerge,
+          authorDate: commit.authorDate,
+          subject: commit.subject,
+          files: srcFiles,
+          deferred: deferredShaSet.has(commit.sha),
+          ...extra,
+        };
+        if (patch) {
+          item.patch = getCommitPatch(commit.sha, srcFiles);
+        }
+        return item;
+      };
+
+      // 优先级 1：同轨双端同改先隔离到 bothSides，不按回声静默折叠
+      if (dstFiles.length > 0) {
+        bothSides.push(
+          buildCommitItem({
+            otherSideFiles: dstFiles,
+            antigravityFiles: agFiles,
+            codexFiles,
+          }),
+        );
+        continue;
+      }
+
+      // 优先级 2：Sync-From 回声判定，存在异常则拒绝抑制并保留到 pending
+      const echoEval = evaluateEchoTrailers(commit, track, targetSide);
+      if (echoEval.suppressed) {
+        echoSuppressed.push(buildCommitItem({ syncFrom: echoEval.matches }));
+        continue;
+      }
+
+      if (echoEval.anomalies.length > 0) {
+        entryWarnings.push(...echoEval.anomalies);
+        pending.push(
+          buildCommitItem({
+            suggestedTrailer: `${ledger.trailerKey}: ${sourceSide}@${commit.sha.slice(0, 7)} (${track.id})`,
+            warnings: echoEval.anomalies,
+          }),
+        );
+        continue;
+      }
+
+      // 优先级 3：纯单端特化改动折叠到 platformOnly
+      if (srcFiles.every((f) => f.platformOnly)) {
+        platformOnly.push(buildCommitItem());
+        continue;
+      }
+
+      // 优先级 4：待同步增量进入 pending
+      pending.push(
+        buildCommitItem({
+          suggestedTrailer: `${ledger.trailerKey}: ${sourceSide}@${commit.sha.slice(0, 7)} (${track.id})`,
+        }),
+      );
+    }
+
+    // 独立补查 deferred 队列的提交标题与相对水位线位置
+    const deferred = [];
+    for (const defItem of dirConfig.deferred) {
+      const inRange = commitsBySha.get(defItem.sha);
+      if (inRange) {
+        deferred.push({
+          sha: defItem.sha,
+          shortSha: defItem.sha.slice(0, 7),
+          note: defItem.note,
+          subject: inRange.subject,
+          relativePosition: 'after-watermark',
+          shallowUnavailable: false,
+        });
+        continue;
+      }
+
+      const existsRes = gitRunner(['-C', repoRoot, 'cat-file', '-e', `${defItem.sha}^{commit}`]);
+      const exists = Boolean(existsRes && !existsRes.error && existsRes.status === 0);
+      if (!exists) {
+        if (isShallow) {
+          entryWarnings.push(
+            `浅克隆仓库缺少暂缓提交 ${defItem.sha.slice(0, 7)} 的历史对象，如需查看完整标题与位置请运行 git fetch --unshallow`,
+          );
+          deferred.push({
+            sha: defItem.sha,
+            shortSha: defItem.sha.slice(0, 7),
+            note: defItem.note,
+            subject: null,
+            relativePosition: 'unknown (shallow)',
+            shallowUnavailable: true,
+          });
+        } else {
+          entryWarnings.push(`暂缓提交 ${defItem.sha.slice(0, 7)} 在当前仓库对象库中不存在`);
+          deferred.push({
+            sha: defItem.sha,
+            shortSha: defItem.sha.slice(0, 7),
+            note: defItem.note,
+            subject: null,
+            relativePosition: 'missing',
+            shallowUnavailable: false,
+          });
+        }
+        continue;
+      }
+
+      const subject = getCommitSubject(defItem.sha);
+      let relativePosition = 'non-ancestor';
+      if (defItem.sha === watermarkCommit) {
+        relativePosition = 'at-watermark';
+      } else if (isCommitAncestor(gitRunner, repoRoot, defItem.sha, watermarkCommit).ok) {
+        relativePosition = 'before-watermark';
+      } else if (isCommitAncestor(gitRunner, repoRoot, defItem.sha, 'HEAD').ok) {
+        relativePosition = 'after-watermark';
+      }
+
+      deferred.push({
+        sha: defItem.sha,
+        shortSha: defItem.sha.slice(0, 7),
+        note: defItem.note,
+        subject,
+        relativePosition,
+        shallowUnavailable: false,
+      });
+    }
+
+    entries.push({
+      trackId: track.id,
+      description: track.description,
+      direction,
+      sourceSide,
+      targetSide,
+      watermarkCommit,
+      watermarkShortSha: watermarkCommit.slice(0, 7),
+      pending,
+      bothSides,
+      echoSuppressed,
+      platformOnly,
+      deferred,
+      warnings: entryWarnings,
+    });
+  }
+
+  return {
+    ok: true,
+    repoId: ledger.repoId,
+    trailerKey: ledger.trailerKey,
+    headSha,
+    isShallow,
+    entries,
+  };
+}
+
+// 校验 parity:mark 的动作互斥、必填项与纯参数格式
+function validateMarkOptions(options) {
+  const hasExplicitTo = options.to !== undefined;
+  const hasDefer = options.defer !== undefined;
+  const hasResolve = options.resolve !== undefined;
+  const hasNote = options.note !== undefined;
+  const forceRewind = Boolean(options.forceRewind);
+  const requireClean = Boolean(options.requireClean);
+  const dryRun = Boolean(options.dryRun);
+
+  let action = options.action;
+  if (action === undefined) {
+    const activeCount = [hasExplicitTo, hasDefer, hasResolve].filter(Boolean).length;
+    if (activeCount > 1) {
+      throw new ParityUsageError('--to、--defer、--resolve 三个动作参数互斥，不能同时传入');
+    }
+    if (hasDefer) action = 'defer';
+    else if (hasResolve) action = 'resolve';
+    else action = 'advance';
+  } else if (action !== 'advance' && action !== 'defer' && action !== 'resolve') {
+    throw new ParityUsageError(`未知的 mark 动作: ${String(action)}（可选: advance, defer, resolve）`);
+  }
+
+  if (options.tracks === undefined) {
+    throw new ParityUsageError('parity:mark 必须提供 --track 参数');
+  }
+  if (options.dir === undefined) {
+    throw new ParityUsageError('parity:mark 必须提供 --dir 参数');
+  }
+
+  // 提前校验 --dir 与 --track 基础格式，确保参数错一律报退出码 2
+  const normalizedDir = normalizeDirectionInput(options.dir);
+  const singleOnly = action !== 'advance';
+  if (singleOnly && (normalizedDir === 'all' || normalizedDir === 'both')) {
+    throw new ParityUsageError('当前动作仅支持单个明确方向（a2c、c2a 或 shared），不能使用 both 或 all');
+  }
+  normalizeTrackListInput(options.tracks, singleOnly);
+
+  if (action === 'advance') {
+    if (hasDefer || hasResolve || hasNote) {
+      throw new ParityUsageError('推进水位线不能与 --defer、--resolve 或 --note 同时使用');
+    }
+    const effectiveTo = hasExplicitTo ? options.to : 'HEAD';
+    if (typeof effectiveTo !== 'string' || effectiveTo.trim().length === 0) {
+      throw new ParityUsageError('--to 必须是非空的提交引用');
+    }
+    return {
+      action,
+      to: effectiveTo.trim(),
+      forceRewind,
+      requireClean,
+      dryRun,
+    };
+  }
+
+  if (action === 'defer') {
+    if (hasExplicitTo || hasResolve) {
+      throw new ParityUsageError('--defer 不能与 --to 或 --resolve 同时使用');
+    }
+    if (forceRewind || requireClean) {
+      throw new ParityUsageError('--defer 不能与 --force-rewind 或 --require-clean 同时使用');
+    }
+    if (typeof options.defer !== 'string' || options.defer.trim().length === 0) {
+      throw new ParityUsageError('--defer 必须提供非空的提交引用');
+    }
+    if (typeof options.note !== 'string' || options.note.trim().length === 0) {
+      throw new ParityUsageError('--defer 必须配合非空的 --note 说明暂缓原因');
+    }
+    return {
+      action,
+      defer: options.defer.trim(),
+      note: options.note.trim(),
+      forceRewind: false,
+      requireClean: false,
+      dryRun,
+    };
+  }
+
+  // action === 'resolve'
+  if (hasExplicitTo || hasDefer || hasNote) {
+    throw new ParityUsageError('--resolve 不能与 --to、--defer 或 --note 同时使用');
+  }
+  if (forceRewind || requireClean) {
+    throw new ParityUsageError('--resolve 不能与 --force-rewind 或 --require-clean 同时使用');
+  }
+  if (typeof options.resolve !== 'string' || !SHA_PREFIX_RE.test(options.resolve.trim())) {
+    throw new ParityUsageError('--resolve 必须是 7 到 40 位十六进制提交 SHA 前缀');
+  }
+  return {
+    action,
+    resolve: options.resolve.trim().toLowerCase(),
+    forceRewind: false,
+    requireClean: false,
+    dryRun,
+  };
+}
+
+// 筛选命中某轨道与方向源端受管路径的脏文件列表
+function findDirtySourceFiles(dirtyPaths, track, direction, globalIgnorePaths) {
+  const ignorePatterns = [...(globalIgnorePaths ?? []), ...(track.ignorePaths ?? [])];
+  const agPatterns = track.antigravityPaths ?? [];
+  const codexPatterns = track.codexPaths ?? [];
+  const sharedPatterns = track.sharedWatchPaths ?? [];
+
+  const matched = [];
+  for (const relPath of dirtyPaths) {
+    if (matchesAnyPattern(relPath, ignorePatterns)) continue;
+
+    if (direction === 'antigravityToCodex') {
+      if (matchesAnyPattern(relPath, agPatterns)) matched.push(relPath);
+    } else if (direction === 'codexToAntigravity') {
+      if (matchesAnyPattern(relPath, codexPatterns)) matched.push(relPath);
+    } else if (direction === 'sharedWatch') {
+      if (
+        !matchesAnyPattern(relPath, agPatterns) &&
+        !matchesAnyPattern(relPath, codexPatterns) &&
+        matchesAnyPattern(relPath, sharedPatterns)
+      ) {
+        matched.push(relPath);
+      }
+    }
+  }
+  return matched;
+}
+
+// 以同目录临时文件 + renameSync 原子写回账本，失败时清理临时文件
+function writeLedgerAtomically(fsImpl, ledgerPath, nextLedger) {
+  const serialized = `${JSON.stringify(nextLedger, null, 2)}\n`;
+  const tmpName = `${PARITY_LEDGER_FILENAME}.tmp.${process.pid}.${crypto.randomBytes(6).toString('hex')}`;
+  const tmpPath = path.join(path.dirname(ledgerPath), tmpName);
+
+  try {
+    fsImpl.writeFileSync(tmpPath, serialized, 'utf8');
+    fsImpl.renameSync(tmpPath, ledgerPath);
+  } catch (err) {
+    try {
+      if (typeof fsImpl.rmSync === 'function') {
+        fsImpl.rmSync(tmpPath, { force: true });
+      } else if (typeof fsImpl.unlinkSync === 'function') {
+        fsImpl.unlinkSync(tmpPath);
+      }
+    } catch {
+      // 忽略清理失败，保留原始写入错误
+    }
+    throw new ParityRuntimeError(`原子写入 ${PARITY_LEDGER_FILENAME} 失败: ${err.message}`);
+  }
+}
+
+/**
+ * 原子更新账本水位线或暂缓队列。
+ * 写盘前完成全量预检与 Schema 自检，避免部分写入或覆盖冲突文件。
+ *
+ * @param {{
+ *   repoRoot?: string,
+ *   action?: 'advance' | 'defer' | 'resolve',
+ *   tracks: string | string[],
+ *   dir: string,
+ *   to?: string,
+ *   forceRewind?: boolean,
+ *   requireClean?: boolean,
+ *   defer?: string,
+ *   note?: string,
+ *   resolve?: string,
+ *   dryRun?: boolean,
+ *   fsImpl?: typeof fs,
+ *   runGit?: typeof defaultRunGit
+ * }} [options={}] 标记选项
+ * @returns {{
+ *   ok: true,
+ *   action: 'advance' | 'defer' | 'resolve',
+ *   dryRun: boolean,
+ *   changed: boolean,
+ *   ledgerPath: string,
+ *   changes: object[],
+ *   warnings: string[]
+ * }} 标记执行结果
+ */
+export function applyParityMark(options = {}) {
+  const {
+    repoRoot = process.cwd(),
+    tracks,
+    dir,
+    fsImpl = fs,
+    runGit,
+  } = options;
+
+  const validated = validateMarkOptions(options);
+  const { action, dryRun } = validated;
+
+  if (action === 'defer' && containsPersonalPath(validated.note)) {
+    throw new ParityRuntimeError('暂缓备注 note 禁止包含真实用户目录路径，请改用占位符');
+  }
+
+  const hasCustomRunGit = typeof runGit === 'function';
+  ensureGitRepoPresent(repoRoot, fsImpl, hasCustomRunGit);
+  const gitRunner = hasCustomRunGit ? runGit : defaultRunGit;
+
+  // 非 dryRun 时先拦截合并冲突态，防止覆盖尚未解决的冲突账本
+  if (!dryRun) {
+    const ledgerStatusRes = gitRunner([
+      '-C',
+      repoRoot,
+      '-c',
+      'core.quotepath=false',
+      'status',
+      '--porcelain',
+      '-z',
+      '--',
+      PARITY_LEDGER_FILENAME,
+    ]);
+    if (!ledgerStatusRes || ledgerStatusRes.error || ledgerStatusRes.status !== 0) {
+      throw new ParityRuntimeError(`检查 ${PARITY_LEDGER_FILENAME} Git 状态失败: ${formatGitFailure(ledgerStatusRes)}`);
+    }
+    const ledgerStatuses = parseGitPorcelainZ(ledgerStatusRes.stdout);
+    if (ledgerStatuses.some((entry) => isMergeConflictStatus(entry.xy))) {
+      throw new ParityRuntimeError(
+        `${PARITY_LEDGER_FILENAME} 正处于 Git 合并冲突状态，请先手动解决冲突后再执行 parity:mark`,
+      );
+    }
+  }
+
+  // 仅执行第 1-5 项静态校验，保证坏旧水位线可用 --force-rewind 恢复
+  const { ledger, ledgerPath } = readParityLedger({ repoRoot, fsImpl });
+  const targets = resolveTrackDirectionTargets(ledger, {
+    tracks,
+    dir,
+    singleOnly: action !== 'advance',
+  });
+
+  const nextLedger = structuredClone(ledger);
+  const nextTrackMap = new Map(nextLedger.tracks.map((t) => [t.id, t]));
+  const changes = [];
+  const warnings = [];
+
+  const verifyHeadAncestor = (rev, flagLabel) => {
+    const resolved = resolveCommitOnRepo(gitRunner, repoRoot, rev);
+    if (!resolved.ok) {
+      throw new ParityRuntimeError(`${flagLabel} 指定的提交无效或不存在 (${rev}): ${resolved.reason}`);
+    }
+    const anc = isCommitAncestor(gitRunner, repoRoot, resolved.sha, 'HEAD');
+    if (!anc.ok) {
+      const detail = anc.reason ? `（原因: ${anc.reason}）` : '';
+      throw new ParityRuntimeError(`${flagLabel} 指定的提交不是当前 HEAD 的祖先: ${resolved.sha}${detail}`);
+    }
+    return resolved.sha;
+  };
+
+  if (action === 'advance') {
+    const headRes = resolveCommitOnRepo(gitRunner, repoRoot, 'HEAD');
+    if (!headRes.ok) {
+      throw new ParityRuntimeError(`无法解析当前 HEAD 提交: ${headRes.reason}`);
+    }
+    const headSha = headRes.sha;
+    const newSha = verifyHeadAncestor(validated.to, '--to');
+
+    const dirtyRes = gitRunner([
+      '-C',
+      repoRoot,
+      '-c',
+      'core.quotepath=false',
+      'status',
+      '--porcelain',
+      '-z',
+      '-uall',
+    ]);
+    if (!dirtyRes || dirtyRes.error || dirtyRes.status !== 0) {
+      throw new ParityRuntimeError(`检查工作区未提交改动失败: ${formatGitFailure(dirtyRes)}`);
+    }
+    const dirtyPathSet = new Set();
+    for (const item of parseGitPorcelainZ(dirtyRes.stdout)) {
+      if (item.path) dirtyPathSet.add(item.path);
+      if (item.origPath) dirtyPathSet.add(item.origPath);
+    }
+    const dirtyPaths = [...dirtyPathSet].sort();
+
+    // 全量预检所有目标槽位，任一失败即抛错且零写入磁盘
+    for (const { track, direction } of targets) {
+      const nextTrack = nextTrackMap.get(track.id);
+      const dirEntry = nextTrack.directions[direction];
+      const oldSha = dirEntry.watermarkCommit;
+
+      if (!validated.forceRewind && oldSha !== newSha) {
+        const oldExistsRes = gitRunner(['-C', repoRoot, 'cat-file', '-e', `${oldSha}^{commit}`]);
+        if (!oldExistsRes || oldExistsRes.error || oldExistsRes.status !== 0) {
+          throw new ParityRuntimeError(
+            `槽位 ${track.id}.${direction} 的旧水位线 ${oldSha} 不存在于仓库中；如确认重设请显式传入 --force-rewind`,
+          );
+        }
+        const monoRes = isCommitAncestor(gitRunner, repoRoot, oldSha, newSha);
+        if (!monoRes.ok) {
+          throw new ParityRuntimeError(
+            `槽位 ${track.id}.${direction} 禁止从 ${oldSha.slice(0, 7)} 回退或跨分叉跳到 ${newSha.slice(0, 7)}；如确认重设请显式传入 --force-rewind`,
+          );
+        }
+      }
+
+      const dirtySourceFiles = findDirtySourceFiles(
+        dirtyPaths,
+        track,
+        direction,
+        ledger.globalIgnorePaths,
+      );
+      if (dirtySourceFiles.length > 0) {
+        const sample = dirtySourceFiles.slice(0, 5).join(', ');
+        const suffix = dirtySourceFiles.length > 5 ? ` 等 ${dirtySourceFiles.length} 个文件` : '';
+        if (validated.requireClean) {
+          throw new ParityRuntimeError(
+            `槽位 ${track.id}.${direction} 的源端受管路径存在未提交改动，已按 --require-clean 阻断推进: ${sample}${suffix}`,
+          );
+        }
+        if (newSha === headSha) {
+          warnings.push(
+            `警告：槽位 ${track.id}.${direction} 的源端存在未提交改动（不包含在 HEAD 中）: ${sample}${suffix}`,
+          );
+        }
+      }
+
+      const slotChanged = oldSha !== newSha;
+      if (slotChanged) {
+        dirEntry.watermarkCommit = newSha;
+      }
+      changes.push({
+        trackId: track.id,
+        direction,
+        action: 'advance',
+        oldWatermark: oldSha,
+        newWatermark: newSha,
+        changed: slotChanged,
+      });
+    }
+  } else if (action === 'defer') {
+    const headRes = resolveCommitOnRepo(gitRunner, repoRoot, 'HEAD');
+    if (!headRes.ok) {
+      throw new ParityRuntimeError(`无法解析当前 HEAD 提交: ${headRes.reason}`);
+    }
+    const targetSha = verifyHeadAncestor(validated.defer, '--defer');
+    const { track, direction } = targets[0];
+    const dirEntry = nextTrackMap.get(track.id).directions[direction];
+    const existing = dirEntry.deferred.find((item) => item.sha === targetSha);
+
+    if (existing) {
+      if (existing.note === validated.note) {
+        changes.push({
+          trackId: track.id,
+          direction,
+          action: 'defer',
+          mode: 'unchanged',
+          sha: targetSha,
+          note: validated.note,
+          changed: false,
+        });
+      } else {
+        const previousNote = existing.note;
+        existing.note = validated.note;
+        changes.push({
+          trackId: track.id,
+          direction,
+          action: 'defer',
+          mode: 'updated',
+          sha: targetSha,
+          previousNote,
+          note: validated.note,
+          changed: true,
+        });
+      }
+    } else {
+      dirEntry.deferred.push({ sha: targetSha, note: validated.note });
+      changes.push({
+        trackId: track.id,
+        direction,
+        action: 'defer',
+        mode: 'added',
+        sha: targetSha,
+        note: validated.note,
+        changed: true,
+      });
+    }
+  } else {
+    const { track, direction } = targets[0];
+    const dirEntry = nextTrackMap.get(track.id).directions[direction];
+    const matches = dirEntry.deferred.filter((item) => item.sha.startsWith(validated.resolve));
+
+    if (matches.length === 0) {
+      throw new ParityRuntimeError(
+        `槽位 ${track.id}.${direction} 的暂缓队列中未找到前缀为 ${validated.resolve} 的提交`,
+      );
+    }
+    if (matches.length > 1) {
+      const candidates = matches.map((m) => m.sha.slice(0, 12)).join(', ');
+      throw new ParityRuntimeError(
+        `槽位 ${track.id}.${direction} 的前缀 ${validated.resolve} 存在歧义，匹配到多条暂缓项 (${candidates})，请提供更长前缀`,
+      );
+    }
+
+    const removed = matches[0];
+    dirEntry.deferred = dirEntry.deferred.filter((item) => item.sha !== removed.sha);
+    changes.push({
+      trackId: track.id,
+      direction,
+      action: 'resolve',
+      sha: removed.sha,
+      note: removed.note,
+      changed: true,
+    });
+  }
+
+  const changed = changes.some((c) => c.changed);
+  const schemaCheck = validateLedgerSchema(nextLedger);
+  if (!schemaCheck.ok) {
+    const details = schemaCheck.errors.map((e) => `[${e.ruleId}] ${e.message}`).join('\n');
+    throw new ParityRuntimeError(`写回前账本 Schema 自检失败:\n${details}`);
+  }
+
+  if (!dryRun && changed) {
+    writeLedgerAtomically(fsImpl, ledgerPath, nextLedger);
+  }
+
+  return {
+    ok: true,
+    action,
+    dryRun,
+    changed,
+    ledgerPath,
+    changes,
+    warnings,
   };
 }
