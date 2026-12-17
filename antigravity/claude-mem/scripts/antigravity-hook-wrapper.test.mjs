@@ -9,6 +9,7 @@ import {
   ensureAnchorDirectory,
   isCommandFailure,
   isNoiseReadFilePath,
+  isPathWithinDirectory,
   isReadOnlyProbeCommand,
   isSelfNoiseUserContent,
   isSubagentTranscript,
@@ -16,6 +17,7 @@ import {
   processRawHookInput,
   resolveChildInvocation,
   resolveChildTimeoutMs,
+  resolveFallbackHookOutput,
   sanitizeHookStdout,
   shouldSkipNoiseObservation,
   shouldSkipSelfNoise,
@@ -509,7 +511,7 @@ process.stdout.write(JSON.stringify({ argv: process.argv.slice(2), stdin: JSON.p
       assert.deepEqual(parsed.argv, ['hook', 'antigravity-cli', 'context', ...forwardedSamples]);
       assert.equal(parsed.stdin.cwd, fallbackDir);
 
-      // 含换行符的非法参数必须被拦截并 fail-open 返回 {}
+      // 含换行符的非法参数必须被拦截并按事件 fail-open 返回安全空响应
       const badRes = spawnSync(
         process.execPath,
         [WRAPPER_PATH, cmdWrapper, workerScript, 'context', 'bad\ninjection'],
@@ -523,6 +525,20 @@ process.stdout.write(JSON.stringify({ argv: process.argv.slice(2), stdin: JSON.p
       assert.equal(badRes.status, 0);
       assert.equal(badRes.stdout, '{}');
       assert.match(badRes.stderr, /invalid child invocation/i);
+
+      const badSummarizeRes = spawnSync(
+        process.execPath,
+        [WRAPPER_PATH, cmdWrapper, workerScript, 'summarize', 'bad\ninjection'],
+        {
+          input: JSON.stringify({ conversationId: 'conv-bad-sum', cwd: '' }),
+          encoding: 'utf8',
+          env: { ...process.env, CLAUDE_MEM_FALLBACK_CWD: fallbackDir },
+          windowsHide: true,
+        },
+      );
+      assert.equal(badSummarizeRes.status, 0);
+      assert.equal(badSummarizeRes.stdout, '{"decision":""}');
+      assert.match(badSummarizeRes.stderr, /invalid child invocation/i);
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }
@@ -1556,7 +1572,7 @@ process.stdout.write(JSON.stringify({ argv: process.argv.slice(2), stdin: JSON.p
         },
       );
       assert.equal(subRes.status, 0);
-      assert.equal(subRes.stdout, '{}');
+      assert.equal(subRes.stdout, evt === 'summarize' ? '{"decision":""}' : '{}');
     }
     assert.equal(fs.existsSync(sentinelFile), false);
     assert.equal(fs.existsSync(fallbackDir), false);
@@ -1674,6 +1690,401 @@ process.stdout.write(JSON.stringify({ argv: process.argv.slice(2), stdin: JSON.p
     );
     assert.equal(bypassRes.status, 0);
     assert.equal(JSON.parse(bypassRes.stdout).stdin.conversationId, 'bypass-1');
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('isPathWithinDirectory 跨平台精准判定目录归属并拒绝前缀欺骗与越界路径', () => {
+  // POSIX 合法包含
+  assert.equal(isPathWithinDirectory('/opt/projects/app', '/opt/projects/app'), true);
+  assert.equal(isPathWithinDirectory('/opt/projects/app/', '/opt/projects/app'), true);
+  assert.equal(isPathWithinDirectory('/opt/projects/app', '/opt/projects/app/'), true);
+  assert.equal(isPathWithinDirectory('/opt/projects/app/packages/web', '/opt/projects/app'), true);
+  assert.equal(isPathWithinDirectory('/opt/projects/app/..hidden', '/opt/projects/app'), true);
+
+  // POSIX 越界、父目录、前缀碰撞与非法路径
+  assert.equal(isPathWithinDirectory('/home/alice', '/home/alice/projects/app'), false);
+  assert.equal(isPathWithinDirectory('/home/alice/', '/home/alice/projects/app'), false);
+  assert.equal(isPathWithinDirectory('/', '/home/alice/projects/app'), false);
+  assert.equal(isPathWithinDirectory('/opt/projects/app-v2', '/opt/projects/app'), false);
+  assert.equal(isPathWithinDirectory('/opt/projects/app/sub/../../other', '/opt/projects/app'), false);
+  assert.equal(isPathWithinDirectory('packages/web', '/opt/projects/app'), false);
+  assert.equal(isPathWithinDirectory('/opt/projects/app/sub\0x', '/opt/projects/app'), false);
+
+  // Windows 大小写不敏感、混合分隔符、扩展前缀与 UNC 路径
+  assert.equal(isPathWithinDirectory('c:/users/alice/repo/src', 'C:\\Users\\Alice\\repo'), true);
+  assert.equal(isPathWithinDirectory('C:\\Users\\Alice\\repo\\', 'C:\\Users\\Alice\\repo'), true);
+  assert.equal(isPathWithinDirectory('\\\\?\\C:\\Users\\Alice\\repo\\sub', 'C:\\Users\\Alice\\repo'), true);
+  assert.equal(
+    isPathWithinDirectory('\\\\?\\unc\\server\\share\\repo\\sub', '\\\\SERVER\\Share\\repo'),
+    true,
+  );
+  assert.equal(isPathWithinDirectory('C:\\Users\\Alice', 'C:\\Users\\Alice\\repo'), false);
+  assert.equal(isPathWithinDirectory('C:\\Users\\Alice\\', 'C:\\Users\\Alice\\repo'), false);
+  assert.equal(isPathWithinDirectory('C:\\Users\\Alice\\repo-2', 'C:\\Users\\Alice\\repo'), false);
+  assert.equal(isPathWithinDirectory('D:\\Users\\Alice\\repo', 'C:\\Users\\Alice\\repo'), false);
+  assert.equal(isPathWithinDirectory('\\\\server\\other\\repo', '\\\\server\\share\\repo'), false);
+  assert.equal(isPathWithinDirectory('/home/alice/repo', 'C:\\Users\\Alice\\repo'), false);
+});
+
+test('normalizeHookPayload 防护 v17.13.0 cwd 优先级反转：工作区外 cwd 纠偏、工作区内子目录保留、无工作区回退不变', () => {
+  const fallbackCwd = '/opt/workspaces/general';
+  const currentHome = os.homedir();
+  const homeProject = path.join(currentHome, 'projects', 'demo-app');
+
+  // 1. workspacePaths 有效且 cwd 为 $HOME（含尾斜杠）或其他外部目录 -> 纠偏为 workspacePaths[0]
+  for (const outsideCwd of [
+    '/home/alice',
+    '/home/alice/',
+    '/',
+    '/tmp',
+    '/opt/projects/demo-app-other',
+    '/opt/projects/demo-app/sub/../../other',
+    'relative/subdir',
+  ]) {
+    const res = normalizeHookPayload(
+      {
+        conversationId: 'c-out',
+        workspacePaths: ['/opt/projects/demo-app'],
+        cwd: outsideCwd,
+      },
+      { fallbackCwd, env: {} },
+    );
+    assert.equal(res.usedFallback, false);
+    assert.deepEqual(res.payload.workspacePaths, ['/opt/projects/demo-app']);
+    assert.equal(res.payload.cwd, '/opt/projects/demo-app', `expected rewrite for cwd=${outsideCwd}`);
+  }
+
+  // 1b. 真实本机 os.homedir()（含尾分隔符）搭配家目录下项目工作区 -> 纠偏为项目目录
+  for (const homeVariant of [currentHome, `${currentHome}${path.sep}`]) {
+    const res = normalizeHookPayload(
+      {
+        conversationId: 'c-real-home',
+        workspacePaths: [homeProject],
+        cwd: homeVariant,
+      },
+      { fallbackCwd, env: {} },
+    );
+    assert.equal(res.usedFallback, false);
+    assert.equal(res.payload.cwd, homeProject);
+  }
+
+  // 1c. Windows 家目录与工作区内子目录
+  const winHomeRes = normalizeHookPayload(
+    {
+      conversationId: 'c-win-home',
+      workspacePaths: ['C:\\Users\\alice\\projects\\demo'],
+      cwd: 'C:\\Users\\alice\\',
+    },
+    { fallbackCwd, env: {} },
+  );
+  assert.equal(winHomeRes.usedFallback, false);
+  assert.equal(winHomeRes.payload.cwd, 'C:\\Users\\alice\\projects\\demo');
+
+  const winSubRes = normalizeHookPayload(
+    {
+      conversationId: 'c-win-sub',
+      workspacePaths: ['C:\\Users\\alice\\projects\\demo'],
+      cwd: 'c:/users/alice/projects/demo/packages/app',
+    },
+    { fallbackCwd, env: {} },
+  );
+  assert.equal(winSubRes.usedFallback, false);
+  assert.equal(winSubRes.payload.cwd, 'c:/users/alice/projects/demo/packages/app');
+
+  // 2. 工作区内的合法子目录与多根工作区第二项子目录 -> 保留并 trim
+  const subRes = normalizeHookPayload(
+    {
+      conversationId: 'c-sub',
+      workspacePaths: ['/opt/projects/monorepo'],
+      cwd: '  /opt/projects/monorepo/packages/web  ',
+    },
+    { fallbackCwd, env: {} },
+  );
+  assert.equal(subRes.usedFallback, false);
+  assert.equal(subRes.payload.cwd, '/opt/projects/monorepo/packages/web');
+
+  const multiRootSub = normalizeHookPayload(
+    {
+      conversationId: 'c-multi-sub',
+      workspacePaths: ['/opt/repo-a', '/opt/repo-b'],
+      cwd: '/opt/repo-b/src',
+    },
+    { fallbackCwd, env: {} },
+  );
+  assert.equal(multiRootSub.usedFallback, false);
+  assert.equal(multiRootSub.payload.cwd, '/opt/repo-b/src');
+
+  const multiRootOutside = normalizeHookPayload(
+    {
+      conversationId: 'c-multi-out',
+      workspacePaths: ['/opt/repo-a', '/opt/repo-b'],
+      cwd: '/home/alice',
+    },
+    { fallbackCwd, env: {} },
+  );
+  assert.equal(multiRootOutside.usedFallback, false);
+  assert.equal(multiRootOutside.payload.cwd, '/opt/repo-a');
+
+  // 3. 空白 cwd 且有 workspacePaths -> 规范化为空串，交由下游回退 workspacePaths[0]
+  const wsBlankCwd = normalizeHookPayload(
+    {
+      conversationId: 'c-blank-cwd',
+      workspacePaths: ['/opt/projects/demo-app'],
+      cwd: '   ',
+    },
+    { fallbackCwd, env: {} },
+  );
+  assert.equal(wsBlankCwd.usedFallback, false);
+  assert.equal(wsBlankCwd.payload.cwd, '');
+
+  // 4. 无 workspacePaths 时，原 cwd -> env -> fallbackCwd 回退逻辑保持不变
+  const noWsHomeCwd = normalizeHookPayload(
+    {
+      conversationId: 'c-nows-home',
+      workspacePaths: [],
+      cwd: '/home/alice',
+    },
+    { fallbackCwd, env: {} },
+  );
+  assert.equal(noWsHomeCwd.usedFallback, false);
+  assert.equal(noWsHomeCwd.payload.cwd, '/home/alice');
+
+  // 5. 符号链接工作区与其真实路径子目录 -> 识别为同一工作区并保留子目录 cwd
+  const tmp = makeTempDir('cmem-symlink-ws-');
+  try {
+    const realRepo = path.join(tmp, 'real-repo');
+    const realSub = path.join(realRepo, 'packages', 'core');
+    const linkRepo = path.join(tmp, 'link-repo');
+    fs.mkdirSync(realSub, { recursive: true });
+    let symlinkCreated = false;
+    try {
+      fs.symlinkSync(realRepo, linkRepo, process.platform === 'win32' ? 'junction' : 'dir');
+      symlinkCreated = true;
+    } catch {
+      // 无符号链接权限的环境跳过此子断言
+    }
+    if (symlinkCreated) {
+      const linkRes = normalizeHookPayload(
+        {
+          conversationId: 'c-symlink',
+          workspacePaths: [linkRepo],
+          cwd: realSub,
+        },
+        { fallbackCwd, env: {} },
+      );
+      assert.equal(linkRes.usedFallback, false);
+      assert.equal(linkRes.payload.cwd, realSub);
+    }
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('Stop/summarize 输出协议对齐：默认回退与 sanitizeHookStdout 按事件区分，正常 JSON 原样透传', () => {
+  assert.equal(resolveFallbackHookOutput('summarize'), '{"decision":""}');
+  assert.equal(resolveFallbackHookOutput('  summarize  '), '{"decision":""}');
+  for (const evt of ['context', 'session-init', 'observation', '', undefined, null]) {
+    assert.equal(resolveFallbackHookOutput(evt), '{}');
+  }
+
+  // summarize 异常/空白/数组输出回退为 {"decision":""}
+  assert.deepEqual(sanitizeHookStdout('', { hookEvent: 'summarize' }), {
+    valid: false,
+    output: '{"decision":""}',
+  });
+  assert.deepEqual(sanitizeHookStdout('   \n', { hookEvent: 'summarize' }), {
+    valid: false,
+    output: '{"decision":""}',
+  });
+  assert.deepEqual(sanitizeHookStdout('not json', { hookEvent: 'summarize' }), {
+    valid: false,
+    output: '{"decision":""}',
+  });
+  assert.deepEqual(sanitizeHookStdout('[]', { hookEvent: 'summarize' }), {
+    valid: false,
+    output: '{"decision":""}',
+  });
+  assert.deepEqual(sanitizeHookStdout(null, { hookEvent: 'summarize' }), {
+    valid: false,
+    output: '{"decision":""}',
+  });
+
+  // 合法 JSON 原样透传（含 v17.13.0 summarize 与 SessionStart 协议）
+  const v13Stop = '{"decision":""}\n';
+  assert.deepEqual(sanitizeHookStdout(v13Stop, { hookEvent: 'summarize' }), {
+    valid: true,
+    output: v13Stop,
+  });
+  const v13Context = '{"injectSteps":[{"systemMessage":{"systemMessage":"memory context"}}]}\n';
+  assert.deepEqual(sanitizeHookStdout(v13Context, { hookEvent: 'context' }), {
+    valid: true,
+    output: v13Context,
+  });
+});
+
+test('CLI 端到端：summarize 全早退与 fail-open 分支输出 {"decision":""}，工作区外 cwd 纠偏透传', () => {
+  const tmp = makeTempDir('cmem-e2e-v13-');
+  const fallbackDir = path.join(tmp, 'workspaces', 'general');
+  const sentinelFile = path.join(tmp, 'worker-called.txt');
+
+  const echoWorker = path.join(tmp, 'echo-worker.cjs');
+  fs.writeFileSync(
+    echoWorker,
+    `const fs = require('node:fs');
+fs.appendFileSync(${JSON.stringify(sentinelFile)}, 'called\\n');
+const stdin = fs.readFileSync(0, 'utf8');
+const evt = process.argv[4];
+if (evt === 'summarize') {
+  process.stdout.write(JSON.stringify({ decision: '', echoedCwd: JSON.parse(stdin).cwd }) + '\\n');
+} else if (evt === 'context') {
+  process.stdout.write(JSON.stringify({ injectSteps: [{ systemMessage: { systemMessage: 'ok:' + JSON.parse(stdin).cwd } }] }) + '\\n');
+} else {
+  process.stdout.write(JSON.stringify({ argv: process.argv.slice(2), stdin: JSON.parse(stdin) }));
+}
+`,
+    'utf8',
+  );
+
+  const failWorker = path.join(tmp, 'fail-worker.cjs');
+  fs.writeFileSync(failWorker, 'process.stderr.write("err"); process.exit(2);\n', 'utf8');
+
+  const badStdoutWorker = path.join(tmp, 'bad-stdout.cjs');
+  fs.writeFileSync(badStdoutWorker, 'process.stdout.write("plain text");\n', 'utf8');
+
+  const slowWorker = path.join(tmp, 'slow-worker.cjs');
+  fs.writeFileSync(slowWorker, 'setTimeout(() => process.stdout.write("{\\"decision\\":\\"\\"}"), 5000);\n', 'utf8');
+
+  try {
+    // 1. summarize 缺少必填参数（runtimePath/workerScriptPath 缺失但 hookEvent 为 summarize）-> {"decision":""}
+    const missingArgRes = spawnSync(process.execPath, [WRAPPER_PATH, '', '', 'summarize'], {
+      input: '{}',
+      encoding: 'utf8',
+      windowsHide: true,
+    });
+    assert.equal(missingArgRes.status, 0);
+    assert.equal(missingArgRes.stdout, '{"decision":""}');
+
+    // 2. summarize 命中 self_noise 跳过 -> 不拉起子进程且输出 {"decision":""}
+    const selfNoiseRes = spawnSync(
+      process.execPath,
+      [WRAPPER_PATH, process.execPath, echoWorker, 'summarize'],
+      {
+        input: JSON.stringify({
+          conversationId: 'distill-stop',
+          cwd: '',
+          lastUserInput: '[CLAUDE_MEM_PERSONAL_DISTILL]\n定时提炼',
+        }),
+        encoding: 'utf8',
+        env: { ...process.env, CLAUDE_MEM_FALLBACK_CWD: fallbackDir },
+        windowsHide: true,
+      },
+    );
+    assert.equal(selfNoiseRes.status, 0);
+    assert.equal(selfNoiseRes.stdout, '{"decision":""}');
+    assert.equal(fs.existsSync(sentinelFile), false);
+
+    // 3. summarize 子进程非零退出 -> fail-open 输出 {"decision":""}
+    const nonZeroRes = spawnSync(
+      process.execPath,
+      [WRAPPER_PATH, process.execPath, failWorker, 'summarize'],
+      {
+        input: JSON.stringify({ conversationId: 'stop-exit', workspacePaths: ['/opt/repo'] }),
+        encoding: 'utf8',
+        env: { ...process.env, CLAUDE_MEM_FALLBACK_CWD: fallbackDir },
+        windowsHide: true,
+      },
+    );
+    assert.equal(nonZeroRes.status, 0);
+    assert.equal(nonZeroRes.stdout, '{"decision":""}');
+
+    // 4. summarize 子进程返回非 JSON stdout -> fail-open 输出 {"decision":""}
+    const badOutRes = spawnSync(
+      process.execPath,
+      [WRAPPER_PATH, process.execPath, badStdoutWorker, 'summarize'],
+      {
+        input: JSON.stringify({ conversationId: 'stop-bad-out', workspacePaths: ['/opt/repo'] }),
+        encoding: 'utf8',
+        env: { ...process.env, CLAUDE_MEM_FALLBACK_CWD: fallbackDir },
+        windowsHide: true,
+      },
+    );
+    assert.equal(badOutRes.status, 0);
+    assert.equal(badOutRes.stdout, '{"decision":""}');
+
+    // 5. summarize spawn 失败（运行时不存在）-> fail-open 输出 {"decision":""}
+    const spawnErrRes = spawnSync(
+      process.execPath,
+      [WRAPPER_PATH, path.join(tmp, 'missing-runtime'), echoWorker, 'summarize'],
+      {
+        input: JSON.stringify({ conversationId: 'stop-spawn-err', workspacePaths: ['/opt/repo'] }),
+        encoding: 'utf8',
+        env: { ...process.env, CLAUDE_MEM_FALLBACK_CWD: fallbackDir },
+        windowsHide: true,
+      },
+    );
+    assert.equal(spawnErrRes.status, 0);
+    assert.equal(spawnErrRes.stdout, '{"decision":""}');
+
+    // 6. summarize 子进程超时 -> fail-open 输出 {"decision":""}
+    const timeoutRes = spawnSync(
+      process.execPath,
+      [WRAPPER_PATH, process.execPath, slowWorker, 'summarize'],
+      {
+        input: JSON.stringify({ conversationId: 'stop-timeout', workspacePaths: ['/opt/repo'] }),
+        encoding: 'utf8',
+        env: {
+          ...process.env,
+          CLAUDE_MEM_FALLBACK_CWD: fallbackDir,
+          CLAUDE_MEM_WRAPPER_TIMEOUT_MS: '150',
+        },
+        windowsHide: true,
+      },
+    );
+    assert.equal(timeoutRes.status, 0);
+    assert.equal(timeoutRes.stdout, '{"decision":""}');
+
+    // 7. summarize 正常返回合法 JSON 原样透传，且工作区外 cwd（$HOME）已纠偏为 workspacePaths[0]
+    const okStopRes = spawnSync(
+      process.execPath,
+      [WRAPPER_PATH, process.execPath, echoWorker, 'summarize'],
+      {
+        input: JSON.stringify({
+          conversationId: 'stop-ok',
+          workspacePaths: ['/opt/work/project-a'],
+          cwd: '/home/alice/',
+        }),
+        encoding: 'utf8',
+        env: { ...process.env, CLAUDE_MEM_FALLBACK_CWD: fallbackDir },
+        windowsHide: true,
+      },
+    );
+    assert.equal(okStopRes.status, 0);
+    assert.deepEqual(JSON.parse(okStopRes.stdout), {
+      decision: '',
+      echoedCwd: '/opt/work/project-a',
+    });
+
+    // 8. SessionStart (context) 返回 v17.13.0 injectSteps.systemMessage 原样透传，且工作区内子目录 cwd 保留
+    const okCtxRes = spawnSync(
+      process.execPath,
+      [WRAPPER_PATH, process.execPath, echoWorker, 'context'],
+      {
+        input: JSON.stringify({
+          conversationId: 'ctx-ok',
+          workspacePaths: ['/opt/work/project-a'],
+          cwd: '/opt/work/project-a/packages/api',
+        }),
+        encoding: 'utf8',
+        env: { ...process.env, CLAUDE_MEM_FALLBACK_CWD: fallbackDir },
+        windowsHide: true,
+      },
+    );
+    assert.equal(okCtxRes.status, 0);
+    assert.deepEqual(JSON.parse(okCtxRes.stdout), {
+      injectSteps: [{ systemMessage: { systemMessage: 'ok:/opt/work/project-a/packages/api' } }],
+    });
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

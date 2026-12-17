@@ -1007,6 +1007,81 @@ export function shouldSkipSelfNoise(payload, { windowBytes = TRANSCRIPT_WINDOW_B
   return false;
 }
 
+function stripWindowsExtendedPrefix(filePath) {
+  if (/^\\\\\?\\unc\\/i.test(filePath)) {
+    return `\\\\${filePath.slice(8)}`;
+  }
+  if (/^\\\\\?\\[A-Za-z]:[\\/]/.test(filePath)) {
+    return filePath.slice(4);
+  }
+  return filePath;
+}
+
+function isWindowsAbsolutePath(filePath) {
+  return /^[A-Za-z]:[\\/]/.test(filePath) || /^\\\\[^\\/?]+\\[^\\/?]+/.test(filePath);
+}
+
+function tryRealpath(targetPath) {
+  try {
+    return fs.realpathSync(targetPath);
+  } catch {
+    return null;
+  }
+}
+
+function isPathWithinDirectoryLexical(candidatePath, baseDir) {
+  if (!candidatePath || !baseDir) return false;
+  if (candidatePath.includes('\0') || baseDir.includes('\0')) return false;
+
+  const cleanCandidate = stripWindowsExtendedPrefix(candidatePath);
+  const cleanBase = stripWindowsExtendedPrefix(baseDir);
+  const candIsWin = isWindowsAbsolutePath(cleanCandidate);
+  const baseIsWin = isWindowsAbsolutePath(cleanBase);
+
+  if (candIsWin || baseIsWin) {
+    if (!candIsWin || !baseIsWin) return false;
+    const normBase = path.win32.normalize(cleanBase).toLowerCase();
+    const normCand = path.win32.normalize(cleanCandidate).toLowerCase();
+    const rel = path.win32.relative(normBase, normCand);
+    return rel === '' || (rel !== '..' && !rel.startsWith('..\\') && !path.win32.isAbsolute(rel));
+  }
+
+  if (!path.posix.isAbsolute(cleanCandidate) || !path.posix.isAbsolute(cleanBase)) {
+    return false;
+  }
+  const normBase = path.posix.normalize(cleanBase);
+  const normCand = path.posix.normalize(cleanCandidate);
+  const rel = path.posix.relative(normBase, normCand);
+  return rel === '' || (rel !== '..' && !rel.startsWith('../') && !path.posix.isAbsolute(rel));
+}
+
+export function isPathWithinDirectory(candidatePath, baseDir) {
+  if (typeof candidatePath !== 'string' || typeof baseDir !== 'string') return false;
+  if (!candidatePath || !baseDir) return false;
+  if (candidatePath.includes('\0') || baseDir.includes('\0')) return false;
+
+  if (isPathWithinDirectoryLexical(candidatePath, baseDir)) {
+    return true;
+  }
+
+  const cleanCandidate = stripWindowsExtendedPrefix(candidatePath);
+  const cleanBase = stripWindowsExtendedPrefix(baseDir);
+  const candIsWin = isWindowsAbsolutePath(cleanCandidate);
+  const baseIsWin = isWindowsAbsolutePath(cleanBase);
+  if (candIsWin !== baseIsWin) return false;
+  if (!candIsWin && (!path.posix.isAbsolute(cleanCandidate) || !path.posix.isAbsolute(cleanBase))) {
+    return false;
+  }
+  if (candIsWin !== (process.platform === 'win32')) {
+    return false;
+  }
+
+  const realCandidate = tryRealpath(candidatePath);
+  const realBase = tryRealpath(baseDir);
+  if (!realCandidate || !realBase) return false;
+  return isPathWithinDirectoryLexical(realCandidate, realBase);
+}
+
 export function normalizeHookPayload(
   payload,
   { fallbackCwd = DEFAULT_FALLBACK_CWD, env = process.env } = {},
@@ -1027,6 +1102,22 @@ export function normalizeHookPayload(
     if (changed) {
       next.workspacePaths = validWorkspacePaths;
     }
+
+    const directCwd = nonEmptyString(next.cwd);
+    if (directCwd) {
+      // 仅保留落在工作区内的 cwd，防止新版优先读取绝对 cwd 时把项目会话归到家目录桶
+      const insideWorkspace = validWorkspacePaths.some((ws) => isPathWithinDirectory(directCwd, ws));
+      if (insideWorkspace) {
+        if (next.cwd !== directCwd) {
+          next.cwd = directCwd;
+        }
+      } else {
+        next.cwd = validWorkspacePaths[0];
+      }
+    } else if (typeof next.cwd === 'string' && next.cwd !== '') {
+      next.cwd = '';
+    }
+
     return { payload: next, usedFallback: false };
   }
 
@@ -1108,20 +1199,25 @@ export function processRawHookInput(rawStdin, options = {}) {
   };
 }
 
-export function sanitizeHookStdout(rawStdout) {
-  if (typeof rawStdout !== 'string') return { valid: false, output: '{}' };
+export function resolveFallbackHookOutput(hookEvent) {
+  return nonEmptyString(hookEvent) === 'summarize' ? '{"decision":""}' : '{}';
+}
+
+export function sanitizeHookStdout(rawStdout, { hookEvent } = {}) {
+  const fallback = resolveFallbackHookOutput(hookEvent);
+  if (typeof rawStdout !== 'string') return { valid: false, output: fallback };
   const withoutBom = stripBom(rawStdout);
   const trimmed = withoutBom.trim();
-  if (!trimmed) return { valid: false, output: '{}' };
+  if (!trimmed) return { valid: false, output: fallback };
   try {
     const parsed = JSON.parse(trimmed);
     if (isPlainObject(parsed)) {
       return { valid: true, output: withoutBom };
     }
   } catch {
-    // 非法 JSON 统一收口为 {}
+    // 非法 JSON 按事件回退为安全空响应
   }
-  return { valid: false, output: '{}' };
+  return { valid: false, output: fallback };
 }
 
 export function resolveChildTimeoutMs(env = process.env) {
@@ -1199,8 +1295,9 @@ function readAllStdin() {
 
 function runCli(argv = process.argv.slice(2)) {
   const [runtimePath, workerScriptPath, hookEvent, ...extraArgs] = argv;
+  const fallbackOutput = resolveFallbackHookOutput(hookEvent);
   if (!runtimePath || !workerScriptPath || !hookEvent) {
-    process.stdout.write('{}');
+    process.stdout.write(fallbackOutput);
     return 0;
   }
 
@@ -1209,7 +1306,7 @@ function runCli(argv = process.argv.slice(2)) {
   const result = processRawHookInput(rawStdin, { fallbackCwd, env: process.env, hookEvent });
 
   if (result.skip) {
-    process.stdout.write('{}');
+    process.stdout.write(fallbackOutput);
     return 0;
   }
 
@@ -1229,7 +1326,7 @@ function runCli(argv = process.argv.slice(2)) {
     process.stderr.write(
       `[antigravity-hook-wrapper] invalid child invocation: ${err instanceof Error ? err.message : String(err)}\n`,
     );
-    process.stdout.write('{}');
+    process.stdout.write(fallbackOutput);
     return 0;
   }
 
@@ -1248,7 +1345,7 @@ function runCli(argv = process.argv.slice(2)) {
 
   if (child.error) {
     process.stderr.write(`[antigravity-hook-wrapper] forward failed: ${child.error.message}\n`);
-    process.stdout.write('{}');
+    process.stdout.write(fallbackOutput);
     return 0;
   }
 
@@ -1257,11 +1354,11 @@ function runCli(argv = process.argv.slice(2)) {
     process.stderr.write(
       `[antigravity-hook-wrapper] child exited abnormally (${detail}), failing open\n`,
     );
-    process.stdout.write('{}');
+    process.stdout.write(fallbackOutput);
     return 0;
   }
 
-  const checked = sanitizeHookStdout(child.stdout);
+  const checked = sanitizeHookStdout(child.stdout, { hookEvent });
   if (!checked.valid) {
     process.stderr.write(
       '[antigravity-hook-wrapper] child returned empty or non-JSON stdout, failing open\n',
@@ -1292,7 +1389,7 @@ if (isDirectEntry()) {
     process.stderr.write(
       `[antigravity-hook-wrapper] unexpected error: ${err instanceof Error ? err.message : String(err)}\n`,
     );
-    process.stdout.write('{}');
+    process.stdout.write(resolveFallbackHookOutput(process.argv[4]));
     process.exitCode = 0;
   }
 }
