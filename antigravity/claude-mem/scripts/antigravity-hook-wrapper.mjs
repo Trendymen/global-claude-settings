@@ -26,8 +26,12 @@ const SELF_NOISE_HEAD_RE = new RegExp(
 );
 const TRANSCRIPT_WINDOW_BYTES = 65536;
 const DEFAULT_CHILD_TIMEOUT_MS = 28000;
+export const DEFAULT_READ_FILE_RESULT_MAX_CHARS = 3000;
 const DISABLED_ENV_VALUES = new Set(['false', '0', 'off']);
 const SUBAGENT_HOOK_EVENTS = new Set(['observation', 'summarize', 'session-init']);
+const READ_FILE_TOOL_NAMES = new Set(['read_file', 'view_file']);
+const PAYLOAD_RESPONSE_KEYS = ['result', 'tool_response', 'toolResponse'];
+const OBJECT_RESPONSE_TEXT_KEYS = ['output', 'content', 'text'];
 const SUBAGENT_DISPATCH_RE =
   /^(?:The following is a <SYSTEM_MESSAGE>[\s\S]{0,240}?<SYSTEM_MESSAGE>\s*\n)?\s*\[Message\]\s+timestamp=\S+\s+sender=\S+/;
 const NON_ZERO_EXIT_RE = /\b(?:Command\s+)?exited\s+with\s+code\s+-?[1-9]\d*\b/i;
@@ -53,6 +57,10 @@ const NOISE_META_TOOLS = new Set([
   'skill',
   'todowrite',
   'askuserquestion',
+  'swarm',
+  'read_board',
+  'post_message',
+  'swarm_wait',
 ]);
 
 const CLAUDE_MEM_READONLY_MCP_TOOLS = new Set([
@@ -75,6 +83,9 @@ const NOISE_READ_PATH_PATTERNS = [
   /(?:^|\/)\.gemini\/antigravity\/mcp\/.+\.json$/i,
   /(?:^|\/)\.gemini\/antigravity\/brain\/[^/]+\/\.system_generated\//i,
   /(?:^|\/)\.claude-mem\/logs\//i,
+  /(?:^|\/)docs\/ai\/rules\//i,
+  /(?:^|\/)\.opencodex\/provider-debug(?:-artifacts)?\//i,
+  /^(?:[A-Za-z]:)?[/]Applications\/Cocos\//i,
 ];
 
 const READONLY_SHELL_COMMANDS = new Set([
@@ -492,6 +503,26 @@ function isErrorIndicator(value) {
   return isPlainObject(value) && Object.keys(value).length > 0;
 }
 
+function hasStructuredResponseError(resp) {
+  return (
+    isPlainObject(resp) &&
+    (resp.is_error === true ||
+      resp.isError === true ||
+      resp.success === false ||
+      isErrorIndicator(resp.error))
+  );
+}
+
+export function isReadFileFailure(payload) {
+  if (!isPlainObject(payload)) return false;
+  if (isErrorIndicator(payload.error)) return true;
+
+  for (const key of PAYLOAD_RESPONSE_KEYS) {
+    if (hasStructuredResponseError(payload[key])) return true;
+  }
+  return false;
+}
+
 export function isCommandFailure(payload) {
   if (!isPlainObject(payload)) return false;
   if (isErrorIndicator(payload.error)) return true;
@@ -499,10 +530,7 @@ export function isCommandFailure(payload) {
   const resp = payload.tool_response ?? payload.toolResponse ?? payload.result;
   if (isPlainObject(resp)) {
     if (
-      resp.is_error === true ||
-      resp.isError === true ||
-      resp.success === false ||
-      isErrorIndicator(resp.error) ||
+      hasStructuredResponseError(resp) ||
       Boolean(nonEmptyString(resp.signal)) ||
       (Number.isFinite(resp.exitCode) && resp.exitCode !== 0) ||
       (Number.isFinite(resp.exit_code) && resp.exit_code !== 0)
@@ -933,6 +961,242 @@ export function isReadOnlyProbeCommand(commandLine) {
   return segments.every(isReadOnlySegment);
 }
 
+function getObservationToolName(payload) {
+  return (nonEmptyString(payload.toolCall?.name) || nonEmptyString(payload.tool_name)).toLowerCase();
+}
+
+export function resolveReadFileResultMaxChars(env = process.env) {
+  const rawValue = env?.CLAUDE_MEM_WRAPPER_READ_FILE_RESULT_MAX_CHARS;
+  if (rawValue === undefined || rawValue === null) {
+    return DEFAULT_READ_FILE_RESULT_MAX_CHARS;
+  }
+  const raw = nonEmptyString(String(rawValue));
+  if (!raw) return DEFAULT_READ_FILE_RESULT_MAX_CHARS;
+  if (DISABLED_ENV_VALUES.has(raw.toLowerCase())) return null;
+  if (!/^[1-9]\d*$/.test(raw)) return DEFAULT_READ_FILE_RESULT_MAX_CHARS;
+  const parsed = Number(raw);
+  return Number.isSafeInteger(parsed) && parsed >= 1
+    ? parsed
+    : DEFAULT_READ_FILE_RESULT_MAX_CHARS;
+}
+
+function buildTruncationNotice(omittedChars) {
+  return `\n...[truncated by antigravity-hook-wrapper: ${omittedChars} chars omitted]`;
+}
+
+// 按 UTF-16 码元上限截取，避免从代理对中间切开
+function sliceUtf16Safe(text, maxUnits) {
+  if (maxUnits <= 0 || !text) return '';
+  if (text.length <= maxUnits) return text;
+  let end = maxUnits;
+  const lastCode = text.charCodeAt(end - 1);
+  const nextCode = text.charCodeAt(end);
+  if (lastCode >= 0xd800 && lastCode <= 0xdbff && nextCode >= 0xdc00 && nextCode <= 0xdfff) {
+    end -= 1;
+  }
+  return text.slice(0, end);
+}
+
+// 在总长度上限内为截断提示预留空间，并迭代收敛出精确的省略字符数
+function truncateWithNoticeBudget({ totalChars, maxChars, takePrefix, attachNotice }) {
+  let notice = buildTruncationNotice(totalChars - maxChars);
+
+  for (let i = 0; i < 4; i++) {
+    const budget = maxChars - notice.length;
+    if (budget <= 0) {
+      return takePrefix(maxChars).value;
+    }
+    const candidate = takePrefix(budget);
+    if (candidate.keptChars === 0) {
+      return takePrefix(maxChars).value;
+    }
+    const actualOmitted = totalChars - candidate.keptChars;
+    const nextNotice = buildTruncationNotice(actualOmitted);
+    if (candidate.keptChars + nextNotice.length <= maxChars && nextNotice === notice) {
+      return attachNotice(candidate, nextNotice);
+    }
+    notice = nextNotice;
+  }
+
+  const finalBudget = maxChars - notice.length;
+  if (finalBudget <= 0) {
+    return takePrefix(maxChars).value;
+  }
+  for (const candidateBudget of [finalBudget, Math.max(0, finalBudget - 1)]) {
+    const candidate = takePrefix(candidateBudget);
+    if (candidate.keptChars === 0) continue;
+    const candidateNotice = buildTruncationNotice(totalChars - candidate.keptChars);
+    if (candidate.keptChars + candidateNotice.length <= maxChars) {
+      return attachNotice(candidate, candidateNotice);
+    }
+  }
+  return takePrefix(maxChars).value;
+}
+
+function truncateTextWithNotice(text, maxChars) {
+  if (typeof text !== 'string' || text.length <= maxChars) {
+    return { value: text, truncated: false };
+  }
+  if (maxChars <= 0) {
+    return { value: '', truncated: true };
+  }
+
+  const value = truncateWithNoticeBudget({
+    totalChars: text.length,
+    maxChars,
+    takePrefix: (budget) => {
+      const prefix = sliceUtf16Safe(text, budget);
+      return { value: prefix, keptChars: prefix.length };
+    },
+    attachNotice: (candidate, notice) => candidate.value + notice,
+  });
+  return { value, truncated: true };
+}
+
+function getArrayItemText(item) {
+  if (typeof item === 'string') return item;
+  if (isPlainObject(item) && typeof item.text === 'string') return item.text;
+  return null;
+}
+
+function collectArrayTextPrefix(items, prefixBudget) {
+  const out = [];
+  let remaining = prefixBudget;
+  let keptChars = 0;
+  let lastTextIndex = -1;
+
+  for (const item of items) {
+    const text = getArrayItemText(item);
+    if (text === null) {
+      out.push(item);
+      continue;
+    }
+    if (remaining <= 0) {
+      continue;
+    }
+    if (text.length <= remaining) {
+      out.push(item);
+      remaining -= text.length;
+      keptChars += text.length;
+      lastTextIndex = out.length - 1;
+      continue;
+    }
+    const sliced = sliceUtf16Safe(text, remaining);
+    if (sliced.length > 0) {
+      out.push(typeof item === 'string' ? sliced : { ...item, text: sliced });
+      keptChars += sliced.length;
+      lastTextIndex = out.length - 1;
+    }
+    remaining = 0;
+  }
+
+  return { value: out, keptChars, lastTextIndex };
+}
+
+function appendNoticeToArray(out, lastTextIndex, notice) {
+  const target = out[lastTextIndex];
+  const next = [...out];
+  next[lastTextIndex] =
+    typeof target === 'string' ? target + notice : { ...target, text: target.text + notice };
+  return next;
+}
+
+function truncateContentArray(items, maxChars) {
+  if (!Array.isArray(items)) return { value: items, truncated: false };
+
+  let totalChars = 0;
+  let hasTextItem = false;
+  for (const item of items) {
+    const text = getArrayItemText(item);
+    if (text !== null) {
+      hasTextItem = true;
+      totalChars += text.length;
+    }
+  }
+  if (!hasTextItem || totalChars <= maxChars) {
+    return { value: items, truncated: false };
+  }
+  if (maxChars <= 0) {
+    return { value: collectArrayTextPrefix(items, 0).value, truncated: true };
+  }
+
+  const value = truncateWithNoticeBudget({
+    totalChars,
+    maxChars,
+    takePrefix: (budget) => collectArrayTextPrefix(items, budget),
+    attachNotice: (candidate, notice) =>
+      appendNoticeToArray(candidate.value, candidate.lastTextIndex, notice),
+  });
+  return { value, truncated: true };
+}
+
+function truncateResponseValue(resp, maxChars) {
+  if (typeof resp === 'string') {
+    return truncateTextWithNotice(resp, maxChars);
+  }
+  if (Array.isArray(resp)) {
+    return truncateContentArray(resp, maxChars);
+  }
+  if (!isPlainObject(resp)) {
+    return { value: resp, truncated: false };
+  }
+
+  let nextResp = resp;
+  let truncated = false;
+  for (const key of OBJECT_RESPONSE_TEXT_KEYS) {
+    if (!Object.hasOwn(resp, key)) continue;
+    const field = resp[key];
+    let fieldRes = null;
+    if (typeof field === 'string') {
+      fieldRes = truncateTextWithNotice(field, maxChars);
+    } else if (Array.isArray(field)) {
+      fieldRes = truncateContentArray(field, maxChars);
+    }
+    if (fieldRes?.truncated) {
+      if (nextResp === resp) {
+        nextResp = { ...resp };
+      }
+      nextResp[key] = fieldRes.value;
+      truncated = true;
+    }
+  }
+  return { value: nextResp, truncated };
+}
+
+export function truncateReadFilePayloadResult(
+  payload,
+  { hookEvent, env = process.env, maxChars } = {},
+) {
+  if (nonEmptyString(hookEvent) !== 'observation') return { payload, truncated: false };
+  if (!isPlainObject(payload)) return { payload, truncated: false };
+
+  const lowerToolName = getObservationToolName(payload);
+  if (!READ_FILE_TOOL_NAMES.has(lowerToolName)) return { payload, truncated: false };
+  if (isReadFileFailure(payload)) return { payload, truncated: false };
+
+  const effectiveMaxChars =
+    maxChars === undefined ? resolveReadFileResultMaxChars(env) : maxChars;
+  if (!Number.isSafeInteger(effectiveMaxChars) || effectiveMaxChars < 1) {
+    return { payload, truncated: false };
+  }
+
+  let nextPayload = payload;
+  let truncated = false;
+  for (const key of PAYLOAD_RESPONSE_KEYS) {
+    if (!Object.hasOwn(payload, key) || payload[key] === undefined) continue;
+    const fieldRes = truncateResponseValue(payload[key], effectiveMaxChars);
+    if (fieldRes.truncated) {
+      if (nextPayload === payload) {
+        nextPayload = { ...payload };
+      }
+      nextPayload[key] = fieldRes.value;
+      truncated = true;
+    }
+  }
+
+  return { payload: nextPayload, truncated };
+}
+
 export function shouldSkipNoiseObservation(payload, { hookEvent, env = process.env } = {}) {
   if (!isEnvFlagEnabled(env, 'CLAUDE_MEM_WRAPPER_SKIP_NOISE_TOOLS', true)) return false;
   if (nonEmptyString(hookEvent) !== 'observation') return false;
@@ -943,10 +1207,9 @@ export function shouldSkipNoiseObservation(payload, { hookEvent, env = process.e
     return true;
   }
 
-  const toolName = nonEmptyString(payload.toolCall?.name) || nonEmptyString(payload.tool_name);
-  if (!toolName) return false;
+  const lowerToolName = getObservationToolName(payload);
+  if (!lowerToolName) return false;
 
-  const lowerToolName = toolName.toLowerCase();
   if (NOISE_META_TOOLS.has(lowerToolName)) return true;
 
   const rawArgs = parseToolArgs(payload.toolCall?.args ?? payload.tool_input);
@@ -966,7 +1229,7 @@ export function shouldSkipNoiseObservation(payload, { hookEvent, env = process.e
     return CLAUDE_MEM_READONLY_MCP_TOOLS.has(mcpTool);
   }
 
-  if (lowerToolName === 'read_file' || lowerToolName === 'view_file') {
+  if (READ_FILE_TOOL_NAMES.has(lowerToolName)) {
     const filePath =
       nonEmptyString(rawArgs.Path) ||
       nonEmptyString(rawArgs.AbsolutePath) ||
@@ -1191,9 +1454,11 @@ export function processRawHookInput(rawStdin, options = {}) {
     return { skip: true, forwardedStdin: '', usedFallback, skipReason: 'noise_tool' };
   }
 
+  const { payload: finalPayload } = truncateReadFilePayloadResult(payload, options);
+
   return {
     skip: false,
-    forwardedStdin: JSON.stringify(payload),
+    forwardedStdin: JSON.stringify(finalPayload),
     usedFallback,
     skipReason: null,
   };

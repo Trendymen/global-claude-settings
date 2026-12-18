@@ -6,10 +6,12 @@ import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
+  DEFAULT_READ_FILE_RESULT_MAX_CHARS,
   ensureAnchorDirectory,
   isCommandFailure,
   isNoiseReadFilePath,
   isPathWithinDirectory,
+  isReadFileFailure,
   isReadOnlyProbeCommand,
   isSelfNoiseUserContent,
   isSubagentTranscript,
@@ -18,10 +20,12 @@ import {
   resolveChildInvocation,
   resolveChildTimeoutMs,
   resolveFallbackHookOutput,
+  resolveReadFileResultMaxChars,
   sanitizeHookStdout,
   shouldSkipNoiseObservation,
   shouldSkipSelfNoise,
   shouldSkipSubagent,
+  truncateReadFilePayloadResult,
 } from './antigravity-hook-wrapper.mjs';
 
 const WRAPPER_PATH = path.resolve(
@@ -62,6 +66,17 @@ const BUN_PATH = detectBunBinary();
 
 function makeTempDir(prefix = 'cmem-wrapper-test-') {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+}
+
+function buildCleanWrapperEnv(extra = {}) {
+  const env = { ...process.env, ...extra };
+  if (!Object.hasOwn(extra, 'CLAUDE_MEM_WRAPPER_READ_FILE_RESULT_MAX_CHARS')) {
+    delete env.CLAUDE_MEM_WRAPPER_READ_FILE_RESULT_MAX_CHARS;
+  }
+  if (!Object.hasOwn(extra, 'CLAUDE_MEM_WRAPPER_SKIP_NOISE_TOOLS')) {
+    delete env.CLAUDE_MEM_WRAPPER_SKIP_NOISE_TOOLS;
+  }
+  return env;
 }
 
 test('无项目且 cwd 为空字符串时，回退到默认锚点目录并清空空 workspacePaths 元素', () => {
@@ -2088,4 +2103,613 @@ if (evt === 'summarize') {
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+test('shouldSkipNoiseObservation 与 CLI 端到端跳过 Swarm 编排元工具', () => {
+  const swarmTools = ['swarm', 'read_board', 'post_message', 'swarm_wait', 'SWARM', 'Read_Board'];
+  for (const name of swarmTools) {
+    assert.equal(
+      shouldSkipNoiseObservation({ toolCall: { name } }, { hookEvent: 'observation', env: {} }),
+      true,
+      `expected swarm meta tool skip via toolCall.name: ${name}`,
+    );
+    assert.equal(
+      shouldSkipNoiseObservation({ tool_name: name }, { hookEvent: 'observation', env: {} }),
+      true,
+      `expected swarm meta tool skip via tool_name: ${name}`,
+    );
+    assert.equal(
+      shouldSkipNoiseObservation({ toolCall: { name } }, { hookEvent: 'context', env: {} }),
+      false,
+    );
+  }
+
+  const tmp = makeTempDir('cmem-e2e-swarm-');
+  const sentinelFile = path.join(tmp, 'worker-called.txt');
+  const fallbackDir = path.join(tmp, 'workspaces', 'general');
+  const mockWorker = path.join(tmp, 'mock-worker.cjs');
+  fs.writeFileSync(
+    mockWorker,
+    `const fs = require('node:fs');
+fs.appendFileSync(${JSON.stringify(sentinelFile)}, 'called\\n');
+process.stdout.write('{}');
+`,
+    'utf8',
+  );
+
+  try {
+    for (const toolName of ['swarm', 'read_board', 'post_message', 'swarm_wait']) {
+      const res = spawnSync(
+        process.execPath,
+        [WRAPPER_PATH, process.execPath, mockWorker, 'observation'],
+        {
+          input: JSON.stringify({
+            conversationId: `swarm-${toolName}`,
+            workspacePaths: ['/opt/repo'],
+            toolCall: { name: toolName, args: {} },
+          }),
+          encoding: 'utf8',
+          env: buildCleanWrapperEnv({ CLAUDE_MEM_FALLBACK_CWD: fallbackDir }),
+          windowsHide: true,
+        },
+      );
+      assert.equal(res.status, 0);
+      assert.equal(res.stdout, '{}');
+    }
+    assert.equal(fs.existsSync(sentinelFile), false);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('isNoiseReadFilePath 过滤新增 3 类噪声路径且不误杀业务源码和普通文档', () => {
+  const cocosAppRoot = ['', 'Applications', 'Cocos'].join('/');
+  const newNoisePaths = [
+    '/opt/repo/docs/ai/rules/project.md',
+    'docs/ai/rules/coding.md',
+    'C:\\opt\\repo\\docs\\ai\\rules\\resource-paths.md',
+    '/home/alice/.opencodex/provider-debug/req-001.json',
+    '/home/alice/.opencodex/provider-debug-artifacts/capture.json',
+    'C:\\Users\\alice\\.opencodex\\provider-debug\\trace.log',
+    'C:\\Users\\alice\\.opencodex\\provider-debug-artifacts\\dump.json',
+    `${cocosAppRoot}/Creator/3.8.5/CocosCreator.app/Contents/Resources/engine/cocos/core/node.ts`,
+    'C:\\Applications\\Cocos\\Creator\\engine\\index.ts',
+  ];
+  for (const filePath of newNoisePaths) {
+    assert.equal(isNoiseReadFilePath(filePath), true, `expected noise path: ${filePath}`);
+    assert.equal(
+      shouldSkipNoiseObservation(
+        { toolCall: { name: 'read_file', args: { Path: filePath } } },
+        { hookEvent: 'observation', env: {} },
+      ),
+      true,
+      `expected read_file skip: ${filePath}`,
+    );
+  }
+
+  const businessPaths = [
+    '/opt/repo/src/CocosHelper.ts',
+    'C:\\opt\\repo\\src\\CocosHelper.ts',
+    '/opt/repo/docs/guide.md',
+    '/opt/repo/docs/ai/design.md',
+    '/opt/repo/docs/ai/rules.md',
+    '/home/alice/.opencodex/config.json',
+    '/home/alice/.opencodex/provider-debug-other/file.json',
+    ['/opt/repo/src', 'Applications', 'MyApp.ts'].join('/'),
+    ['/opt/repo/src', 'Applications', 'Cocos', 'Bridge.ts'].join('/'),
+    'C:\\opt\\repo\\src\\Applications\\Cocos\\Bridge.ts',
+    'Applications/Cocos/engine/node.ts',
+  ];
+  for (const filePath of businessPaths) {
+    assert.equal(isNoiseReadFilePath(filePath), false, `expected kept path: ${filePath}`);
+    assert.equal(
+      shouldSkipNoiseObservation(
+        { toolCall: { name: 'read_file', args: { Path: filePath } } },
+        { hookEvent: 'observation', env: {} },
+      ),
+      false,
+      `expected read_file kept: ${filePath}`,
+    );
+  }
+});
+
+test('processRawHookInput 截断业务 read_file 与 view_file 超长正文并保留入参与其他工具结果', () => {
+  const fallbackCwd = '/opt/workspaces/general';
+  const longText = 'line-body-'.repeat(500);
+
+  // 1. 业务 read_file 默认按 3000 字符截断，保留前段、截断提示和完整入参
+  const readRes = processRawHookInput(
+    JSON.stringify({
+      conversationId: 'c-read-trunc',
+      workspacePaths: ['/opt/repo'],
+      toolCall: {
+        name: 'read_file',
+        args: { Path: '/opt/repo/src/core.ts', StartLine: 1, EndLine: 400 },
+      },
+      result: longText,
+    }),
+    { fallbackCwd, env: {}, hookEvent: 'observation' },
+  );
+  assert.equal(readRes.skip, false);
+  const readForwarded = JSON.parse(readRes.forwardedStdin);
+  assert.equal(readForwarded.result.length <= 3000, true);
+  assert.equal(readForwarded.result.startsWith('line-body-'), true);
+  assert.match(readForwarded.result, /truncated by antigravity-hook-wrapper: \d+ chars omitted/);
+  assert.deepEqual(readForwarded.toolCall.args, {
+    Path: '/opt/repo/src/core.ts',
+    StartLine: 1,
+    EndLine: 400,
+  });
+
+  // 2. 环境变量自定义上限、关闭与非法值回退默认
+  const customRes = processRawHookInput(
+    JSON.stringify({
+      conversationId: 'c-read-custom',
+      workspacePaths: ['/opt/repo'],
+      toolCall: { name: 'view_file', args: { AbsolutePath: '/opt/repo/src/view.ts' } },
+      tool_response: longText,
+    }),
+    {
+      fallbackCwd,
+      env: { CLAUDE_MEM_WRAPPER_READ_FILE_RESULT_MAX_CHARS: '500' },
+      hookEvent: 'observation',
+    },
+  );
+  const customForwarded = JSON.parse(customRes.forwardedStdin);
+  assert.equal(customForwarded.tool_response.length <= 500, true);
+  assert.match(customForwarded.tool_response, /truncated by antigravity-hook-wrapper: \d+ chars omitted/);
+
+  for (const offVal of ['0', 'false', 'off', ' OFF ']) {
+    const offRes = processRawHookInput(
+      JSON.stringify({
+        conversationId: 'c-read-off',
+        workspacePaths: ['/opt/repo'],
+        toolCall: { name: 'read_file', args: { Path: '/opt/repo/src/core.ts' } },
+        result: longText,
+      }),
+      {
+        fallbackCwd,
+        env: { CLAUDE_MEM_WRAPPER_READ_FILE_RESULT_MAX_CHARS: offVal },
+        hookEvent: 'observation',
+      },
+    );
+    assert.equal(JSON.parse(offRes.forwardedStdin).result, longText);
+  }
+
+  for (const badVal of ['-10', 'NaN', 'abc', '12.5']) {
+    const badRes = processRawHookInput(
+      JSON.stringify({
+        conversationId: 'c-read-bad-env',
+        workspacePaths: ['/opt/repo'],
+        toolCall: { name: 'read_file', args: { Path: '/opt/repo/src/core.ts' } },
+        result: longText,
+      }),
+      {
+        fallbackCwd,
+        env: { CLAUDE_MEM_WRAPPER_READ_FILE_RESULT_MAX_CHARS: badVal },
+        hookEvent: 'observation',
+      },
+    );
+    assert.equal(JSON.parse(badRes.forwardedStdin).result.length <= 3000, true);
+    assert.match(JSON.parse(badRes.forwardedStdin).result, /truncated by antigravity-hook-wrapper/);
+  }
+
+  // 3. 失败的 read_file、其他工具及非 observation 事件均不截断
+  const failedRead = processRawHookInput(
+    JSON.stringify({
+      conversationId: 'c-read-fail',
+      workspacePaths: ['/opt/repo'],
+      toolCall: { name: 'read_file', args: { Path: '/opt/repo/src/core.ts' } },
+      tool_response: { is_error: true, output: longText },
+    }),
+    { fallbackCwd, env: {}, hookEvent: 'observation' },
+  );
+  assert.equal(JSON.parse(failedRead.forwardedStdin).tool_response.output, longText);
+
+  const nonTruncatedTools = [
+    { name: 'run_command', args: { CommandLine: 'npm test' } },
+    { name: 'edit_file', args: { Path: '/opt/repo/src/core.ts' } },
+    { name: 'write_file', args: { Path: '/opt/repo/src/new.ts' } },
+    { name: 'evaluate_script', args: { function: '() => document.title' } },
+    { name: 'call_mcp_tool', args: { ServerName: 'other-mcp', ToolName: 'query' } },
+    { name: 'mcp__foo__bar', args: { id: 1 } },
+  ];
+  for (const toolCall of nonTruncatedTools) {
+    const otherRes = processRawHookInput(
+      JSON.stringify({
+        conversationId: `c-${toolCall.name}`,
+        workspacePaths: ['/opt/repo'],
+        toolCall,
+        result: longText,
+      }),
+      { fallbackCwd, env: {}, hookEvent: 'observation' },
+    );
+    assert.equal(otherRes.skip, false, `expected kept tool: ${toolCall.name}`);
+    assert.equal(
+      JSON.parse(otherRes.forwardedStdin).result,
+      longText,
+      `expected unmodified result for: ${toolCall.name}`,
+    );
+  }
+
+  const nonObsRes = processRawHookInput(
+    JSON.stringify({
+      conversationId: 'c-ctx',
+      workspacePaths: ['/opt/repo'],
+      toolCall: { name: 'read_file', args: { Path: '/opt/repo/src/core.ts' } },
+      result: longText,
+    }),
+    { fallbackCwd, env: {}, hookEvent: 'context' },
+  );
+  assert.equal(JSON.parse(nonObsRes.forwardedStdin).result, longText);
+});
+
+test('CLI 端到端：转发业务 read_file 时截断子进程收到的超长 result 且保留入参', () => {
+  const tmp = makeTempDir('cmem-e2e-read-trunc-');
+  const fallbackDir = path.join(tmp, 'workspaces', 'general');
+  const mockWorker = path.join(tmp, 'mock-worker.cjs');
+  fs.writeFileSync(
+    mockWorker,
+    `const fs = require('node:fs');
+const stdin = fs.readFileSync(0, 'utf8');
+process.stdout.write(JSON.stringify({ argv: process.argv.slice(2), stdin: JSON.parse(stdin) }));
+`,
+    'utf8',
+  );
+
+  const longResult = 'const line = 42;\n'.repeat(300);
+
+  try {
+    // 1. 默认截断 read_file 超长 result，入参完整保留
+    const truncRes = spawnSync(
+      process.execPath,
+      [WRAPPER_PATH, process.execPath, mockWorker, 'observation'],
+      {
+        input: JSON.stringify({
+          conversationId: 'e2e-read-trunc',
+          workspacePaths: ['/opt/repo'],
+          toolCall: {
+            name: 'read_file',
+            args: { Path: '/opt/repo/src/game.ts', StartLine: 10, EndLine: 300 },
+          },
+          result: longResult,
+        }),
+        encoding: 'utf8',
+        env: buildCleanWrapperEnv({ CLAUDE_MEM_FALLBACK_CWD: fallbackDir }),
+        windowsHide: true,
+      },
+    );
+    assert.equal(truncRes.status, 0, truncRes.stderr);
+    const parsedTrunc = JSON.parse(truncRes.stdout);
+    assert.equal(parsedTrunc.stdin.result.length <= 3000, true);
+    assert.equal(parsedTrunc.stdin.result.startsWith('const line = 42;\n'), true);
+    assert.match(
+      parsedTrunc.stdin.result,
+      /truncated by antigravity-hook-wrapper: \d+ chars omitted/,
+    );
+    assert.deepEqual(parsedTrunc.stdin.toolCall.args, {
+      Path: '/opt/repo/src/game.ts',
+      StartLine: 10,
+      EndLine: 300,
+    });
+
+    // 2. 通过环境变量关闭截断后，子进程收到完整正文
+    const offRes = spawnSync(
+      process.execPath,
+      [WRAPPER_PATH, process.execPath, mockWorker, 'observation'],
+      {
+        input: JSON.stringify({
+          conversationId: 'e2e-read-off',
+          workspacePaths: ['/opt/repo'],
+          toolCall: { name: 'read_file', args: { Path: '/opt/repo/src/game.ts' } },
+          result: longResult,
+        }),
+        encoding: 'utf8',
+        env: buildCleanWrapperEnv({
+          CLAUDE_MEM_FALLBACK_CWD: fallbackDir,
+          CLAUDE_MEM_WRAPPER_READ_FILE_RESULT_MAX_CHARS: '0',
+        }),
+        windowsHide: true,
+      },
+    );
+    assert.equal(offRes.status, 0, offRes.stderr);
+    assert.equal(JSON.parse(offRes.stdout).stdin.result, longResult);
+
+    // 3. 非 read_file 工具（如 edit_file）超长正文不被截断
+    const editRes = spawnSync(
+      process.execPath,
+      [WRAPPER_PATH, process.execPath, mockWorker, 'observation'],
+      {
+        input: JSON.stringify({
+          conversationId: 'e2e-edit-keep',
+          workspacePaths: ['/opt/repo'],
+          toolCall: { name: 'edit_file', args: { Path: '/opt/repo/src/game.ts' } },
+          result: longResult,
+        }),
+        encoding: 'utf8',
+        env: buildCleanWrapperEnv({ CLAUDE_MEM_FALLBACK_CWD: fallbackDir }),
+        windowsHide: true,
+      },
+    );
+    assert.equal(editRes.status, 0, editRes.stderr);
+    assert.equal(JSON.parse(editRes.stdout).stdin.result, longResult);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('resolveReadFileResultMaxChars 解析默认上限、自定义正整数、关闭值与非法值', () => {
+  assert.equal(DEFAULT_READ_FILE_RESULT_MAX_CHARS, 3000);
+  assert.equal(resolveReadFileResultMaxChars({}), 3000);
+  assert.equal(resolveReadFileResultMaxChars({ CLAUDE_MEM_WRAPPER_READ_FILE_RESULT_MAX_CHARS: '' }), 3000);
+  assert.equal(
+    resolveReadFileResultMaxChars({ CLAUDE_MEM_WRAPPER_READ_FILE_RESULT_MAX_CHARS: '   ' }),
+    3000,
+  );
+
+  for (const offVal of ['0', 'false', 'off', ' FALSE ', ' Off ']) {
+    assert.equal(
+      resolveReadFileResultMaxChars({ CLAUDE_MEM_WRAPPER_READ_FILE_RESULT_MAX_CHARS: offVal }),
+      null,
+      `expected null for disabled value: ${offVal}`,
+    );
+  }
+
+  assert.equal(
+    resolveReadFileResultMaxChars({ CLAUDE_MEM_WRAPPER_READ_FILE_RESULT_MAX_CHARS: '1' }),
+    1,
+  );
+  assert.equal(
+    resolveReadFileResultMaxChars({ CLAUDE_MEM_WRAPPER_READ_FILE_RESULT_MAX_CHARS: ' 4096 ' }),
+    4096,
+  );
+
+  for (const badVal of ['-1', '-100', '0.5', '100.5', 'NaN', 'Infinity', 'abc', '100px', '1e3', '00', '9007199254740993']) {
+    assert.equal(
+      resolveReadFileResultMaxChars({ CLAUDE_MEM_WRAPPER_READ_FILE_RESULT_MAX_CHARS: badVal }),
+      3000,
+      `expected fallback 3000 for invalid value: ${badVal}`,
+    );
+  }
+});
+
+test('truncateReadFilePayloadResult 兼容多种响应结构、保护 UTF-16 代理对且不原地修改入参', () => {
+  const hasLoneSurrogate = (text) =>
+    /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(text);
+
+  // 1. 非对象或未超上限（含正好等于上限）原样返回
+  assert.deepEqual(truncateReadFilePayloadResult(null, { hookEvent: 'observation', env: {} }), {
+    payload: null,
+    truncated: false,
+  });
+  const exactPayload = {
+    toolCall: { name: 'read_file', args: { Path: '/opt/repo/src/a.ts' } },
+    result: 'x'.repeat(3000),
+  };
+  const exactRes = truncateReadFilePayloadResult(exactPayload, { hookEvent: 'observation', env: {} });
+  assert.equal(exactRes.truncated, false);
+  assert.equal(exactRes.payload.result, exactPayload.result);
+
+  // 2. 兼容 result / tool_response / toolResponse 字符串截断且忽略工具名大小写
+  for (const [fieldName, toolName] of [
+    ['result', 'READ_FILE'],
+    ['tool_response', 'read_file'],
+    ['toolResponse', 'View_File'],
+  ]) {
+    const rawText = 'a'.repeat(3500);
+    const original = {
+      toolCall: { name: toolName, args: { Path: '/opt/repo/src/app.ts' } },
+      [fieldName]: rawText,
+    };
+    const res = truncateReadFilePayloadResult(original, { hookEvent: 'observation', env: {} });
+    assert.equal(res.truncated, true);
+    assert.notEqual(res.payload, original);
+    assert.equal(original[fieldName], rawText);
+    assert.equal(res.payload[fieldName].length <= 3000, true);
+    const match = res.payload[fieldName].match(
+      /\n\.\.\.\[truncated by antigravity-hook-wrapper: (\d+) chars omitted\]$/,
+    );
+    assert.ok(match, `expected notice in ${fieldName}`);
+    const omitted = Number(match[1]);
+    const prefixLen = res.payload[fieldName].length - match[0].length;
+    assert.equal(prefixLen + omitted, rawText.length);
+  }
+
+  // 3. 普通对象中的 output / content / text 截断并保留其他字段，不原地修改原对象
+  const objResp = {
+    output: 'o'.repeat(4000),
+    content: [{ type: 'text', text: 'c'.repeat(2000) }, { type: 'text', text: 'd'.repeat(2000) }],
+    text: 't'.repeat(3200),
+    totalLines: 400,
+    isError: false,
+  };
+  const objOriginal = {
+    tool_name: 'read_file',
+    tool_input: { Path: '/opt/repo/src/big.ts' },
+    tool_response: objResp,
+  };
+  const objRes = truncateReadFilePayloadResult(objOriginal, { hookEvent: 'observation', env: {} });
+  assert.equal(objRes.truncated, true);
+  assert.equal(objResp.output.length, 4000);
+  assert.equal(objResp.content[1].text.length, 2000);
+  assert.equal(objResp.text.length, 3200);
+  assert.equal(objRes.payload.tool_response.totalLines, 400);
+  assert.equal(objRes.payload.tool_response.isError, false);
+  assert.equal(objRes.payload.tool_response.output.length <= 3000, true);
+  assert.equal(objRes.payload.tool_response.text.length <= 3000, true);
+  const contentTotalLen = objRes.payload.tool_response.content.reduce(
+    (sum, block) => sum + block.text.length,
+    0,
+  );
+  assert.equal(contentTotalLen <= 3000, true);
+  assert.match(objRes.payload.tool_response.content[1].text, /truncated by antigravity-hook-wrapper/);
+
+  // 4. 顶层数组响应：字符串数组与含非文本元素的 { text } 块数组按总上限截断
+  const strArrOriginal = {
+    toolCall: { name: 'read_file', args: { Path: '/opt/repo/src/arr.ts' } },
+    result: ['a'.repeat(2000), 'b'.repeat(2000)],
+  };
+  const strArrRes = truncateReadFilePayloadResult(strArrOriginal, { hookEvent: 'observation', env: {} });
+  assert.equal(strArrRes.truncated, true);
+  assert.equal(strArrOriginal.result[1].length, 2000);
+  const strArrTotal = strArrRes.payload.result.reduce((sum, item) => sum + item.length, 0);
+  assert.equal(strArrTotal <= 3000, true);
+  assert.match(strArrRes.payload.result[1], /truncated by antigravity-hook-wrapper: \d+ chars omitted/);
+
+  const block0 = { type: 'text', text: 'p'.repeat(238) };
+  const block1 = { type: 'image', data: 'keep-image' };
+  const block2 = { type: 'text', text: 'q'.repeat(500) };
+  const mixedArrOriginal = {
+    toolCall: { name: 'view_file', args: { AbsolutePath: '/opt/repo/src/mixed.ts' } },
+    toolResponse: [block0, block1, block2],
+  };
+  const mixedRes = truncateReadFilePayloadResult(mixedArrOriginal, {
+    hookEvent: 'observation',
+    maxChars: 300,
+  });
+  assert.equal(mixedRes.truncated, true);
+  assert.equal(block0.text.length, 238);
+  assert.equal(mixedRes.payload.toolResponse.length, 2);
+  assert.deepEqual(mixedRes.payload.toolResponse[1], block1);
+  assert.equal(mixedRes.payload.toolResponse[0].text.length <= 300, true);
+  assert.match(mixedRes.payload.toolResponse[0].text, /500 chars omitted/);
+
+  // 5. 极小 maxChars 安全退化与 UTF-16 代理对不切破
+  const emojiShort = truncateReadFilePayloadResult(
+    {
+      toolCall: { name: 'read_file', args: { Path: '/opt/repo/src/emoji.ts' } },
+      result: 'a🚀bcdef',
+    },
+    { hookEvent: 'observation', maxChars: 2 },
+  );
+  assert.equal(emojiShort.truncated, true);
+  assert.equal(emojiShort.payload.result, 'a');
+  assert.equal(hasLoneSurrogate(emojiShort.payload.result), false);
+
+  // 正常带提示截断且刚好落在代理对边界
+  const emojiAtBoundary = 'a'.repeat(137) + '🚀' + 'b'.repeat(200);
+  const emojiBoundRes = truncateReadFilePayloadResult(
+    {
+      toolCall: { name: 'read_file', args: { Path: '/opt/repo/src/emoji2.ts' } },
+      result: emojiAtBoundary,
+    },
+    { hookEvent: 'observation', maxChars: 200 },
+  );
+  assert.equal(emojiBoundRes.truncated, true);
+  assert.equal(emojiBoundRes.payload.result.length <= 200, true);
+  assert.equal(hasLoneSurrogate(emojiBoundRes.payload.result), false);
+  assert.match(emojiBoundRes.payload.result, /truncated by antigravity-hook-wrapper: \d+ chars omitted/);
+
+  // 6. 同时存在多个响应字段时均处理，不新增原本不存在的键
+  const multiField = {
+    toolCall: { name: 'read_file', args: { Path: '/opt/repo/src/m.ts' } },
+    result: 'r'.repeat(400),
+    tool_response: 't'.repeat(400),
+  };
+  const multiRes = truncateReadFilePayloadResult(multiField, {
+    hookEvent: 'observation',
+    maxChars: 200,
+  });
+  assert.equal(multiRes.truncated, true);
+  assert.equal(multiRes.payload.result.length <= 200, true);
+  assert.equal(multiRes.payload.tool_response.length <= 200, true);
+  assert.equal('toolResponse' in multiRes.payload, false);
+
+  // 7. 文件内容含非零退出文本（源码或构建日志）不是 read_file 失败，应正常截断
+  const buildLogText = 'Step 1: Command exited with code 1\n' + 'log-line\n'.repeat(500);
+  const logStrRes = truncateReadFilePayloadResult(
+    {
+      toolCall: { name: 'read_file', args: { Path: '/opt/repo/build.log' } },
+      tool_response: buildLogText,
+    },
+    { hookEvent: 'observation', env: {} },
+  );
+  assert.equal(logStrRes.truncated, true);
+  assert.equal(logStrRes.payload.tool_response.length <= 3000, true);
+  assert.match(
+    logStrRes.payload.tool_response,
+    /truncated by antigravity-hook-wrapper: \d+ chars omitted/,
+  );
+
+  const sourceObjRes = truncateReadFilePayloadResult(
+    {
+      toolCall: { name: 'read_file', args: { Path: '/opt/repo/src/runner.test.mjs' } },
+      result: { output: 'assert.match(out, /exited with code 2/);\n' + 'a'.repeat(4000) },
+    },
+    { hookEvent: 'observation', env: {} },
+  );
+  assert.equal(sourceObjRes.truncated, true);
+  assert.equal(sourceObjRes.payload.result.output.length <= 3000, true);
+
+  // 8. 结构化失败响应绝不截断（含多响应键并存且非首键包含结构化错误）
+  for (const failedPayload of [
+    {
+      toolCall: { name: 'read_file', args: { Path: '/opt/repo/src/e.ts' } },
+      error: 'ENOENT',
+      result: 'x'.repeat(4000),
+    },
+    {
+      toolCall: { name: 'read_file', args: { Path: '/opt/repo/src/e.ts' } },
+      result: { success: false, output: 'x'.repeat(4000) },
+    },
+    {
+      toolCall: { name: 'read_file', args: { Path: '/opt/repo/src/e.ts' } },
+      toolResponse: { isError: true, text: 'x'.repeat(4000) },
+    },
+    {
+      toolCall: { name: 'read_file', args: { Path: '/opt/repo/src/e.ts' } },
+      tool_response: '',
+      result: { is_error: true, output: 'x'.repeat(4000) },
+    },
+    {
+      toolCall: { name: 'read_file', args: { Path: '/opt/repo/src/e.ts' } },
+      tool_response: 'x'.repeat(4000),
+      toolResponse: { error: 'EACCES' },
+    },
+    {
+      toolCall: { name: 'view_file', args: { AbsolutePath: '/opt/repo/src/e.ts' } },
+      tool_response: '',
+      result: { success: false, output: 'x'.repeat(4000) },
+    },
+  ]) {
+    const failRes = truncateReadFilePayloadResult(failedPayload, {
+      hookEvent: 'observation',
+      env: {},
+    });
+    assert.equal(failRes.truncated, false);
+    assert.equal(failRes.payload, failedPayload);
+  }
+});
+
+test('isReadFileFailure 仅按结构化字段跨全部响应键判错，不对正文匹配退出码文本', () => {
+  assert.equal(isReadFileFailure(null), false);
+  assert.equal(isReadFileFailure({}), false);
+  assert.equal(isReadFileFailure({ error: 'ENOENT' }), true);
+  assert.equal(isReadFileFailure({ error: { code: 'EACCES' } }), true);
+  assert.equal(isReadFileFailure({ error: {} }), false);
+
+  assert.equal(isReadFileFailure({ result: { is_error: true } }), true);
+  assert.equal(isReadFileFailure({ tool_response: { isError: true } }), true);
+  assert.equal(isReadFileFailure({ toolResponse: { success: false } }), true);
+  assert.equal(isReadFileFailure({ result: { error: 'read failed' } }), true);
+
+  // 多响应键并存且非首键包含结构化错误 -> 命中 true
+  assert.equal(
+    isReadFileFailure({ tool_response: '', result: { is_error: true, output: 'err' } }),
+    true,
+  );
+  assert.equal(
+    isReadFileFailure({ tool_response: 'ok text', toolResponse: { error: true } }),
+    true,
+  );
+
+  // 正文包含非零退出文本不是 read_file 失败
+  assert.equal(
+    isReadFileFailure({ tool_response: 'Command exited with code 1\nbuild failed' }),
+    false,
+  );
+  assert.equal(
+    isReadFileFailure({ result: { output: 'Command exited with code 2', is_error: false, success: true } }),
+    false,
+  );
 });
