@@ -7,12 +7,14 @@ import test from 'node:test';
 import {
   MAX_CONSTRAINTS_CHARS,
   MAX_EARLY_USER_INPUTS_CHARS,
+  MAX_SESSION_MEMORY_CHARS,
   MAX_SINGLE_USER_INPUT_CHARS,
   buildConstraintPersistReminder,
   containsSensitiveContent,
   countCheckpointsFast,
   evaluateCompactionGuard,
   extractEarlyUserInputs,
+  extractSessionStartMemoryIndex,
   extractUserRequestText,
   formatEarlyUserInputs,
   isConstraintPersistenceTrigger,
@@ -597,6 +599,124 @@ test('敏感内容过滤、高信号指令筛选、sanitizeRecordedUserPrompts �
     );
     assert.doesNotMatch(res.message, new RegExp(secretToken));
     assert.doesNotMatch(res.message, /普通请求/);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('extractSessionStartMemoryIndex & evaluateCompactionGuard: 压缩后补注 claude-mem 开场索引并优先读取完整日志、跳过 superpowers 与敏感行', () => {
+  const tmp = mkdtempSync(path.join(tmpdir(), 'compaction-session-mem-'));
+  try {
+    const logsDir = path.join(tmp, 'logs');
+    mkdirSync(logsDir, { recursive: true });
+    const transcriptPath = path.join(logsDir, 'transcript.jsonl');
+    const fullTranscriptPath = path.join(logsDir, 'transcript_full.jsonl');
+    const artifactDir = path.join(tmp, 'artifacts');
+    mkdirSync(artifactDir, { recursive: true });
+
+    const makeSessionStartLine = (body, step) =>
+      JSON.stringify({
+        step_index: step,
+        source: 'SYSTEM_SDK',
+        type: 'SYSTEM_MESSAGE',
+        status: 'DONE',
+        content: [
+          'The following is a <SYSTEM_MESSAGE> not actually sent by the user.',
+          '',
+          '<SYSTEM_MESSAGE>',
+          `The following system message was injected by a SessionStart hook:\n${body}`,
+          '</SYSTEM_MESSAGE>',
+        ].join('\n'),
+      });
+
+    const superpowersBody = '<EXTREMELY_IMPORTANT>\nusing-superpowers full text\n</EXTREMELY_IMPORTANT>';
+    const compactMemoryBody = [
+      'Access Claude-Mem Rules + Tools: ~/.claude-mem/RULES-AND-TOOLS.md',
+      '### Dec 8, 2026',
+      '1290 8:03a ⚖ chrome-devtools 截断版',
+    ].join('\n');
+    const secretVal = ['sk', 'projMemoryLeakTest123456'].join('-');
+    const fullMemoryBody = [
+      'Access Claude-Mem Rules + Tools: ~/.claude-mem/RULES-AND-TOOLS.md',
+      '### Dec 8, 2026',
+      '1290 8:03a ⚖ chrome-devtools MCP 超时自动清理并同步允许 Chrome 远程调试弹窗',
+      `api_key: ${secretVal}`,
+      '3912 9:34a ◆ 新增 CMS 多语言浏览器 API 导入发布运行时',
+    ].join('\n');
+
+    writeFileSync(
+      transcriptPath,
+      [
+        makeUserInputLine('<USER_REQUEST>\n帮我查下页面\n</USER_REQUEST>', 0),
+        makeSessionStartLine(superpowersBody, 1),
+        makeSessionStartLine(compactMemoryBody, 2),
+        JSON.stringify({ step_index: 3, type: 'CHECKPOINT', status: 'DONE' }),
+      ].join('\n') + '\n',
+      'utf8',
+    );
+    writeFileSync(
+      fullTranscriptPath,
+      [
+        makeUserInputLine('<USER_REQUEST>\n帮我查下页面\n</USER_REQUEST>', 0),
+        makeSessionStartLine(superpowersBody, 1),
+        makeSessionStartLine(fullMemoryBody, 2),
+        JSON.stringify({ step_index: 3, type: 'CHECKPOINT', status: 'DONE' }),
+      ].join('\n') + '\n',
+      'utf8',
+    );
+
+    // 1. 优先命中同目录 transcript_full.jsonl，过滤敏感行且跳过 superpowers
+    const extracted = extractSessionStartMemoryIndex(transcriptPath);
+    assert.equal(extracted.sourcePath, fullTranscriptPath);
+    assert.match(extracted.content, /chrome-devtools MCP 超时自动清理并同步允许/);
+    assert.match(extracted.content, /3912 9:34a/);
+    assert.doesNotMatch(extracted.content, /using-superpowers/);
+    assert.doesNotMatch(extracted.content, new RegExp(secretVal));
+
+    // 2. 即使没有 session_constraints.md 且没有早期挤出指令，压缩后也能补注记忆索引
+    const state = {};
+    const recovered = evaluateCompactionGuard({ transcriptPath, artifactDirectoryPath: artifactDir }, state);
+    assert.match(recovered.message, /开场跨会话记忆索引/);
+    assert.match(recovered.message, /1290 8:03a/);
+    assert.doesNotMatch(recovered.message, /using-superpowers/);
+
+    // 3. 超出 maxChars 预算时按行截断并附检索提示
+    const truncated = extractSessionStartMemoryIndex(transcriptPath, { maxChars: 110 });
+    assert.equal(truncated.truncated, true);
+    assert.ok(truncated.content.length <= 110);
+    assert.match(truncated.content, /已截断/);
+    assert.ok(MAX_SESSION_MEMORY_CHARS >= 2000);
+
+    // 4. 删除 transcript_full.jsonl 时回退到 transcript.jsonl
+    rmSync(fullTranscriptPath, { force: true });
+    const fallback = extractSessionStartMemoryIndex(transcriptPath);
+    assert.equal(fallback.sourcePath, transcriptPath);
+    assert.match(fallback.content, /截断版/);
+
+    // 5. 合法索引正文含 using-superpowers 历史标题、且前序非 CHECKPOINT 行含字面 "CHECKPOINT" 时不误杀
+    const memoryWithSuperpowersTitle = [
+      'Access Claude-Mem Rules + Tools: ~/.claude-mem/RULES-AND-TOOLS.md',
+      '### Dec 18, 2026',
+      '4001 10:00a ⚖ 修复 using-superpowers 触发顺序与记忆检索边界',
+    ].join('\n');
+    writeFileSync(
+      transcriptPath,
+      [
+        makeUserInputLine('<USER_REQUEST>\n讨论 "CHECKPOINT" 机制\n</USER_REQUEST>', 0),
+        makeSessionStartLine(superpowersBody, 1),
+        makeSessionStartLine(memoryWithSuperpowersTitle, 2),
+        JSON.stringify({ step_index: 3, type: 'CHECKPOINT', status: 'DONE' }),
+      ].join('\n') + '\n',
+      'utf8',
+    );
+    const extractedWithTitle = extractSessionStartMemoryIndex(transcriptPath);
+    assert.match(extractedWithTitle.content, /4001 10:00a/);
+    assert.match(extractedWithTitle.content, /using-superpowers/);
+    assert.doesNotMatch(extractedWithTitle.content, /using-superpowers full text/);
+
+    // 6. 仅存在开场记忆索引时，导语不误称会话约束与早期重要指令
+    assert.match(recovered.message, /以下为开场跨会话记忆索引/);
+    assert.doesNotMatch(recovered.message, /以下为会话约束与早期重要指令/);
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }

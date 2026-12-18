@@ -67,7 +67,7 @@
   "codex-migrated-post-tool-tracker": {
     "PostToolUse": [
       {
-        "matcher": "edit_file|write_file|invoke_subagent|send_message",
+        "matcher": "edit_file|write_file|invoke_subagent|send_message|call_mcp_tool",
         "hooks": [
           {
             "type": "command",

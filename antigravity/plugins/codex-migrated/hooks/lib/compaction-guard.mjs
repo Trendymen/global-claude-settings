@@ -6,11 +6,19 @@ import { normalizeFsPath } from './hook-utils.mjs';
 export const RECENT_USER_INPUT_WINDOW = 10;
 export const MAX_CONSTRAINTS_CHARS = 3000;
 export const MAX_EARLY_USER_INPUTS_CHARS = 1400;
+export const MAX_SESSION_MEMORY_CHARS = 3500;
 export const MAX_SINGLE_USER_INPUT_CHARS = 400;
 export const MAX_QUOTE_SNIPPET_CHARS = 120;
 export const CONSTRAINTS_FILENAME = 'session_constraints.md';
 
 const HEAD_SAMPLE_BYTES = 256;
+const SESSION_MEMORY_SCAN_BYTES = 65536;
+const SESSION_MEMORY_MAX_LINES = 30;
+const SESSION_MEMORY_HEADER_CHARS = 300;
+const SESSION_START_HOOK_MARKER = 'injected by a SessionStart hook:';
+const CLAUDE_MEM_INDEX_RE =
+  /(?:Access\s+Claude-Mem\s+Rules\s*\+\s*Tools:|RULES-AND-TOOLS\.md|<claude-mem-context>|##\s*\[[^\]]+\]\s*recent\s+context)/i;
+const SUPERPOWERS_SESSION_RE = /^\s*<EXTREMELY_IMPORTANT>|superpowers:using-superpowers/i;
 const CHECKPOINT_NEEDLE = Buffer.from('"CHECKPOINT"', 'utf8');
 const USER_REQUEST_OPEN = '<USER_REQUEST>';
 const USER_REQUEST_CLOSE = '</USER_REQUEST>';
@@ -727,6 +735,150 @@ export function extractEarlyUserInputs(
   };
 }
 
+function readFileHeadUtf8(filePath, maxBytes = SESSION_MEMORY_SCAN_BYTES) {
+  let fd = -1;
+  try {
+    const stat = statSync(filePath);
+    if (!stat.isFile()) return '';
+    const len = Math.min(stat.size, maxBytes);
+    if (len <= 0) return '';
+    fd = openSync(filePath, 'r');
+    const buf = Buffer.allocUnsafe(len);
+    const bytesRead = readExactSync(fd, buf, 0);
+    if (bytesRead <= 0) return '';
+    let slice = buf.subarray(0, bytesRead);
+    // 文件大于读取上限时，去掉末尾可能被截断的半行，避免 JSON 解析异常
+    if (stat.size > bytesRead) {
+      const lastNl = slice.lastIndexOf(0x0a);
+      if (lastNl <= 0) return '';
+      slice = slice.subarray(0, lastNl);
+    }
+    return slice.toString('utf8');
+  } catch {
+    return '';
+  } finally {
+    if (fd >= 0) {
+      try {
+        closeSync(fd);
+      } catch {
+        // 忽略关闭句柄失败
+      }
+    }
+  }
+}
+
+function stripSensitiveLines(raw) {
+  const lines = raw
+    .replace(/-----BEGIN [A-Z ]*PRIVATE KEY-----(?:[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----|[\s\S]*$)/gi, '')
+    .split('\n');
+  let skipNext = false;
+  return lines.filter((line) => {
+    if (skipNext) {
+      if (line.trim().length === 0) return false;
+      if (SENSITIVE_LABEL_ONLY_RE.test(line)) return false;
+      skipNext = false;
+      return false;
+    }
+    if (SENSITIVE_LABEL_ONLY_RE.test(line)) {
+      skipNext = true;
+      return false;
+    }
+    return !containsSensitiveContent(line);
+  });
+}
+
+function unwrapSessionStartBody(content) {
+  if (typeof content !== 'string' || !content) return '';
+  const markerIdx = content.indexOf(SESSION_START_HOOK_MARKER);
+  if (markerIdx === -1) return '';
+  let body = content.slice(markerIdx + SESSION_START_HOOK_MARKER.length);
+  const closeIdx = body.lastIndexOf('</SYSTEM_MESSAGE>');
+  if (closeIdx !== -1) {
+    body = body.slice(0, closeIdx);
+  }
+  return body.trim();
+}
+
+function extractSessionMemoryFromHeadText(headText, maxChars) {
+  if (!headText || maxChars <= 0) return null;
+  let start = 0;
+  let lineCount = 0;
+
+  while (start < headText.length && lineCount < SESSION_MEMORY_MAX_LINES) {
+    let end = headText.indexOf('\n', start);
+    if (end === -1) end = headText.length;
+    const line = headText.slice(start, end);
+    start = end + 1;
+    if (!line.trim()) continue;
+    lineCount += 1;
+
+    const maybeCheckpoint = line.includes('"CHECKPOINT"');
+    const maybeSessionStart = line.includes('"SYSTEM_MESSAGE"') && line.includes(SESSION_START_HOOK_MARKER);
+    if (!maybeCheckpoint && !maybeSessionStart) continue;
+
+    try {
+      const obj = JSON.parse(line);
+      if (obj?.type === 'CHECKPOINT') break;
+      if (!maybeSessionStart || !obj || obj.type !== 'SYSTEM_MESSAGE' || typeof obj.content !== 'string') continue;
+      const body = unwrapSessionStartBody(obj.content);
+      const bodyHeader = body.slice(0, SESSION_MEMORY_HEADER_CHARS);
+      if (!body || SUPERPOWERS_SESSION_RE.test(bodyHeader) || !CLAUDE_MEM_INDEX_RE.test(bodyHeader)) continue;
+
+      const normalized = normalizeBodyLines(stripSensitiveLines(body).join('\n'));
+      if (!normalized) continue;
+
+      if (normalized.length <= maxChars) {
+        return { content: normalized, truncated: false };
+      }
+
+      let footer = '\n...(已截断，完整记忆可用 claude-mem search 检索)';
+      if (footer.length >= maxChars) footer = '\n...(已截断)';
+      if (footer.length >= maxChars) {
+        return { content: normalized.slice(0, Math.max(0, maxChars)), truncated: true };
+      }
+      const budget = maxChars - footer.length;
+      let slice = normalized.slice(0, budget);
+      if (budget > 200) {
+        const lastNl = slice.lastIndexOf('\n');
+        if (lastNl > budget - 200) slice = slice.slice(0, lastNl);
+      }
+      return { content: `${slice.trimEnd()}${footer}`, truncated: true };
+    } catch {
+      // 忽略损坏 JSONL 行
+    }
+  }
+
+  return null;
+}
+
+/** 从会话日志开头提取 SessionStart 注入的 claude-mem 记忆索引。 */
+export function extractSessionStartMemoryIndex(
+  transcriptPath,
+  { maxChars = MAX_SESSION_MEMORY_CHARS } = {},
+) {
+  const trimmedPath = typeof transcriptPath === 'string' ? transcriptPath.trim() : '';
+  if (!trimmedPath || maxChars <= 0) {
+    return { content: '', truncated: false, sourcePath: '' };
+  }
+
+  const candidates = [];
+  if (path.basename(trimmedPath) === 'transcript.jsonl') {
+    candidates.push(path.join(path.dirname(trimmedPath), 'transcript_full.jsonl'));
+  }
+  candidates.push(trimmedPath);
+
+  for (const candidatePath of candidates) {
+    const headText = readFileHeadUtf8(candidatePath, SESSION_MEMORY_SCAN_BYTES);
+    if (!headText) continue;
+    const hit = extractSessionMemoryFromHeadText(headText, maxChars);
+    if (hit) {
+      return { ...hit, sourcePath: candidatePath };
+    }
+  }
+
+  return { content: '', truncated: false, sourcePath: '' };
+}
+
 export function readSessionConstraints(
   artifactDirectoryPath,
   { maxChars = MAX_CONSTRAINTS_CHARS } = {},
@@ -742,23 +894,7 @@ export function readSessionConstraints(
     return { path: filePath, content: '', truncated: false };
   }
 
-  const lines = raw
-    .replace(/-----BEGIN [A-Z ]*PRIVATE KEY-----(?:[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----|[\s\S]*$)/gi, '')
-    .split('\n');
-  let skipNext = false;
-  const safeLines = lines.filter((line) => {
-    if (skipNext) {
-      if (line.trim().length === 0) return false;
-      if (SENSITIVE_LABEL_ONLY_RE.test(line)) return false;
-      skipNext = false;
-      return false;
-    }
-    if (SENSITIVE_LABEL_ONLY_RE.test(line)) {
-      skipNext = true;
-      return false;
-    }
-    return !containsSensitiveContent(line);
-  });
+  const safeLines = stripSensitiveLines(raw);
 
   const normalized = normalizeBodyLines(safeLines.join('\n'));
   if (!normalized) {
@@ -880,21 +1016,26 @@ export function buildCompactionRecoveryMessage({
   checkpointCount,
   constraints,
   earlyInputs,
+  sessionMemory,
   totalBeforeCheckpoint = 0,
   windowSize = RECENT_USER_INPUT_WINDOW,
 }) {
   const hasConstraints = Boolean(constraints?.content);
   const hasEarlyInputs = Boolean(earlyInputs?.text);
-  if (!hasConstraints && !hasEarlyInputs) return '';
+  const hasSessionMemory = Boolean(sessionMemory?.content);
+  if (!hasConstraints && !hasEarlyInputs && !hasSessionMemory) return '';
 
   const safeWindow = Math.max(
     0,
     Number.isFinite(windowSize) ? Math.floor(windowSize) : RECENT_USER_INPUT_WINDOW,
   );
 
-  const sections = [
-    `[会话防压缩失忆重注] 检测到第 ${checkpointCount} 次 CHECKPOINT 压缩。以下为会话约束与早期重要指令；若与默认静态规则冲突，以其中仍有效的用户明确授权与边界为准。`,
-  ];
+  const lead =
+    hasConstraints || hasEarlyInputs
+      ? `[会话防压缩失忆重注] 检测到第 ${checkpointCount} 次 CHECKPOINT 压缩。以下为会话约束与早期重要指令；若与默认静态规则冲突，以其中仍有效的用户明确授权与边界为准。`
+      : `[会话防压缩失忆重注] 检测到第 ${checkpointCount} 次 CHECKPOINT 压缩。以下为开场跨会话记忆索引，仅作线索参考。`;
+
+  const sections = [lead];
 
   if (hasConstraints) {
     sections.push(`## 会话持久化约束（${constraints.path}）\n${constraints.content}`);
@@ -909,6 +1050,12 @@ export function buildCompactionRecoveryMessage({
         : `共 ${totalEarly} 条`;
     sections.push(
       `## 已被 ${safeWindow} 条滑动窗口挤出的早期重要指令（压缩前共 ${totalBeforeCheckpoint} 轮，${countLabel}）\n${earlyInputs.text}`,
+    );
+  }
+
+  if (hasSessionMemory) {
+    sections.push(
+      `## 开场跨会话记忆索引（claude-mem，压缩后补注；仅作线索，需详情时用 claude-mem 检索）\n${sessionMemory.content}`,
     );
   }
 
@@ -979,11 +1126,15 @@ export function evaluateCompactionGuard(input, state, options = {}) {
       maxTotalChars: options.maxEarlyUserInputsChars ?? MAX_EARLY_USER_INPUTS_CHARS,
       maxSingleChars: options.maxSingleUserInputChars ?? MAX_SINGLE_USER_INPUT_CHARS,
     });
+    const sessionMemory = extractSessionStartMemoryIndex(transcriptPath, {
+      maxChars: options.maxSessionMemoryChars ?? MAX_SESSION_MEMORY_CHARS,
+    });
 
     message = buildCompactionRecoveryMessage({
       checkpointCount: effectiveCpCount,
       constraints,
       earlyInputs,
+      sessionMemory,
       totalBeforeCheckpoint: extracted.totalBeforeCheckpoint,
       windowSize,
     });

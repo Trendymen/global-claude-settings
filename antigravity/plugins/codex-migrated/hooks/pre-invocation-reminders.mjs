@@ -84,6 +84,20 @@ function buildAgentsReminderText(gitInfo) {
   return parts.join(' ');
 }
 
+function buildChromeDevtoolsTimeoutText(reminder) {
+  if (!reminder || typeof reminder !== 'object') return '';
+  const serverName = String(reminder.serverName ?? 'chrome-devtools').trim() || 'chrome-devtools';
+  const toolName = String(reminder.toolName ?? '').trim();
+  const targetLabel = toolName ? `${serverName}（${toolName}）` : serverName;
+  return [
+    '[Chrome 远程调试超时提醒]',
+    `检测到 ${targetLabel} 连接浏览器超时。若当前会话具备可用的计算机使用工具与对应系统辅助功能权限，可按以下护栏自动处理：`,
+    '1. 先检查 Chrome 当前系统对话框，核验静态文本确为远程调试连接授权完整提示语（如「要允许远程调试吗？」或 Allow remote debugging），严禁操作无关弹窗；确认是滞留旧弹窗后，优先在后台不抢前台模式下点击「取消」/「拒绝」（Cancel / Deny）或关闭清理（无法区分来源时交由用户手动处理）；',
+    '2. 紧接着再次调用 chrome-devtools（如 list_pages）；仅在宿主支持安全并行观察时同步轮询新弹窗（间隔约 1.5s，最多 8–10 次或总计 ≤ 15s），核验提示语匹配后优先在后台模式下点击「允许」（或 Allow），连接建立或超时即停止，不留后台任务；',
+    '若无可用计算机使用工具、缺少辅助功能权限、Chrome 未开启 chrome://inspect/#remote-debugging、文案不匹配、不支持并行观察或超时失败，立即停止自动操作并提示用户在 Chrome 手动点击「允许」。',
+  ].join('\n');
+}
+
 function buildDocReviewText(docReview) {
   const modes = Array.isArray(docReview?.modes) ? docReview.modes : [];
   if (modes.length === 0) return '';
@@ -219,6 +233,12 @@ function mergePreInvocationState(state, precomputed) {
       const text = buildDocReviewText(pending.docReview);
       if (text) messages.push(text);
       delete pending.docReview;
+    }
+
+    if (pending.chromeDevtoolsTimeout) {
+      const text = buildChromeDevtoolsTimeoutText(pending.chromeDevtoolsTimeout);
+      if (text) messages.push(text);
+      delete pending.chromeDevtoolsTimeout;
     }
 
     if ('preferNode' in pending) {

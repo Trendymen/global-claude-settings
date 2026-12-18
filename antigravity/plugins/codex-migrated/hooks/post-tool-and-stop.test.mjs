@@ -1380,3 +1380,135 @@ test('stop-guard: 复审回归覆盖前置背景进度词、跨逗号强引导�
     assert.equal(detectMissedAskQuestion(sample), false, `不应误报 decision_options：\n${sample}`);
   }
 });
+
+test('post-tool + pre-invocation: chrome-devtools 连接超时触发一次性计算机使用授权提醒，成功或非超时不误报', () => {
+  const tmp = mkdtempSync(path.join(tmpdir(), 'hook-chrome-timeout-'));
+  try {
+    const dataDir = path.join(tmp, 'data');
+    const repo = path.join(tmp, 'repo');
+    mkdirSync(repo, { recursive: true });
+    const env = { PLUGIN_DATA: dataDir, CREATOR_FRAMEWORK_ROOT: path.join(tmp, 'cf-none') };
+
+    // 1. 其他 MCP 服务超时不应触发
+    runHook(
+      POST_TOOL_SCRIPT,
+      {
+        conversationId: 'conv-chrome-1',
+        cwd: repo,
+        error: 'Tool "search" timed out after 60000ms waiting for the browser connection',
+        toolCall: {
+          name: 'call_mcp_tool',
+          args: { ServerName: 'claude-mem', ToolName: 'search', Arguments: {} },
+        },
+      },
+      env,
+    );
+    const preOther = runHook(
+      PRE_INVOCATION_SCRIPT,
+      { conversationId: 'conv-chrome-1', cwd: repo, lastUserInput: '继续' },
+      env,
+    );
+    assert.deepEqual(preOther, {});
+
+    // 2. chrome-devtools 非连接超时业务报错（含常规页面/元素/脚本 timed out）不应触发
+    const nonConnectionErrors = [
+      { tool: 'evaluate_script', error: 'No page found with id 80' },
+      { tool: 'wait_for', error: 'Timed out after 5000ms waiting for text "Connect to server"' },
+      { tool: 'navigate_page', error: 'Navigation timed out after 30000ms for https://chrome.google.com' },
+      { tool: 'click', error: 'Timed out waiting for element #chrome-devtools-btn' },
+      { tool: 'evaluate_script', error: 'Timed out after 10000ms evaluating script: connection.send()' },
+    ];
+    for (const sample of nonConnectionErrors) {
+      runHook(
+        POST_TOOL_SCRIPT,
+        {
+          conversationId: 'conv-chrome-1',
+          cwd: repo,
+          error: sample.error,
+          toolCall: {
+            name: 'call_mcp_tool',
+            args: { ServerName: 'codex-migrated_chrome-devtools', ToolName: sample.tool, Arguments: {} },
+          },
+        },
+        env,
+      );
+      const preNonTimeout = runHook(
+        PRE_INVOCATION_SCRIPT,
+        { conversationId: 'conv-chrome-1', cwd: repo, lastUserInput: '继续' },
+        env,
+      );
+      assert.deepEqual(preNonTimeout, {}, `常规超时不应误判为连接超时: ${sample.error}`);
+    }
+
+    // 3. chrome-devtools 连接超时应写入提醒，并在下一次 PreInvocation 一次性注入
+    runHook(
+      POST_TOOL_SCRIPT,
+      {
+        conversationId: 'conv-chrome-1',
+        cwd: repo,
+        error:
+          'Tool "list_pages" timed out after 60000ms waiting for the browser connection to be established.',
+        toolCall: {
+          name: 'call_mcp_tool',
+          args: { ServerName: 'codex-migrated_chrome-devtools', ToolName: 'list_pages', Arguments: {} },
+        },
+      },
+      env,
+    );
+    const preFirst = runHook(
+      PRE_INVOCATION_SCRIPT,
+      { conversationId: 'conv-chrome-1', cwd: repo, lastUserInput: '继续' },
+      env,
+    );
+    assert.equal(preFirst.injectSteps?.length, 1);
+    const msg = preFirst.injectSteps[0].systemMessage.systemMessage;
+    assert.match(msg, /Chrome 远程调试超时提醒/);
+    assert.match(msg, /计算机使用工具/);
+    assert.match(msg, /取消|拒绝/);
+    assert.match(msg, /list_pages/);
+    assert.doesNotMatch(msg, /peekaboo/i);
+
+    // 消费后再次触发不应重复注入
+    const preSecond = runHook(
+      PRE_INVOCATION_SCRIPT,
+      { conversationId: 'conv-chrome-1', cwd: repo, lastUserInput: '继续' },
+      env,
+    );
+    assert.deepEqual(preSecond, {});
+
+    // 4. 超时后若在 PreInvocation 前已恢复成功，应自动清除残余提醒
+    runHook(
+      POST_TOOL_SCRIPT,
+      {
+        conversationId: 'conv-chrome-2',
+        cwd: repo,
+        error: 'Failed to connect to Chrome browser',
+        toolCall: {
+          name: 'call_mcp_tool',
+          args: { ServerName: 'codex-migrated_chrome-devtools', ToolName: 'list_pages', Arguments: {} },
+        },
+      },
+      env,
+    );
+    runHook(
+      POST_TOOL_SCRIPT,
+      {
+        conversationId: 'conv-chrome-2',
+        cwd: repo,
+        toolCall: {
+          name: 'call_mcp_tool',
+          args: { ServerName: 'codex-migrated_chrome-devtools', ToolName: 'list_pages', Arguments: {} },
+        },
+      },
+      env,
+    );
+    const preCleared = runHook(
+      PRE_INVOCATION_SCRIPT,
+      { conversationId: 'conv-chrome-2', cwd: repo, lastUserInput: '继续' },
+      env,
+    );
+    assert.deepEqual(preCleared, {});
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});

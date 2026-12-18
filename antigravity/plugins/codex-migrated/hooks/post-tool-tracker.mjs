@@ -16,6 +16,9 @@ import {
 const SUPERPOWERS_DOC_RE = /(?:^|\/)docs\/superpowers\/(specs|plans)\/.+\.md$/i;
 const RE_REVIEW_PHASE_RE = /\bREVIEW_PHASE\s*:\s*RE_REVIEW\b/i;
 const DOC_REVIEW_MODE_RE = /\bREVIEW_MODE\s*:\s*(SPEC_DOCUMENT|PLAN_DOCUMENT)\b/gi;
+const CHROME_DEVTOOLS_SERVER_RE = /chrome[-_]?devtools/i;
+const CHROME_DEVTOOLS_TIMEOUT_RE =
+  /(?:timed?\s*out[\s\S]{0,120}(?:waiting\s+for\s+(?:the\s+)?browser\s+connection|connect(?:ing)?\s+to\s+(?:the\s+)?(?:chrome|browser|devtools|cdp)|(?:browser|chrome|devtools|cdp)\s+connection)|waiting\s+for\s+(?:the\s+)?browser\s+connection|connection\s+to\s+(?:the\s+)?(?:chrome|browser)\s+timed?\s*out|could\s+not\s+connect\s+to\s+(?:the\s+)?(?:chrome|browser)|failed\s+to\s+connect[\s\S]{0,80}(?:browser|chrome))/i;
 
 function getToolArgs(input) {
   const args = input?.toolCall?.args ?? input?.toolInput ?? input?.tool_input ?? input?.args;
@@ -121,12 +124,69 @@ function mergeUnique(existing, additions) {
   return [...new Set([...(Array.isArray(existing) ? existing : []), ...additions])];
 }
 
+function stringifyError(error) {
+  if (typeof error === 'string') return error.trim();
+  if (error && typeof error === 'object') {
+    if (typeof error.message === 'string' && error.message.trim()) return error.message.trim();
+    try {
+      return JSON.stringify(error);
+    } catch {
+      return '';
+    }
+  }
+  return '';
+}
+
+/** 识别 chrome-devtools 连接浏览器超时或建立失败错误。 */
+export function extractChromeDevtoolsTimeoutInfo(input) {
+  if (extractToolName(input) !== 'call_mcp_tool') return null;
+  const args = getToolArgs(input);
+  const serverName = String(args.ServerName ?? args.serverName ?? '').trim();
+  if (!CHROME_DEVTOOLS_SERVER_RE.test(serverName)) return null;
+
+  const errorText = stringifyError(input?.error);
+  if (!errorText || !CHROME_DEVTOOLS_TIMEOUT_RE.test(errorText)) return null;
+
+  return {
+    serverName,
+    toolName: String(args.ToolName ?? args.toolName ?? '').trim(),
+  };
+}
+
 export function handlePostToolUse(input) {
   if (!input || typeof input !== 'object') return {};
-  if (hasInputError(input.error)) return {};
 
   const toolName = extractToolName(input);
   const conversationId = getConversationId(input);
+
+  if (toolName === 'call_mcp_tool') {
+    const args = getToolArgs(input);
+    const serverName = String(args.ServerName ?? args.serverName ?? '').trim();
+    if (!CHROME_DEVTOOLS_SERVER_RE.test(serverName)) return {};
+
+    const timeoutInfo = extractChromeDevtoolsTimeoutInfo(input);
+    if (timeoutInfo) {
+      updateConversationState(conversationId, (state) => {
+        state.pendingReminders =
+          state.pendingReminders && typeof state.pendingReminders === 'object'
+            ? state.pendingReminders
+            : {};
+        state.pendingReminders.chromeDevtoolsTimeout = {
+          ...timeoutInfo,
+          updatedAt: new Date().toISOString(),
+        };
+      });
+    } else if (!hasInputError(input.error)) {
+      updateConversationState(conversationId, (state) => {
+        if (state.pendingReminders && typeof state.pendingReminders === 'object') {
+          delete state.pendingReminders.chromeDevtoolsTimeout;
+        }
+      });
+    }
+    return {};
+  }
+
+  if (hasInputError(input.error)) return {};
 
   if (toolName === 'edit_file' || toolName === 'write_file') {
     const rawPaths = extractToolPaths(input);
