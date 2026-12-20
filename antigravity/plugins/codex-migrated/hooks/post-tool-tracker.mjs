@@ -17,8 +17,13 @@ const SUPERPOWERS_DOC_RE = /(?:^|\/)docs\/superpowers\/(specs|plans)\/.+\.md$/i;
 const RE_REVIEW_PHASE_RE = /\bREVIEW_PHASE\s*:\s*RE_REVIEW\b/i;
 const DOC_REVIEW_MODE_RE = /\bREVIEW_MODE\s*:\s*(SPEC_DOCUMENT|PLAN_DOCUMENT)\b/gi;
 const CHROME_DEVTOOLS_SERVER_RE = /chrome[-_]?devtools/i;
+const PAYLOAD_RESPONSE_KEYS = ['result', 'toolResponse', 'tool_response'];
 const CHROME_DEVTOOLS_TIMEOUT_RE =
   /(?:timed?\s*out[\s\S]{0,120}(?:waiting\s+for\s+(?:the\s+)?browser\s+connection|connect(?:ing)?\s+to\s+(?:the\s+)?(?:chrome|browser|devtools|cdp)|(?:browser|chrome|devtools|cdp)\s+connection)|waiting\s+for\s+(?:the\s+)?browser\s+connection|connection\s+to\s+(?:the\s+)?(?:chrome|browser)\s+timed?\s*out|could\s+not\s+connect\s+to\s+(?:the\s+)?(?:chrome|browser)|failed\s+to\s+connect[\s\S]{0,80}(?:browser|chrome))/i;
+
+function isPlainObject(value) {
+  return Boolean(value && typeof value === 'object' && !Array.isArray(value));
+}
 
 function getToolArgs(input) {
   const args = input?.toolCall?.args ?? input?.toolInput ?? input?.tool_input ?? input?.args;
@@ -30,6 +35,24 @@ function hasInputError(error) {
   if (typeof error === 'string') return error.trim().length > 0;
   if (error && typeof error === 'object') {
     return Array.isArray(error) ? error.length > 0 : Object.keys(error).length > 0;
+  }
+  return false;
+}
+
+function hasStructuredResponseError(resp) {
+  return (
+    isPlainObject(resp) &&
+    (resp.isError === true ||
+      resp.is_error === true ||
+      resp.success === false ||
+      hasInputError(resp.error))
+  );
+}
+
+function hasToolError(input) {
+  if (hasInputError(input?.error)) return true;
+  for (const key of PAYLOAD_RESPONSE_KEYS) {
+    if (hasStructuredResponseError(input?.[key])) return true;
   }
   return false;
 }
@@ -137,6 +160,35 @@ function stringifyError(error) {
   return '';
 }
 
+function extractTextFromField(value) {
+  if (typeof value === 'string') return value.trim();
+  if (Array.isArray(value)) {
+    return value
+      .map((item) => {
+        if (typeof item === 'string') return item.trim();
+        if (isPlainObject(item) && typeof item.text === 'string') return item.text.trim();
+        return '';
+      })
+      .filter(Boolean)
+      .join('\n');
+  }
+  return '';
+}
+
+function extractStructuredResponseErrorText(resp) {
+  if (!hasStructuredResponseError(resp)) return '';
+  return [
+    stringifyError(resp.error),
+    extractTextFromField(resp.message),
+    extractTextFromField(resp.output),
+    extractTextFromField(resp.content),
+    extractTextFromField(resp.text),
+    extractTextFromField(resp.stderr),
+  ]
+    .filter(Boolean)
+    .join('\n');
+}
+
 /** 识别 chrome-devtools 连接浏览器超时或建立失败错误。 */
 export function extractChromeDevtoolsTimeoutInfo(input) {
   if (extractToolName(input) !== 'call_mcp_tool') return null;
@@ -144,7 +196,16 @@ export function extractChromeDevtoolsTimeoutInfo(input) {
   const serverName = String(args.ServerName ?? args.serverName ?? '').trim();
   if (!CHROME_DEVTOOLS_SERVER_RE.test(serverName)) return null;
 
-  const errorText = stringifyError(input?.error);
+  const errorParts = [];
+  if (hasInputError(input?.error)) {
+    errorParts.push(stringifyError(input.error));
+  }
+  for (const key of PAYLOAD_RESPONSE_KEYS) {
+    const respText = extractStructuredResponseErrorText(input?.[key]);
+    if (respText) errorParts.push(respText);
+  }
+
+  const errorText = errorParts.filter(Boolean).join('\n');
   if (!errorText || !CHROME_DEVTOOLS_TIMEOUT_RE.test(errorText)) return null;
 
   return {
@@ -176,7 +237,7 @@ export function handlePostToolUse(input) {
           updatedAt: new Date().toISOString(),
         };
       });
-    } else if (!hasInputError(input.error)) {
+    } else if (!hasToolError(input)) {
       updateConversationState(conversationId, (state) => {
         if (state.pendingReminders && typeof state.pendingReminders === 'object') {
           delete state.pendingReminders.chromeDevtoolsTimeout;
@@ -186,7 +247,7 @@ export function handlePostToolUse(input) {
     return {};
   }
 
-  if (hasInputError(input.error)) return {};
+  if (hasToolError(input)) return {};
 
   if (toolName === 'edit_file' || toolName === 'write_file') {
     const rawPaths = extractToolPaths(input);

@@ -1508,6 +1508,77 @@ test('post-tool + pre-invocation: chrome-devtools 连接超时触发一次性计
       env,
     );
     assert.deepEqual(preCleared, {});
+
+    // 5. MCP 结构化响应（result / toolResponse / tool_response）中的超时错误应识别；
+    //    非超时结构化错误不清除已有提醒；成功正文提及连接失败文案不误报且正常清除
+    for (const [idx, respKey] of ['result', 'toolResponse', 'tool_response'].entries()) {
+      const convId = `conv-chrome-mcp-${idx}`;
+      runHook(
+        POST_TOOL_SCRIPT,
+        {
+          conversationId: convId,
+          cwd: repo,
+          toolCall: {
+            name: 'call_mcp_tool',
+            args: { ServerName: 'codex-migrated_chrome-devtools', ToolName: 'list_pages', Arguments: {} },
+          },
+          [respKey]: {
+            isError: true,
+            content: [{ type: 'text', text: 'Timed out waiting for the browser connection to be established.' }],
+          },
+        },
+        env,
+      );
+
+      // 中间发生非超时结构化错误（is_error: true）不得误判为成功并清掉待发提醒
+      runHook(
+        POST_TOOL_SCRIPT,
+        {
+          conversationId: convId,
+          cwd: repo,
+          toolCall: {
+            name: 'call_mcp_tool',
+            args: { ServerName: 'codex-migrated_chrome-devtools', ToolName: 'evaluate_script', Arguments: {} },
+          },
+          [respKey]: {
+            is_error: true,
+            output: 'No page found with id 80',
+          },
+        },
+        env,
+      );
+
+      const preMcp = runHook(
+        PRE_INVOCATION_SCRIPT,
+        { conversationId: convId, cwd: repo, lastUserInput: '继续' },
+        env,
+      );
+      assert.equal(preMcp.injectSteps?.length, 1, `${respKey} 结构化超时错误应触发提醒`);
+      assert.match(preMcp.injectSteps[0].systemMessage.systemMessage, /Chrome 远程调试超时提醒/);
+    }
+
+    // 成功响应正文里包含连接失败字样（无 isError/error/success:false）不得误触发
+    runHook(
+      POST_TOOL_SCRIPT,
+      {
+        conversationId: 'conv-chrome-ok-body',
+        cwd: repo,
+        toolCall: {
+          name: 'call_mcp_tool',
+          args: { ServerName: 'codex-migrated_chrome-devtools', ToolName: 'evaluate_script', Arguments: {} },
+        },
+        result: {
+          content: [{ type: 'text', text: 'Failed to connect to Chrome browser' }],
+        },
+      },
+      env,
+    );
+    const preOkBody = runHook(
+      PRE_INVOCATION_SCRIPT,
+      { conversationId: 'conv-chrome-ok-body', cwd: repo, lastUserInput: '继续' },
+      env,
+    );
+    assert.deepEqual(preOkBody, {});
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }
