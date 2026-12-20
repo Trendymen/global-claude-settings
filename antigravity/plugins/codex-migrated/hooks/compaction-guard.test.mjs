@@ -693,26 +693,29 @@ test('extractSessionStartMemoryIndex & evaluateCompactionGuard: 压缩后补注 
     assert.equal(fallback.sourcePath, transcriptPath);
     assert.match(fallback.content, /截断版/);
 
-    // 5. 合法索引正文含 using-superpowers 历史标题、且前序非 CHECKPOINT 行含字面 "CHECKPOINT" 时不误杀
+    // 5. 合法索引正文含 superpowers:using-superpowers 历史标题、且前序非 CHECKPOINT 行含字面 "CHECKPOINT" 时不误杀
+    const unwrappedSuperpowers = 'You have superpowers:using-superpowers enabled for this session.';
     const memoryWithSuperpowersTitle = [
       'Access Claude-Mem Rules + Tools: ~/.claude-mem/RULES-AND-TOOLS.md',
       '### Dec 18, 2026',
-      '4001 10:00a ⚖ 修复 using-superpowers 触发顺序与记忆检索边界',
+      '4001 10:00a ⚖ 修复 superpowers:using-superpowers 触发顺序与记忆检索边界',
     ].join('\n');
     writeFileSync(
       transcriptPath,
       [
         makeUserInputLine('<USER_REQUEST>\n讨论 "CHECKPOINT" 机制\n</USER_REQUEST>', 0),
         makeSessionStartLine(superpowersBody, 1),
-        makeSessionStartLine(memoryWithSuperpowersTitle, 2),
-        JSON.stringify({ step_index: 3, type: 'CHECKPOINT', status: 'DONE' }),
+        makeSessionStartLine(unwrappedSuperpowers, 2),
+        makeSessionStartLine(memoryWithSuperpowersTitle, 3),
+        JSON.stringify({ step_index: 4, type: 'CHECKPOINT', status: 'DONE' }),
       ].join('\n') + '\n',
       'utf8',
     );
     const extractedWithTitle = extractSessionStartMemoryIndex(transcriptPath);
     assert.match(extractedWithTitle.content, /4001 10:00a/);
-    assert.match(extractedWithTitle.content, /using-superpowers/);
+    assert.match(extractedWithTitle.content, /superpowers:using-superpowers/);
     assert.doesNotMatch(extractedWithTitle.content, /using-superpowers full text/);
+    assert.doesNotMatch(extractedWithTitle.content, /You have superpowers:using-superpowers/);
 
     // 6. 仅存在开场记忆索引时，导语不误称会话约束与早期重要指令
     assert.match(recovered.message, /以下为开场跨会话记忆索引/);

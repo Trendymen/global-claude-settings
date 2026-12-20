@@ -527,20 +527,26 @@ export function isCommandFailure(payload) {
   if (!isPlainObject(payload)) return false;
   if (isErrorIndicator(payload.error)) return true;
 
-  const resp = payload.tool_response ?? payload.toolResponse ?? payload.result;
-  if (isPlainObject(resp)) {
-    if (
-      hasStructuredResponseError(resp) ||
-      Boolean(nonEmptyString(resp.signal)) ||
-      (Number.isFinite(resp.exitCode) && resp.exitCode !== 0) ||
-      (Number.isFinite(resp.exit_code) && resp.exit_code !== 0)
-    ) {
+  for (const key of PAYLOAD_RESPONSE_KEYS) {
+    const resp = payload[key];
+    if (isPlainObject(resp)) {
+      if (
+        hasStructuredResponseError(resp) ||
+        Boolean(nonEmptyString(resp.signal)) ||
+        (Number.isFinite(resp.exitCode) && resp.exitCode !== 0) ||
+        (Number.isFinite(resp.exit_code) && resp.exit_code !== 0)
+      ) {
+        return true;
+      }
+    }
+
+    const respText = collectResponseText(resp);
+    if (respText && NON_ZERO_EXIT_RE.test(respText)) {
       return true;
     }
   }
 
-  const respText = collectResponseText(resp);
-  return Boolean(respText && NON_ZERO_EXIT_RE.test(respText));
+  return false;
 }
 
 // 按顶层 shell 连接符拆分管线；命中复合、重定向或替换语法时直接返回 null 触发放行
@@ -962,7 +968,11 @@ export function isReadOnlyProbeCommand(commandLine) {
 }
 
 function getObservationToolName(payload) {
-  return (nonEmptyString(payload.toolCall?.name) || nonEmptyString(payload.tool_name)).toLowerCase();
+  return (
+    nonEmptyString(payload.toolCall?.name) ||
+    nonEmptyString(payload.tool_name) ||
+    nonEmptyString(payload.toolName)
+  ).toLowerCase();
 }
 
 export function resolveReadFileResultMaxChars(env = process.env) {
@@ -1203,7 +1213,12 @@ export function shouldSkipNoiseObservation(payload, { hookEvent, env = process.e
   if (!isPlainObject(payload)) return false;
 
   // PostInvocation 通知无具体工具调用，直接跳过
-  if ('invocationNum' in payload && !payload.toolCall && !nonEmptyString(payload.tool_name)) {
+  if (
+    'invocationNum' in payload &&
+    !payload.toolCall &&
+    !nonEmptyString(payload.tool_name) &&
+    !nonEmptyString(payload.toolName)
+  ) {
     return true;
   }
 
@@ -1212,7 +1227,7 @@ export function shouldSkipNoiseObservation(payload, { hookEvent, env = process.e
 
   if (NOISE_META_TOOLS.has(lowerToolName)) return true;
 
-  const rawArgs = parseToolArgs(payload.toolCall?.args ?? payload.tool_input);
+  const rawArgs = parseToolArgs(payload.toolCall?.args ?? payload.tool_input ?? payload.toolInput);
 
   if (lowerToolName === 'call_mcp_tool') {
     const serverName = (
@@ -1441,7 +1456,7 @@ export function processRawHookInput(rawStdin, options = {}) {
   }
 
   const { payload, usedFallback } = normalizeHookPayload(parsed, options);
-  // 仅对无项目兜底会话执行定时提炼任务过滤，有项目会话保留透传
+  // 仅对无项目兜底会话执行定时提炼任务过滤，有项目会话原样转发
   if (usedFallback && shouldSkipSelfNoise(parsed, options)) {
     return { skip: true, forwardedStdin: '', usedFallback: true, skipReason: 'self_noise' };
   }

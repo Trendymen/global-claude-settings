@@ -2713,3 +2713,68 @@ test('isReadFileFailure 仅按结构化字段跨全部响应键判错，不对�
     false,
   );
 });
+
+test('camelCase toolName/toolInput 载荷在噪声过滤与 read_file 截断中保持一致，isCommandFailure 跨全部响应键判错', () => {
+  // 1. camelCase toolName + toolInput 触发噪声路径跳过
+  assert.equal(
+    shouldSkipNoiseObservation(
+      {
+        toolName: 'read_file',
+        toolInput: { Path: '/opt/repo/docs/ai/rules/coding.md' },
+      },
+      { hookEvent: 'observation', env: {} },
+    ),
+    true,
+  );
+  assert.equal(
+    shouldSkipNoiseObservation(
+      {
+        toolName: 'run_command',
+        toolInput: { CommandLine: 'git status --short' },
+        toolResponse: { exitCode: 0, output: '' },
+      },
+      { hookEvent: 'observation', env: {} },
+    ),
+    true,
+  );
+
+  // 2. camelCase toolName + toolResponse 触发 read_file 正文截断
+  const truncRes = truncateReadFilePayloadResult(
+    {
+      toolName: 'read_file',
+      toolInput: { Path: '/opt/repo/src/app.ts' },
+      toolResponse: { content: 'A'.repeat(4000) },
+    },
+    { hookEvent: 'observation', env: {} },
+  );
+  assert.equal(truncRes.truncated, true);
+  assert.ok(truncRes.payload.toolResponse.content.length <= 3000);
+  assert.match(truncRes.payload.toolResponse.content, /truncated by antigravity-hook-wrapper/);
+
+  // 3. isCommandFailure 在空 tool_response 并存时仍检查 result / toolResponse 中的失败状态
+  assert.equal(
+    isCommandFailure({
+      tool_response: '',
+      result: { exitCode: 1, output: 'failed' },
+    }),
+    true,
+  );
+  assert.equal(
+    isCommandFailure({
+      tool_response: '',
+      toolResponse: { output: 'Command exited with code 2' },
+    }),
+    true,
+  );
+  assert.equal(
+    shouldSkipNoiseObservation(
+      {
+        toolCall: { name: 'run_command', args: { CommandLine: 'git status' } },
+        tool_response: '',
+        result: { exitCode: 128, stderr: 'fatal: not a git repository' },
+      },
+      { hookEvent: 'observation', env: {} },
+    ),
+    false,
+  );
+});

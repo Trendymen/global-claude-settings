@@ -119,6 +119,7 @@ test('auditRepositoryRules 拦截禁用编辑工具名、孤儿 Hook 脚本与�
     assert.equal(report.ok, false);
     const ids = new Set(report.findings.filter((f) => f.severity === 'error').map((f) => f.ruleId));
     assert.ok(ids.has('forbidden-edit-tool-matcher'), `缺少 forbidden-edit-tool-matcher: ${[...ids]}`);
+    assert.ok(ids.has('post-tool-matcher-mismatch'), `缺少 post-tool-matcher-mismatch: ${[...ids]}`);
     assert.ok(ids.has('codex-hook-orphan'), `缺少 codex-hook-orphan: ${[...ids]}`);
     assert.ok(ids.has('skill-ref-missing'), `缺少 skill-ref-missing: ${[...ids]}`);
     assert.ok(ids.has('skill-subpath-missing'), `缺少 skill-subpath-missing: ${[...ids]}`);

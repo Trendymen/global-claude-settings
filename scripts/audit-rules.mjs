@@ -577,7 +577,7 @@ export function auditRepositoryRules({
 
       checkRequiredTokens(
         'codex-migrated-post-tool-tracker',
-        ['edit_file', 'write_file', 'invoke_subagent', 'send_message'],
+        ['edit_file', 'write_file', 'invoke_subagent', 'send_message', 'call_mcp_tool'],
         'post-tool-matcher-mismatch',
       );
       checkRequiredTokens(

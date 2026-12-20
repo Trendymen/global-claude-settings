@@ -18,7 +18,7 @@ const SESSION_MEMORY_HEADER_CHARS = 300;
 const SESSION_START_HOOK_MARKER = 'injected by a SessionStart hook:';
 const CLAUDE_MEM_INDEX_RE =
   /(?:Access\s+Claude-Mem\s+Rules\s*\+\s*Tools:|RULES-AND-TOOLS\.md|<claude-mem-context>|##\s*\[[^\]]+\]\s*recent\s+context)/i;
-const SUPERPOWERS_SESSION_RE = /^\s*<EXTREMELY_IMPORTANT>|superpowers:using-superpowers/i;
+const SUPERPOWERS_SESSION_RE = /^\s*<EXTREMELY_IMPORTANT>/i;
 const CHECKPOINT_NEEDLE = Buffer.from('"CHECKPOINT"', 'utf8');
 const USER_REQUEST_OPEN = '<USER_REQUEST>';
 const USER_REQUEST_CLOSE = '</USER_REQUEST>';
