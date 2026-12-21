@@ -33,8 +33,60 @@ const CHOICE_QUESTION_PATTERNS = [
   /(?:按|选|选择|走|用|采纳|采用|倾向|偏好|决定|看你|希望|优先|先做|先看|执行|推进|保留|改用|使用)[^。！？!\n]{0,18}(?:哪套|哪个|哪一[个种套条项步路]|哪种|哪边)/,
   /(?:哪套|哪个|哪一[个种套条项步路]|哪种|哪边)[^。！？!\n]{0,16}(?:方案|方式|选项|路线|路径|策略|模式|做法|推进|继续|实现|执行|更合适|更好|优先|为主)/,
   /(?:(?:方案|选项|方式|路径|策略|模式|路线|做法|Option|Approach)\s*[A-Fa-f1-6一二三四]|(?:^|[^A-Za-z0-9_])[A-D](?=(?:[\s，,）)/]|还是|或者))|前者|Inline(?:\s+Execution)?|内联执行|Subagent(?:-Driven)?|子代理(?:驱动|执行))[^。！？!\n]{0,18}(?:还是|或者|\/|\bor\b)[^。！？!\n]{0,18}(?:(?:方案|选项|方式|路径|策略|模式|路线|做法|Option|Approach)?\s*[A-Fa-f1-6一二三四]|[A-D](?=[？?\s，,）)])|后者|Inline(?:\s+Execution)?|内联执行|Subagent(?:-Driven)?|子代理(?:驱动|执行))/i,
-  /\bwhich\s+(?:option|approach|plan|way|mode|path|one)\b/i,
+  /\bwhich\s+(?:execution\s+)?(?:option|approach|plan|way|mode|path|one)\b/i,
 ];
+
+const EXEC_INLINE_RE = /(?:Inline(?:\s+Execution)?|内联执行|当前会话直接实现)/i;
+const EXEC_SUBAGENT_RE = /(?:Subagent(?:-Driven)?|子代理(?:驱动|执行))/i;
+const EXEC_ALT_SEP_RE = /(?:还是|或者|\/|\bor\b|\bvs\.?\b)/gi;
+const NATIVE_WORD_RE = /\bNative\b/gi;
+const NATIVE_EXEC_PREV_WORDS = new Set([
+  'or',
+  'and',
+  'vs',
+  'versus',
+  'use',
+  'using',
+  'choose',
+  'choosing',
+  'pick',
+  'picking',
+  'select',
+  'selecting',
+  'prefer',
+  'preferring',
+  'run',
+  'running',
+  'try',
+  'trying',
+  'recommend',
+  'recommended',
+  'want',
+  'between',
+  'either',
+  'neither',
+  'option',
+  'approach',
+  'mode',
+  'way',
+  'execution',
+  'method',
+]);
+const NATIVE_EXEC_NEXT_WORDS = new Set([
+  'execution',
+  'mode',
+  'approach',
+  'way',
+  'method',
+  'option',
+  'or',
+  'and',
+  'vs',
+  'versus',
+]);
+const NATIVE_EXEC_PAREN_RE =
+  /^[（(][^（()）\n]{0,24}(?:Inline|内联|会话|主线程|主代理|直接|直跑|本地|推荐|Recommended|默认|Default|执行|Execution)[^（()）\n]{0,24}[）)]/i;
+const NATIVE_EXEC_CN_NEXT_RE = /^(?:还是|或者|或|与|和|执行|模式|方式|方案|路径|路线|流程)/;
 
 const DANGLING_CONFIRM_COLON_PATTERNS = [
   /(?:请|麻烦|烦请|帮我|帮忙|先跟你|需要你|待你|还请|可以先)[^。！？!\n]{0,18}(?:确认|核对|选择|选一下|选出|挑一下|决定|拍板|定一下|明确|回答)[^。！？!\n]{0,16}[:：]$/,
@@ -52,9 +104,9 @@ const TABLE_ROW_RE = /^\s*\|/;
 const TABLE_SEP_RE = /^\s*\|[\s:|-]+$/;
 
 const NAMED_OR_EXEC_OPTION_BODY_RE =
-  /^(?:(?:方案|选项|方式|路径|策略|模式|路线|做法|Option|Approach)\s*(?:[A-Fa-f]|[1-6]|[一二三四五六])(?![A-Za-z0-9_])|(?:(?:(?:用|使用|采用|选择|走)\s{0,4})?(?:Inline(?:\s+Execution)?|内联执行|当前会话直接实现|Subagent(?:-Driven)?|子代理(?:驱动|执行)))(?=$|[\s:：—–\-（(*_]))/i;
+  /^(?:(?:方案|选项|方式|路径|策略|模式|路线|做法|Option|Approach)\s*(?:[A-Fa-f]|[1-6]|[一二三四五六])(?![A-Za-z0-9_])|(?:(?:(?:用|使用|采用|选择|走)\s{0,4}(?:`|\*\*|__){0,2})?(?:Inline(?:\s+Execution)?|内联执行|当前会话直接实现|Subagent(?:-Driven)?|子代理(?:驱动|执行)))(?=$|[\s:：—–\-（(*_`])|(?:(?:(?:用|使用|采用|选择|走)\s{0,4}(?:`|\*\*|__){0,2})?Native(?:\s*(?:Execution|Mode|执行|模式|方式))?)(?=(?:`|\*\*|__){0,2}(?:$|[ \t]*(?:[:：、—–/]|-(?=\s|$)|(?:执行|模式|方式)|[（(][^（()）\n]{0,24}(?:Inline|内联|会话|主线程|主代理|直接|直跑|本地|推荐|Recommended|默认|Default|执行|Execution)[^（()）\n]{0,24}[）)]))))/i;
 const PLAIN_OPTION_AFTER_RE =
-  /^(?:\*\*|__)?(?:\s*[（(][^（()）\n]{1,20}[）)])?(?:\*\*|__)?\s*(?:[:：、—–]|-(?=\s)|\.(?=\s|$)|$)/;
+  /^(?:`|\*\*|__){0,2}(?:\s*[（(][^（()）\n]{1,24}[）)])?(?:`|\*\*|__){0,2}\s*(?:[:：、—–]|-(?=\s|$)|\.(?=\s|$)|$)/;
 const LETTER_OPTION_BODY_RE = /^[A-D](?:\*\*|__)?\s*[.)、:：]/;
 
 const STRONG_OPTION_DETAIL_PREFIX_RE =
@@ -180,6 +232,117 @@ function normalizeOptionId(raw) {
   return CN_DIGIT_MAP[upper] ?? upper;
 }
 
+// 判断指定位置的 Native 是否指执行方式，排除常见技术词
+function isNativeExecutionAt(text, startIdx, endIdx) {
+  const beforeRaw = text.slice(0, startIdx);
+  if (/[A-Za-z0-9_]-$/.test(beforeRaw)) {
+    return false;
+  }
+
+  let before = beforeRaw;
+  while (before.length > 0) {
+    if (before.endsWith('**') || before.endsWith('__')) {
+      before = before.slice(0, -2);
+    } else if (/[ \t`"'“「【([]/.test(before[before.length - 1])) {
+      before = before.slice(0, -1);
+    } else {
+      break;
+    }
+  }
+  if (/原生$/.test(before)) {
+    return false;
+  }
+  const prevWordMatch = /([A-Za-z]+)$/.exec(before);
+  if (prevWordMatch && !NATIVE_EXEC_PREV_WORDS.has(prevWordMatch[1].toLowerCase())) {
+    return false;
+  }
+
+  const afterRaw = text.slice(endIdx);
+  if (/^-[A-Za-z0-9_]/.test(afterRaw)) {
+    return false;
+  }
+
+  let after = afterRaw;
+  while (after.length > 0) {
+    if (after.startsWith('**') || after.startsWith('__')) {
+      after = after.slice(2);
+    } else if (/[`"'”」】\]]/.test(after[0])) {
+      after = after.slice(1);
+    } else {
+      break;
+    }
+  }
+
+  const rest = after.replace(/^[ \t]+/, '');
+  if (!rest || rest[0] === '\n' || rest[0] === '\r') {
+    return true;
+  }
+  if (/^[:：,，.。;；!?！？/|—–)）]/.test(rest) || /^-(?=\s|$)/.test(rest)) {
+    return true;
+  }
+  if (NATIVE_EXEC_PAREN_RE.test(rest)) {
+    return true;
+  }
+  if (NATIVE_EXEC_CN_NEXT_RE.test(rest)) {
+    return true;
+  }
+  const nextWordMatch = /^([A-Za-z]+)/.exec(rest);
+  if (nextWordMatch) {
+    return NATIVE_EXEC_NEXT_WORDS.has(nextWordMatch[1].toLowerCase());
+  }
+  return false;
+}
+
+// 检查文本中是否包含作为执行方式使用的 Native
+function hasNativeExecutionMention(text) {
+  NATIVE_WORD_RE.lastIndex = 0;
+  let match;
+  while ((match = NATIVE_WORD_RE.exec(text)) !== null) {
+    if (isNativeExecutionAt(text, match.index, match.index + match[0].length)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// 识别问句中 Subagent 与 Inline/Native 的二选一表达
+function hasExecModeAlternativeQuestion(endingQuestion) {
+  EXEC_ALT_SEP_RE.lastIndex = 0;
+  let sepMatch;
+  while ((sepMatch = EXEC_ALT_SEP_RE.exec(endingQuestion)) !== null) {
+    const sepStart = sepMatch.index;
+    const sepEnd = sepStart + sepMatch[0].length;
+    const leftWindow = endingQuestion.slice(Math.max(0, sepStart - 24), sepStart);
+    const rightWindow = endingQuestion.slice(sepEnd, Math.min(endingQuestion.length, sepEnd + 24));
+
+    const leftHasSubagent = EXEC_SUBAGENT_RE.test(leftWindow);
+    const rightHasSubagent = EXEC_SUBAGENT_RE.test(rightWindow);
+    if (!leftHasSubagent && !rightHasSubagent) continue;
+
+    let leftHasLocal = EXEC_INLINE_RE.test(leftWindow);
+    let rightHasLocal = EXEC_INLINE_RE.test(rightWindow);
+    if (!leftHasLocal || !rightHasLocal) {
+      NATIVE_WORD_RE.lastIndex = 0;
+      let nativeMatch;
+      while ((nativeMatch = NATIVE_WORD_RE.exec(endingQuestion)) !== null) {
+        const nStart = nativeMatch.index;
+        const nEnd = nStart + nativeMatch[0].length;
+        if (!isNativeExecutionAt(endingQuestion, nStart, nEnd)) continue;
+        if (nEnd <= sepStart && sepStart - nEnd <= 24) {
+          leftHasLocal = true;
+        } else if (nStart >= sepEnd && nStart - sepEnd <= 24) {
+          rightHasLocal = true;
+        }
+      }
+    }
+
+    if ((leftHasSubagent && rightHasLocal) || (leftHasLocal && rightHasSubagent)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function hasMultipleChoiceOptions(cleaned) {
   const groups = new Map();
   NAMED_OPTION_RE.lastIndex = 0;
@@ -192,9 +355,9 @@ function hasMultipleChoiceOptions(cleaned) {
     if (groups.get(kind).size >= 2) return true;
   }
 
-  const hasInline = /(?:Inline(?:\s+Execution)?|内联执行|当前会话直接实现)/i.test(cleaned);
-  const hasSubagent = /(?:Subagent(?:-Driven)?|子代理驱动|子代理执行)/i.test(cleaned);
-  if (hasInline && hasSubagent) return true;
+  const hasLocalExec = EXEC_INLINE_RE.test(cleaned) || hasNativeExecutionMention(cleaned);
+  const hasSubagent = EXEC_SUBAGENT_RE.test(cleaned);
+  if (hasLocalExec && hasSubagent) return true;
 
   const letters = new Set();
   LETTER_LIST_RE.lastIndex = 0;
@@ -227,7 +390,10 @@ function hasChoiceEndingQuestion(cleaned) {
   const endingQuestion = beforeQuestion.slice(segStart + 1).trim();
   if (!endingQuestion) return false;
 
-  return CHOICE_QUESTION_PATTERNS.some((re) => re.test(endingQuestion));
+  return (
+    CHOICE_QUESTION_PATTERNS.some((re) => re.test(endingQuestion)) ||
+    hasExecModeAlternativeQuestion(endingQuestion)
+  );
 }
 
 // 线性剥离文本末尾空白与 */_ 强调符，避免正则回溯
@@ -269,9 +435,13 @@ function hasDanglingConfirmColon(rawContent, cleaned) {
   return DANGLING_CONFIRM_COLON_PATTERNS.some((re) => re.test(endingLine));
 }
 
-// 去掉行首空白与外层粗体标记，便于识别选项标题与选项行
+// 去掉行首空白与外层粗体或反引号，便于识别选项行
 function stripLeadingEmphasis(text) {
-  return text.trimStart().replace(/^(?:\*\*|__)/, '').trimStart();
+  let rest = text.trimStart();
+  while (rest.startsWith('**') || rest.startsWith('__') || rest.startsWith('`')) {
+    rest = rest.slice(rest.startsWith('`') ? 1 : 2).trimStart();
+  }
+  return rest;
 }
 
 function isOptionHeadingLine(line) {
@@ -306,9 +476,7 @@ function parseOptionStartLine(line) {
     NAMED_OPTION_RE.lastIndex = 0;
     const hasNamed = NAMED_OPTION_RE.test(line);
     const hasExec =
-      /(?:Inline(?:\s+Execution)?|内联执行|当前会话直接实现|Subagent(?:-Driven)?|子代理(?:驱动|执行))/i.test(
-        line,
-      );
+      EXEC_INLINE_RE.test(line) || EXEC_SUBAGENT_RE.test(line) || hasNativeExecutionMention(line);
     if (hasNamed || hasExec) {
       return { kind: 'table', indent: getIndentWidth(line) };
     }

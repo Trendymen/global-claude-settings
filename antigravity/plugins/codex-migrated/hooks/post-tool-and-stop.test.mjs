@@ -1381,6 +1381,148 @@ test('stop-guard: 复审回归覆盖前置背景进度词、跨逗号强引导�
   }
 });
 
+test('stop-guard: 识别 Subagent-driven 与 Native（Inline）执行方式选择，且不误伤 Native 技术词', () => {
+  const positives = [
+    // 1a. Subagent-driven + Native 粗体列表配中文二选一问句
+    [
+      '- **Subagent-driven**：每个 Task 派独立子代理实现并审查。',
+      '- **Native**：主代理直接实现，逐 Task 独立审查。',
+      '',
+      '你想用 Subagent-driven 还是 Native 执行？',
+    ].join('\n'),
+    // 1b. Subagent-driven + Native 粗体列表配「哪种执行方式」问句
+    [
+      '- **Subagent-driven**：每个 Task 派独立子代理实现并审查。',
+      '- **Native**：主代理直接实现，逐 Task 独立审查。',
+      '',
+      '你更倾向哪种执行方式？',
+    ].join('\n'),
+    // 1c. 反向语序 + 反引号 Native（Inline）问句
+    [
+      '- `Subagent-driven`：按 Task 派独立子代理实现。',
+      '- `Native`（Inline）：主代理直接实现。',
+      '',
+      '你想用 `Native`（Inline）还是 `Subagent-driven`？',
+    ].join('\n'),
+    // 2. 上游 writing-plans 原文模板（Subagent-driven + Native + which approach should we use?）
+    [
+      'Plan complete and saved to `docs/superpowers/plans/2026-feature.md`. Please review the plan. Which execution approach would you prefer?',
+      '',
+      '- **Subagent-driven** - A fresh subagent implements each task and a fresh reviewer checks it before the next one starts, then a whole-branch review at the end.',
+      '- **Native** - I implement every task myself in this session, the way this harness runs work, then one fresh reviewer checks the whole branch.',
+      '',
+      'For this plan I recommend Subagent-driven, because the tasks are independent. Does the plan capture what you want, and which approach should we use?',
+    ].join('\n'),
+    // 3a. 横向表格列出 Subagent-driven 与 Native + 无问号确认执行方式
+    [
+      '| 维度 | Subagent-driven | Native |',
+      '| --- | --- | --- |',
+      '| 实现方式 | 每 Task 派独立子代理 | 主代理直接实现 |',
+      '',
+      '请先确认执行方式。',
+    ].join('\n'),
+    // 3b. 纵向表格列出 Subagent-driven 与 Native（Inline） + 无问号确认执行方式
+    [
+      '| 执行方式 | 说明 |',
+      '| --- | --- |',
+      '| **Subagent-driven** | 每 Task 派独立子代理 |',
+      '| `Native`（Inline） | 主代理直接实现 |',
+      '',
+      '请先确认执行方式。',
+    ].join('\n'),
+    // 4a. 粗体 Native（Inline）配无问号强引导
+    [
+      '- **Subagent-driven**：按 Task 派独立子代理实现并审查。',
+      '- **Native（Inline）**：由主代理直接实现，逐 Task 独立审查。',
+      '',
+      '请确认本次执行方式。',
+    ].join('\n'),
+    // 4b. 反引号 `Native`（Inline）配无问号强引导
+    [
+      '- `Subagent-driven`：按 Task 派独立子代理实现并审查。',
+      '- `Native`（Inline）：由主代理直接实现，逐 Task 独立审查。',
+      '',
+      '请确认本次执行方式。',
+    ].join('\n'),
+    // 4c. Native (Inline Execution) 与纯连字符列表写法
+    [
+      '- Subagent-driven - Fresh subagent per task.',
+      '- Native (Inline Execution) - Implement in current session.',
+      '',
+      '请确认本次执行方式。',
+    ].join('\n'),
+    // 4d. 顶格反引号 plain 选项写法
+    [
+      '`Subagent-driven`：按 Task 派独立子代理实现并审查。',
+      '`Native`（Inline）：由主代理直接实现，逐 Task 独立审查。',
+      '',
+      '请确认本次执行方式。',
+    ].join('\n'),
+    // 4e. 纯粗体 - **Native** - ... 列表写法配无问号强引导
+    [
+      '- **Subagent-driven** - A fresh subagent implements each task.',
+      '- **Native** - I implement every task myself in this session.',
+      '',
+      '请确认本次执行方式。',
+    ].join('\n'),
+  ];
+
+  for (const sample of positives) {
+    assert.equal(detectMissedAskQuestion(sample), true, `应命中 Native 执行方式选择：\n${sample}`);
+  }
+
+  const negatives = [
+    // 1. 技术陈述中同时出现 Subagent-driven 与 React Native / native API / native build / native code / Native UI
+    [
+      '本次 Subagent-driven 调研同步了移动端兼容性现状：',
+      '- React Native：现有业务仍在使用 0.72 版本。',
+      '- Native API：底层桥接接口需要补充判空。',
+      '- native build：原生包编译耗时偏长，已开启增量缓存。',
+      '- native code：调试符号表已归档。',
+      '- Native UI：列表组件渲染正常。',
+      '- The renderer is written in native, not WebGL.',
+      '',
+      '请确认本次执行方式。',
+    ].join('\n'),
+    // 2. 表格中出现 React Native / Native API / native build / Native UI 不得误判为执行方式选项
+    [
+      'Subagent-driven 架构梳理结果如下：',
+      '',
+      '| 模块 | 现状 |',
+      '| --- | --- |',
+      '| React Native | 现有移动端框架 |',
+      '| Native API | 需要桥接层封装 |',
+      '| native build | 原生构建耗时较长 |',
+      '| Native UI | 原生控件库 |',
+      '',
+      '请确认本次执行方式。',
+    ].join('\n'),
+    // 3. 末尾问句中出现 native API / native build 与 Subagent-driven 共现不误判
+    '排查发现 Subagent-driven 流水线里 native build 报错，你打算先看 native API 还是 native build？',
+    // 4. 技术框架二选一（无多选项结构）且 React Native 不得当成 Native 执行方式
+    '移动端跨端框架调研：目前有 React Native 和 Flutter，你想用 React Native 还是 Subagent-driven？',
+    // 5. 列表行首 `- Native API ...` 与 `- **Native API**：...` 不得截断已决结案识别
+    [
+      '### 第 1 个拍板点：同步轨道划分',
+      '',
+      '- **方案 A**：保留原路径。',
+      '- **方案 B**：迁移到新路径。',
+      '- Native API 封装与本次改动无关，最终选定方案 A 并已落地实现。',
+    ].join('\n'),
+    // 6. 上游 writing-plans 模板后已结案时放行
+    [
+      '- **Subagent-driven** - Fresh subagent per task.',
+      '- **Native** - Implement in current session.',
+      '',
+      '最终选定 Native，已落地实现。',
+    ].join('\n'),
+  ];
+
+  for (const sample of negatives) {
+    assert.equal(detectMissedAskQuestion(sample), false, `不应误伤 Native 技术文本：\n${sample}`);
+  }
+});
+
 test('post-tool + pre-invocation: chrome-devtools 连接超时触发一次性计算机使用授权提醒，成功或非超时不误报', () => {
   const tmp = mkdtempSync(path.join(tmpdir(), 'hook-chrome-timeout-'));
   try {
