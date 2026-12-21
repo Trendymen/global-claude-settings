@@ -9,7 +9,7 @@ trigger: always_on
 - 同一任务只使用一套实施流程；默认由 Superpowers 管理设计批准、Spec、Plan、执行和恢复材料。用户明确选择其他完整流程时说明本次归属，不并行启动两套流程。
 - 架构评估、职责和接口设计按需使用 `codebase-design`（`{{HOME}}/.agents/skills/codebase-design/SKILL.md`）；用户点名 `improve-codebase-architecture` 时执行完整扫描，先给有证据的重构候选，再按现有设计批准流程进入修改。
 - Matt 扫描中的未知代码事实按角色路由使用 `explorer`；独立候选方案设计使用 `architect`。角色选择不取决于插件名称或任务标题里是否出现“架构”。
-- 只读架构调查和候选报告不自动归入 Superpowers 的 `Architectural` 实施流程；缺少 `CONTEXT.md`、`CONTEXT-MAP.md` 或 ADR 也不是升级依据。需要实际重组职责或改变消费者接口时，再按 `brainstorming` 判断范围并进入对应设计与实施流程。
+- 只读架构调查和候选报告不自动进入 Spec/Plan 实施流程；缺少 `CONTEXT.md`、`CONTEXT-MAP.md` 或 ADR 也不是升级依据。需要实际重组职责或改变消费者接口时，再交由 `brainstorming` 判断规模并进入对应设计与实施流程。
 - `grill-with-docs`、`grilling`、`domain-modeling` 和 `setup-matt-pocock-skills` 由用户明确选择，或作为已选 Matt 入口的必要依赖读取；普通问答不自动进入深入访谈、领域文档写入或项目初始化。
 - 编写或调整 AGENTS.md、skill 和其他 Agent 指令时使用 `writing-for-agents` 检查信息组织与触发边界，使用 `shuorenhua` 做 minimal 文风自查；不改第三方插件缓存来实现个人偏好。
 - 复用已确认的需求、边界和取舍，只补问缺失信息；已有设计批准覆盖的范围不重复完整访谈。调查候选、认可分析结论与批准实施分别记录，不互相替代。
@@ -23,15 +23,10 @@ trigger: always_on
 - 在该偏好生效时，可以继续使用 `executing-plans` 的其余审阅、执行、验证步骤，但默认直接在当前工作区完成实现，不主动创建或切换到 worktree。
 - 只有当用户随后再次明确要求使用 worktree，或当前任务确实只能在隔离工作区安全完成时，才允许重新进入 worktree 流程；如属后者，需先向用户说明原因。
 
-## Superpowers 触发与 Brainstorming 分类
+## Superpowers 触发边界
 
 - 每个新对话或用户启动独立新任务时，先按上述分工做 skill 匹配；进入 Superpowers 流程时再使用 `using-superpowers`，仅调用适用技能。
-- `brainstorming` 仅用于创建功能/组件、增加能力或改变行为；普通问答、状态汇报、只读调查不进入它，技术故障先走 `systematic-debugging`。
-- 调用 `brainstorming` 后，在第一个澄清问题前声明分类：
-  - **Spike**：只产出可行性结论的探针；
-  - **Bounded**：既有流程内的小范围改动，经短设计批准后直接实现、不写 Spec/Plan；
-  - **Architectural**：新系统、重组关系或影响消费者接口的改动，经设计与 Spec 批准后才进入 `writing-plans`。
-- 复杂度一旦超过当前路径的边界，只能升级到更重路径；每个路径都保留对应的用户批准门。
+- `brainstorming` 仅用于创建功能/组件、增加能力或改变行为；普通问答、状态汇报、只读调查不进入它，技术故障先走 `systematic-debugging`。具体工作规模与设计文档形态遵循当前上游 `brainstorming` 流程。
 
 ## Superpowers Spec / Plan 审查门禁
 
@@ -39,10 +34,10 @@ trigger: always_on
 - 写入或修订 `docs/superpowers/plans/*.md` 后，必须立即派 `reviewer` 执行 `REVIEW_MODE: PLAN_DOCUMENT`；Plan 未获 `Approved` 禁止进入 `subagent-driven-development`、`executing-plans` 或实现阶段。
 - 文档审查的 Critical / Important finding 必须修复；修订后优先通过 `send_message` 复用原 `reviewer` 的 `conversationId` 执行 `REVIEW_PHASE: RE_REVIEW`，`reviewer` 在完成所选 mode 后一次性输出正式报告。用户审阅不能替代独立 reviewer。
 
-## Architectural 任务的 SDD 恢复材料
+## 正式 Plan 实施的 SDD 恢复材料
 
-- 所有经 `brainstorming` 判定为 **Architectural** 的任务，在 Spec 和 Plan 获批并进入实施后，无论用户选择 `Inline Execution` 还是 `subagent-driven-development`，都必须按 SDD 的恢复机制维护当前 Plan 专属的本地 workspace；Inline 只决定由主代理直接实现，不得作为省略 ledger、过程材料或逐 Task 独立审查的理由，也不得因为创建 SDD workspace 自动改成子代理执行。
-- 第一次实施动作前，优先运行当前 `subagent-driven-development` skill 提供的 `scripts/sdd-workspace <PLAN_FILE>` 获取 workspace，禁止手写猜测目录；workspace 必须与 Plan 一一对应，其他 Plan 的目录和旧的 `.superpowers/sdd/progress.md` 不得复用。若接手的是已经开始但缺少 workspace 的 Architectural 任务，必须在下一次代码动作前补建，并只根据 Git、当前 Review 和真实验证证据回填；无法核实的内容明确标为未知，禁止伪造完成记录。
+- 所有带正式 Spec 和 Plan 的任务，在 Spec 和 Plan 获批并进入实施后，无论用户选择 `Inline Execution` 还是 `subagent-driven-development`，都必须按 SDD 的恢复机制维护当前 Plan 专属的本地 workspace；Inline 只决定由主代理直接实现，不得作为省略 ledger、过程材料或逐 Task 独立审查的理由，也不得因为创建 SDD workspace 自动改成子代理执行。
+- 第一次实施动作前，优先运行当前 `subagent-driven-development` skill 提供的 `scripts/sdd-workspace <PLAN_FILE>` 获取 workspace，禁止手写猜测目录；workspace 必须与 Plan 一一对应，其他 Plan 的目录和旧的 `.superpowers/sdd/progress.md` 不得复用。若接手的是已经开始但缺少 workspace 的 Plan 实施任务，必须在下一次代码动作前补建，并只根据 Git、当前 Review 和真实验证证据回填；无法核实的内容明确标为未知，禁止伪造完成记录。
 - workspace 至少维护以下本地过程材料：
   - `progress.md`：首行严格写为 `# SDD ledger — plan: <plan file path>`；持续记录每个 Task 的 `pending / in progress / fix round / complete`、提交 SHA、Review scope 与 patch hash、验证命令和结果、未关闭 finding、residual risk、暂停原因及恢复入口。只有提交与门禁证据真实存在时才能写 `complete`。
   - 每个 Task 的有界 brief：只包含该 Task 的需求、约束、文件范围、依赖和验收，不复制整段主会话或无关 Plan 内容。

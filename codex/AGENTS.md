@@ -116,7 +116,7 @@
 
 - **L0**：仅一文件、机械、低风险且不涉及公共 API、共享数据、网络、异步、安全、构建或资源路径的变更，可由主线程完成结构化审查，并记录需求核对、变更路径、验证证据与 residual risk。
 - **L1**：不满足 L0，但无正式 Spec/Plan 且需求简洁明确、改动不超过 5 个文件且不超过 150 行（或跨多文件的同质机械修复，如批量补参数、统一样式/音效），且不改对外公共 API/契约、共享数据结构、网络协议、持久化、核心构建/发布主链或安全边界的任务（常规 UI 异步、单点工具脚本兼容修复等不改契约的小改动可留在 L1），派 1 个 `reviewer` 执行 `COMBINED_REVIEW`。
-- **L2/L3**：带正式 Spec/Plan 的 Architectural Task、整分支终审，以及超出 L1 规模或触碰上述高危契约边界的其余实现 Task，分别派 `SPEC_COMPLIANCE` 与 `CODE_QUALITY` 两个独立 `reviewer`，任一 Critical/Important finding 均阻塞后续。
+- **L2/L3**：带正式 Spec/Plan 的实现 Task、整分支终审，以及超出 L1 规模或触碰上述高危契约边界的其余实现 Task，分别派 `SPEC_COMPLIANCE` 与 `CODE_QUALITY` 两个独立 `reviewer`，任一 Critical/Important finding 均阻塞后续。
 - **适用范围与硬禁令**：`Inline Execution` 与 `SDD` 均执行上述逐 Task 审查门禁与整分支终审（覆盖 `executing-plans` 的 `no reviewer per task`、`writing-plans` 的 `Native` 选项描述及插件默认返修上限）；SDD 及其他流程的 scoped re-review 必须使用 `reviewer` 角色（继承主线程模型与 effort，优先复用原 reviewer thread，不派通用代理）；审查包严禁传入主会话历史、无关 Task、完整 Plan 或预判 verdict。
 - **复审细则**：`RE_REVIEW` 材料清单、`COMBINED_REVIEW -> CODE_QUALITY` 升级、SDD 复审 header 与 Findings 格式、5 轮上限、整分支终审循环及 `Declined to judge` 裁定，统一遵循 `$requesting-code-review`（`{{HOME}}/.agents/skills/requesting-code-review/SKILL.md`）与 reviewer contract。
 
@@ -157,7 +157,7 @@
 - 同一任务只使用一套实施流程；默认由 Superpowers 管理设计批准、Spec、Plan、执行和恢复材料。用户明确选择其他完整流程时说明本次归属，不并行启动两套流程。
 - 架构评估、职责和接口设计按需使用 `codebase-design`。用户明确要求完整架构扫描时，先给有证据的重构候选，再按现有设计批准流程进入修改。
 - Matt 的未知代码事实和独立方案分别按上述角色路由使用 `explorer`、`architect`，不因名称或标题选择角色。
-- 只读架构调查和候选报告不自动归入 Superpowers 的 `Architectural` 实施流程；缺少 `CONTEXT.md`、`CONTEXT-MAP.md` 或 ADR 也不是升级依据。需要实际重组职责或改变消费者接口时，再按 `brainstorming` 判断范围并进入对应设计与实施流程。
+- 只读架构调查和候选报告不自动进入 Spec/Plan 实施流程；缺少 `CONTEXT.md`、`CONTEXT-MAP.md` 或 ADR 也不是升级依据。需要实际重组职责或改变消费者接口时，再交由 `brainstorming` 判断规模并进入对应设计与实施流程。
 - 仅用户明确选择或已选流程确实依赖时使用 `grilling`、`domain-modeling` 等已安装技能。普通问答不自动进入深入访谈、领域文档写入或项目初始化。
 - 编写或调整 AGENTS.md、skill 和其他 Agent 指令时使用 `writing-for-agents` 检查信息组织与触发边界，使用 `shuorenhua` 做 minimal 文风自查；不改第三方插件缓存来实现个人偏好。
 - 复用已确认的需求、边界和取舍，只补问缺失信息；已有设计批准覆盖的范围不重复完整访谈。调查候选、认可分析结论与批准实施分别记录，不互相替代。
@@ -170,12 +170,10 @@
 
 - 用户明确要求不使用 worktree 时，覆盖 Superpowers 的隔离工作区要求，在当前工作区执行其余审阅、实现和验证步骤。仅用户随后明确要求或任务确实只能隔离才能安全完成时重新进入 worktree 流程；后者先说明原因。
 
-### Superpowers 触发与 Brainstorming 分类
+### Superpowers 触发边界
 
 - 每个新对话或用户启动独立新任务时，先按上述分工做 skill 匹配；进入 Superpowers 流程时再使用 `using-superpowers`，仅调用适用技能。
-- `brainstorming` 仅用于创建功能/组件、增加能力或改变行为；普通问答、状态汇报、只读调查不进入它，技术故障先走 `systematic-debugging`。
-- 调用 `brainstorming` 后，在第一个澄清问题前声明分类：Spike 是只产出可行性结论的探针；Bounded 是既有流程内的小范围改动，经短设计批准后直接实现、不写 Spec/Plan；Architectural 是新系统、重组关系或影响消费者接口的改动，经设计与 Spec 批准后才进入 `writing-plans`。
-- 复杂度一旦超过当前路径的边界，只能升级到更重路径；每个路径都保留对应的用户批准门。
+- `brainstorming` 仅用于创建功能/组件、增加能力或改变行为；普通问答、状态汇报、只读调查不进入它，技术故障先走 `systematic-debugging`。具体工作规模与设计文档形态遵循当前上游 `brainstorming` 流程。
 
 ### Superpowers Spec / Plan 审查门禁
 
@@ -184,10 +182,10 @@
 - 文档报告首行用 `## Verdict: Approved` 或 `## Verdict: Issues Found`，末行用对应的 `## 审查结果: Approved` 或 `## 审查结果: Issues Found`。每份文档在正文占一行 `REVIEW_DOCUMENT: {"mode":"SPEC_DOCUMENT","scope":"...","path":"...","revision":"...","sha256":"..."}`。填写实际模式、范围、绝对路径和本次版本标记，reviewer 独立计算所审文件原始字节的小写 SHA256。没有版本标记时不能声称 Hook 已确认。
 - `superpowers-document-review-reminder` 登记并提醒；`subagent-review-tracker` 在 `SubagentStart` 仅登记，在 `SubagentStop` 核对结果，不把启动当批准。`stop-guard` 的 Stop 仅提醒文档与 TS 检查，不拦截问号或冒号；Hook 不会派发 reviewer。日志缺失不能单独否定触发，应结合 hook stderr 与运行时诊断。
 
-### Architectural 任务的 SDD 恢复材料
+### 正式 Plan 实施的 SDD 恢复材料
 
-- **Architectural** 的 Spec 和 Plan 获批进入实施后，Inline 和 SDD 都要维护当前 Plan 专属的本地 workspace；创建 workspace 不改变用户选择的执行方式。
-- 首次实施前运行当前 `subagent-driven-development` skill 的 `scripts/sdd-workspace <PLAN_FILE>` 获取 workspace，不猜路径或复用其他 Plan、旧 `.superpowers/sdd/progress.md`。接手缺 workspace 的已开始任务时，在下一次代码动作前补建，仅凭 Git、当前 Review 和真实验证证据回填，无法核实的标为未知。
+- 正式 Spec 和 Plan 获批进入实施后，Inline 和 SDD 都要维护当前 Plan 专属的本地 workspace；创建 workspace 不改变用户选择的执行方式。
+- 首次实施前运行当前 `subagent-driven-development` skill 的 `scripts/sdd-workspace <PLAN_FILE>` 获取 workspace，不猜路径或复用其他 Plan、旧 `.superpowers/sdd/progress.md`。接手缺 workspace 的已开始 Plan 实施任务时，在下一次代码动作前补建，仅凭 Git、当前 Review 和真实验证证据回填，无法核实的标为未知。
 - workspace 至少维护以下本地过程材料：
   - `progress.md`：首行严格写为 `# SDD ledger — plan: <plan file path>`；持续记录每个 Task 的 `pending / in progress / fix round / complete`、提交 SHA、Review scope 与 patch hash、验证命令和结果、未关闭 finding、residual risk、暂停原因及恢复入口。只有提交与门禁证据真实存在时才能写 `complete`。
   - 每个 Task 的有界 brief：只包含该 Task 的需求、约束、文件范围、依赖和验收，不复制整段主会话或无关 Plan 内容。
