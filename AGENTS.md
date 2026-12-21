@@ -62,6 +62,14 @@
 3. **永久不同步项直接跳过**：确认某笔源端提交属于永久单端差异时，直接随水位线推进跳过，不写入 `deferred`。
 4. **不下发边界**：`parity-sync.json` 与 `scripts/parity-sync.mjs` 不纳入 `install.mjs` 下发，也不把同步流程说明写入 `antigravity/plugins/codex-migrated/rules/codex-core.md` 或 `codex/AGENTS.md`。
 
+## Codex Hook 开发与维护约定
+
+- Codex hook 与 Claude hook 的生命周期名称相近，但 payload 和输出字段不同；Claude hook 脚本不能直接复制使用。
+- Codex hooks 默认可用；若配置中显式声明，使用 `[features].hooks = true`，不使用已废弃的 `codex_hooks`。
+- 优先把 hook 放在 `~/.codex/config.toml` 的 inline `[hooks]` 表或 `~/.codex/hooks.json`，同一层不混用；界面警告用 `systemMessage`，给模型的提示用该事件支持的 `hookSpecificOutput.additionalContext`；按实际工具名匹配（Shell 用 `Bash`，补丁用 `apply_patch`），不在 `PreToolUse` 返回 `continue`、`stopReason`、`suppressOutput` 等不支持字段。
+- 文档审查联动 Hook 约定：`superpowers-document-review-reminder` 仅登记并提醒；`subagent-review-tracker` 在 `SubagentStart` 登记、在 `SubagentStop` 核对 `REVIEW_DOCUMENT`（SHA256 由 `reviewer` 独立计算）；`stop-guard` 的 Stop 仅提醒文档与 TS 检查，不拦截问号或冒号，也不自动派发 `reviewer`；排查触发以 hook stderr 与运行时诊断为准。
+- 新增或修改 hook 后，下一次 Codex 启动可能要求 review/trust，属于正常安全流程，不绕过（除非用户明确要求一次性 `--dangerously-bypass-hook-trust` 验证）。
+
 ## 同步后的必做验证
 
 1. **格式解析检查**：确认改动过的 TOML（`codex/config.toml`）与全部 JSON 模板解析无误。

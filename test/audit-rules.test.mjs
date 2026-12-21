@@ -148,7 +148,8 @@ test('auditRepositoryRules 拦截白名单漂移、敏感键入库、双端角�
     // 0b. 给 GEMINI.md 追加内容推动 Antigravity 常驻合计超线，只报 rule-size-warning + always-on-size-warning
     const geminiRepo = makeRepoFixture();
     try {
-      fs.appendFileSync(path.join(geminiRepo, 'antigravity', 'GEMINI.md'), '\n- extra'.repeat(60));
+      const alwaysOnWarnLines = DEFAULT_RULE_SIZE_WARNINGS.antigravityAlwaysOnTotal.warnLines;
+      fs.appendFileSync(path.join(geminiRepo, 'antigravity', 'GEMINI.md'), '\n- extra'.repeat(alwaysOnWarnLines + 1));
       const geminiReport = auditRepositoryRules({ repoRoot: geminiRepo });
       assert.equal(geminiReport.ok, true);
       assert.equal(geminiReport.summary.error, 0);
@@ -166,7 +167,10 @@ test('auditRepositoryRules 拦截白名单漂移、敏感键入库、双端角�
     const coreBytesRepo = makeRepoFixture();
     try {
       const corePath = path.join(coreBytesRepo, 'antigravity', 'plugins', 'codex-migrated', 'rules', 'codex-core.md');
-      fs.appendFileSync(corePath, `\n<!-- ${'x'.repeat(2600)} -->\n`);
+      const coreWarnBytes =
+        DEFAULT_RULE_SIZE_WARNINGS.files['antigravity/plugins/codex-migrated/rules/codex-core.md'].warnBytes;
+      const corePadBytes = Math.max(64, coreWarnBytes - fs.statSync(corePath).size + 64);
+      fs.appendFileSync(corePath, `\n<!-- ${'x'.repeat(corePadBytes)} -->\n`);
       const coreReport = auditRepositoryRules({ repoRoot: coreBytesRepo });
       assert.equal(coreReport.ok, true);
       assert.equal(coreReport.summary.error, 0);
