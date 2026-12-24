@@ -25,11 +25,11 @@
       "ignorePaths": [],
       "directions": {
         "antigravityToCodex": {
-          "watermarkCommit": "d8eda4a4c26a0ef25d897bf1dc18d28eb85468ba",
+          "watermarkCommit": "3498203a0e22d67003bc86d5f241a96244a59e19",
           "deferred": []
         },
         "codexToAntigravity": {
-          "watermarkCommit": "d8eda4a4c26a0ef25d897bf1dc18d28eb85468ba",
+          "watermarkCommit": "3498203a0e22d67003bc86d5f241a96244a59e19",
           "deferred": []
         }
       }
@@ -62,7 +62,7 @@
           "deferred": []
         },
         "codexToAntigravity": {
-          "watermarkCommit": "d8eda4a4c26a0ef25d897bf1dc18d28eb85468ba",
+          "watermarkCommit": "3498203a0e22d67003bc86d5f241a96244a59e19",
           "deferred": []
         }
       }
