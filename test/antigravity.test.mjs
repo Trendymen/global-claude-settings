@@ -506,6 +506,7 @@ test('老机保留配置升级：保护本机态、清理遗留 12 条软链、�
           plugins: {
             gdrive: { enabled: true, installedFrom: 'marketplace' },
             superpowers: { enabled: true, installedFrom: 'marketplace-v2' },
+            'gemini-api': { enabled: true, installedFrom: 'marketplace-gemini' },
             'engram-memory': { enabled: false },
             'codex-migrated': { enabled: false },
           },
@@ -515,6 +516,7 @@ test('老机保留配置升级：保护本机态、清理遗留 12 条软链、�
           userSettings: {
             remoteControlEnabled: true,
             remoteControlHostname: 'local-workstation-01',
+            browserJsExecutionPolicy: 'BROWSER_JS_EXECUTION_POLICY_ASK',
             themeMode: 'THEME_MODE_DARK',
           },
         },
@@ -601,10 +603,13 @@ test('老机保留配置升级：保护本机态、清理遗留 12 条软链、�
     const mergedConfig = JSON.parse(fs.readFileSync(path.join(agConfigDir, 'config.json'), 'utf8'));
     assert.equal(mergedConfig.plugins.gdrive.installedFrom, 'marketplace');
     assert.equal(mergedConfig.plugins.superpowers.installedFrom, 'marketplace-v2');
+    assert.equal(mergedConfig.plugins['gemini-api'].installedFrom, 'marketplace-gemini');
+    assert.equal(mergedConfig.plugins['gemini-api'].enabled, true);
     assert.equal(mergedConfig.plugins['engram-memory'].enabled, false);
     assert.equal(mergedConfig.sidecars['claude-mem-personal-distill'].projectId, 'local-proj-123');
     assert.equal(mergedConfig.userSettings.remoteControlHostname, 'local-workstation-01');
     assert.equal(mergedConfig.plugins['codex-migrated'].enabled, true);
+    assert.equal(mergedConfig.userSettings.browserJsExecutionPolicy, 'BROWSER_JS_EXECUTION_POLICY_TURBO');
     assert.equal(mergedConfig.userSettings.themeMode, 'THEME_MODE_INHERIT');
 
     const mergedMcp = JSON.parse(fs.readFileSync(path.join(agConfigDir, 'mcp_config.json'), 'utf8'));
@@ -821,6 +826,8 @@ test('pull 侧 5 份 JSON 损坏拦截（退出码 3 零写入）、缺键跳过
       fs.writeFileSync(path.join(agConfigDir, 'mcp_config.json'), JSON.stringify({ mcpServers: { peekaboo: {} } }));
 
       const configTplObj = JSON.parse(origConfigTpl);
+      configTplObj.plugins['gemini-api'] = { enabled: true, installedFrom: 'marketplace-gemini' };
+      configTplObj.userSettings.browserJsExecutionPolicy = 'BROWSER_JS_EXECUTION_POLICY_ASK';
       configTplObj.userSettings.themeMode = 'THEME_MODE_DARK';
       configTplObj.userSettings.unclassifiedNewKey = 'secret-or-local';
       fs.writeFileSync(path.join(agConfigDir, 'config.json'), JSON.stringify(configTplObj, null, 2));
@@ -858,8 +865,10 @@ test('pull 侧 5 份 JSON 损坏拦截（退出码 3 零写入）、缺键跳过
       assert.equal(fs.readFileSync(path.join(fakeRepo, 'antigravity', 'claude-mem', 'settings.template.json'), 'utf8'), origSettingsTpl);
 
       const output = io.lines.join('\n');
+      assert.match(output, /受管键差异=\[[^\]]*userSettings\.browserJsExecutionPolicy[^\]]*\]/);
       assert.match(output, /userSettings\.themeMode/);
       assert.match(output, /userSettings\.unclassifiedNewKey/);
+      assert.equal(output.includes('plugins.gemini-api'), false);
       assert.match(output, /CLAUDE_MEM_MODE/);
       assert.equal(output.includes('CLAUDE_MEM_PROJECT_ENVIRONMENTS'), false);
       assert.equal(output.includes('projSecretName'), false);
@@ -879,6 +888,12 @@ test('pull 侧 5 份 JSON 损坏拦截（退出码 3 零写入）、缺键跳过
         fs,
         now: FIXED_NOW,
       });
+      const configStatus = statusReport.items.find((i) => i.id === 'antigravity:config.json');
+      assert.equal(configStatus.state, 'diff');
+      assert.deepEqual(configStatus.changedKeys.sort(), [
+        'userSettings.browserJsExecutionPolicy',
+        'userSettings.themeMode',
+      ]);
       const settingsStatus = statusReport.items.find((i) => i.id === 'antigravity:claude-mem/settings.json');
       assert.equal(settingsStatus.state, 'diff');
       assert.deepEqual(settingsStatus.changedKeys.sort(), ['CLAUDE_MEM_MODE', 'CLAUDE_MEM_PROJECT_ENVIRONMENTS']);

@@ -560,11 +560,11 @@ test('runExternalSkillsCli: --dry-run 零子进程输出 5 组计划返回 0；�
 });
 
 test('Target Adapter 模板白名单与声明精确对齐且不含敏感/设备 UUID 键', () => {
-  // 1. config.template.json ↔ MANAGED_ANTIGRAVITY_CONFIG_PATHS (15 项)
+  // 1. config.template.json ↔ MANAGED_ANTIGRAVITY_CONFIG_PATHS (16 项)
   const configTemplate = loadJson('antigravity/config.template.json');
   const templatePaths = collectLeafPaths(configTemplate);
   const declaredPaths = MANAGED_ANTIGRAVITY_CONFIG_PATHS.map((segments) => segments.join('.')).sort();
-  assert.equal(MANAGED_ANTIGRAVITY_CONFIG_PATHS.length, 15);
+  assert.equal(MANAGED_ANTIGRAVITY_CONFIG_PATHS.length, 16);
   assert.deepEqual(templatePaths, declaredPaths);
 
   // 2. settings.template.json ↔ CLAUDE_MEM_MANAGED_KEYS (36 项)，零敏感/UUID/项目映射键

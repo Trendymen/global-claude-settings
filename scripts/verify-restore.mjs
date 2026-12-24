@@ -655,9 +655,9 @@ function verifyAntigravity(cfg) {
   assert.equal(fs.existsSync(hookWrapperScript), true, `缺少 ${hookWrapperScript}`);
   assert.equal(fs.existsSync(generalWorkspaceAnchor), true, `缺少 ${generalWorkspaceAnchor}`);
 
-  // 4. 校验 config.json 全部 15 个白名单受管叶路径
+  // 4. 校验 config.json 全部 16 个白名单受管叶路径
   const configLeaves = collectLeafEntries(configTemplate);
-  assert.equal(configLeaves.length, 15, 'config.template.json 受管叶路径应为 15 项');
+  assert.equal(configLeaves.length, 16, 'config.template.json 受管叶路径应为 16 项');
   for (const [segments, expectedVal] of configLeaves) {
     const actual = getNestedValue(liveConfig, segments);
     assert.equal(actual.found, true, `config.json 缺少受管键 ${segments.join('.')}`);

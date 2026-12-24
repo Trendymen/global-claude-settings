@@ -763,7 +763,7 @@ function printPostRestoreGuidance({ intent, fileState, fs, io }) {
   if (intent.target === 'codex') return;
 
   // 2. Antigravity 市场插件与 claude-mem 前置依赖提示
-  log(io, 'Antigravity 市场插件（superpowers、gdrive）不随仓库复制，请在新机通过 Antigravity 插件市场安装。');
+  log(io, 'Antigravity 市场插件（superpowers、gdrive、gemini-api）不随仓库复制，请在新机通过 Antigravity 插件市场安装。');
 
   const prereqs = intent.dryRun ? fileState.prerequisites : inspectPrerequisites(fs, intent);
   if (!prereqs) return;

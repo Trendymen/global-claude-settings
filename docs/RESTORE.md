@@ -41,7 +41,7 @@ node scripts/install-external-skills.mjs [--only <a,b>] [--force] [--dry-run]
 
 以下 6 个文件在已有本机配置时不整份覆写，而是按受管边界做受控合并（5 份 Antigravity / `claude-mem` JSON + 1 份 Codex TOML）；若受管项与模板已一致则 `skip (unchanged)`，不产生冗余备份；若本机文件损坏或存在结构冲突，直接以退出码 `3` 中止且零写入：
 
-1. `~/.gemini/config/config.json`：仅覆盖 15 个白名单叶路径（`plugins.codex-migrated.enabled`、`plugins.swarm.enabled` 与 13 个 `userSettings.*`）。完整保留 `plugins.gdrive`、`plugins.superpowers`、`plugins.engram-memory`、`sidecars`（含 `projectId` 与 `resolvedPermissions`）、`remoteControlEnabled`、`remoteControlHostname` 及其他未知键。
+1. `~/.gemini/config/config.json`：仅覆盖 16 个白名单叶路径（`plugins.codex-migrated.enabled`、`plugins.swarm.enabled` 与 14 个 `userSettings.*`）。完整保留 `plugins.gdrive`、`plugins.superpowers`、`plugins.gemini-api`、`plugins.engram-memory`、`sidecars`（含 `projectId` 与 `resolvedPermissions`）、`remoteControlEnabled`、`remoteControlHostname` 及其他未知键。
 2. `~/.claude-mem/settings.json`：仅覆盖 36 个纯行为键，并对 `CLAUDE_MEM_PROJECT_ENVIRONMENTS` 按项幂等确保内置 `general` 条目（`patterns: ["~/.claude-mem/workspaces/general/**"]`，`inherit: ["personal"]`）存在且序列化为 JSON 字符串。完整保留 `CLAUDE_MEM_OPENAI_COMPAT_API_KEY`、`CLAUDE_MEM_GEMINI_API_KEY`、`CLAUDE_MEM_CLOUD_SYNC_DEVICE_ID`、全部本机业务项目映射条目及任何未知键；若 `CLAUDE_MEM_PROJECT_ENVIRONMENTS` 非合法 JSON 数组或存在重复 `general` 条目，以退出码 `3` 中止。
 3. `~/.gemini/config/mcp_config.json`：仅管理 `mcpServers["claude-mem"]`，完整保留 `peekaboo` 等本机 MCP。
 4. `~/.gemini/config/hooks.json`：仅管理顶层 `"claude-mem"`（通过 `antigravity-hook-wrapper.mjs` 转发到 `worker-service.cjs`），完整保留其他用户自定义 hook 组。
@@ -85,7 +85,7 @@ Windows 下自动使用 `npx.cmd`（`shell: true`），所有 `source`、`skill`
 
 ## Antigravity 新机补全步骤
 
-1. **安装市场插件**：在 Antigravity 插件市场中安装 `superpowers` 与 `gdrive`。
+1. **安装市场插件**：在 Antigravity 插件市场中安装 `superpowers`、`gdrive` 与 `gemini-api`。
 2. **安装 `bun` 与 `thedotmack`（`claude-mem`）**：
    - 安装 `bun`（默认路径 `~/.bun/bin/bun` 或 `bun.exe`），若路径非默认可重跑 `node install.mjs --target antigravity --bun-bin <abs>`。
    - 按 `claude-mem` 官方步骤将插件源码安装到 `~/.claude/plugins/marketplaces/thedotmack`。

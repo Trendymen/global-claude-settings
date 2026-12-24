@@ -9,6 +9,7 @@ export const MANAGED_ANTIGRAVITY_CONFIG_PATHS = Object.freeze([
   Object.freeze(['plugins', 'swarm', 'enabled']),
   Object.freeze(['userSettings', 'agentSoundVolume']),
   Object.freeze(['userSettings', 'autoExecutionPolicy']),
+  Object.freeze(['userSettings', 'browserJsExecutionPolicy']),
   Object.freeze(['userSettings', 'contextUsageIndicatorEnabled']),
   Object.freeze(['userSettings', 'conversationWidth']),
   Object.freeze(['userSettings', 'enableSoundsForSpecialEvents']),
@@ -25,7 +26,7 @@ export const MANAGED_ANTIGRAVITY_CONFIG_PATHS = Object.freeze([
 export const IGNORED_ANTIGRAVITY_CONFIG_TOP_KEYS = Object.freeze(['sidecars']);
 
 export const IGNORED_ANTIGRAVITY_CONFIG_NESTED_KEYS = Object.freeze({
-  plugins: Object.freeze(['gdrive', 'superpowers', 'engram-memory']),
+  plugins: Object.freeze(['gdrive', 'superpowers', 'gemini-api', 'engram-memory']),
   userSettings: Object.freeze([
     'remoteControlEnabled',
     'remoteControlHostname',
